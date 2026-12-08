@@ -6,6 +6,7 @@ import type { DirectionCandidate } from '../../strategy/directionCandidates.ts'
 import {
   AGENT_DIRECTION_SAMPLE_SCORER_NAME,
   AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
+  LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
   type DirectionSampleScorerMetrics,
 } from '../../agent/directionSampleScorerSchema.ts'
 
@@ -24,6 +25,7 @@ export interface DirectionSampleInput {
   readonly imageHash: string
   readonly width: number
   readonly height: number
+  readonly scorerVersion?: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
 }
 
 /** Parameters accepted by the child-process direction scoring RPC. */
@@ -36,6 +38,7 @@ export type DirectionSampleRpcInput = {
   readonly height: number
   readonly sourceDataBase64?: string
   readonly sampleDataBase64?: string
+  readonly scorerVersion?: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
 }
 
 export interface DirectionSampleScores {
@@ -51,7 +54,7 @@ export interface DirectionSampleScorerResult {
   issues: string[]
   scorer: {
     name: typeof AGENT_DIRECTION_SAMPLE_SCORER_NAME
-    version: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+    version: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
     sourceImageHash: string
     sampleImageHash: string
     metrics: DirectionSampleScorerMetrics
@@ -61,6 +64,7 @@ export interface DirectionSampleScorerResult {
 }
 
 type MetricKey = keyof DirectionSampleScorerMetrics
+type ScorerVersion = typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
 
 interface DecodedImage {
   readonly pixels: Buffer
@@ -69,6 +73,7 @@ interface DecodedImage {
   readonly meanLuminance: number
   readonly contrast: number
   readonly edgeDensity: number
+  readonly normalizedEdgeDensity: number
   readonly saturation: number
   readonly warmth: number
   readonly backgroundUniformity: number
@@ -86,6 +91,16 @@ function clamp(value: number, minimum = 0, maximum = 1): number {
 
 function roundScore(value: number): number {
   return Math.round(clamp(value, 0, 100) * 100) / 100
+}
+
+function roundMetric(value: number, digits: number): number {
+  const factor = 10 ** digits
+  return Math.round(value * factor) / factor
+}
+
+/** Reproduces the version-2 display rounding, including its historical clamp bug. */
+function roundLegacyMetric(value: number, digits: number): number {
+  return roundScore(value * (10 ** digits)) / (10 ** digits)
 }
 
 function triangular(value: number, target: number, tolerance: number): number {
@@ -246,6 +261,7 @@ async function decodeImage(bytes: Buffer, expectedWidth: number, expectedHeight:
     meanLuminance,
     contrast,
     edgeDensity: edgeTotal / luminance.length,
+    normalizedEdgeDensity: edgeTotal / luminance.length / 255,
     saturation: saturationTotal / luminance.length,
     warmth: warmthCount / luminance.length,
     backgroundUniformity: clamp(1 - backgroundDistanceTotal / borderIndices.length / 100),
@@ -288,9 +304,11 @@ function paletteDistance(sample: DecodedImage, candidate: DirectionCandidate): n
   return total / sample.dominantColors.length
 }
 
-function readabilityScore(image: DecodedImage): number {
+function readabilityScore(image: DecodedImage, version: ScorerVersion): number {
   const contrast = clamp(image.contrast / 50)
-  const edges = clamp(1 - image.edgeDensity / 0.2)
+  const edgeDensity = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? image.edgeDensity : image.normalizedEdgeDensity
+  const edgeReference = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? 0.2 : 0.15
+  const edges = clamp(1 - edgeDensity / edgeReference)
   const luminance = clamp(image.meanLuminance / 180)
   return roundScore(100 * (0.45 * contrast + 0.2 * edges + 0.35 * luminance))
 }
@@ -302,7 +320,7 @@ function compositionScore(image: DecodedImage): number {
   return roundScore(100 * (0.4 * area + 0.35 * center + 0.25 * margin))
 }
 
-function differentiationScore(image: DecodedImage, candidate: DirectionCandidate): number {
+function differentiationScore(image: DecodedImage, candidate: DirectionCandidate, version: ScorerVersion): number {
   const brightness = triangular(image.meanLuminance, 175, 150)
   const softness = clamp(1 - image.contrast / 110)
   const cleanBackground = image.backgroundUniformity
@@ -315,7 +333,9 @@ function differentiationScore(image: DecodedImage, candidate: DirectionCandidate
     return roundScore(100 * (0.55 * image.warmth + 0.3 * moderateSaturation + 0.15 * brightness))
   }
   if (candidate.directionId === 'soft-lifestyle') {
-    return roundScore(100 * (0.45 * softness + 0.3 * clamp(1 - image.edgeDensity / 0.25) + 0.25 * moderateSaturation))
+    const edgeDensity = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? image.edgeDensity : image.normalizedEdgeDensity
+    const edgeReference = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? 0.25 : 0.15
+    return roundScore(100 * (0.45 * softness + 0.3 * clamp(1 - edgeDensity / edgeReference) + 0.25 * moderateSaturation))
   }
   return roundScore(100 * (0.4 * image.backgroundUniformity + 0.3 * brightness + 0.3 * moderateSaturation))
 }
@@ -338,6 +358,10 @@ export async function scoreDirectionSample(input: DirectionSampleInput): Promise
 
 /** Child-process entry point accepting bytes inline and/or paths for compatibility. */
 export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): Promise<DirectionSampleScorerResult> {
+  const version = input.scorerVersion ?? AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+  if (version !== AGENT_DIRECTION_SAMPLE_SCORER_VERSION && version !== LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION) {
+    throw new Error('Unsupported direction sample scorer version')
+  }
   // libvips colourspace conversion is process-global on some builds; serialize the two decodes.
   const source = await readVerifiedImage(input.sourceImage.path, input.sourceImage.hash, input.sourceImage.width, input.sourceImage.height, input.sourceDataBase64)
   const sample = await readVerifiedImage(input.imagePath, input.imageHash, input.width, input.height, input.sampleDataBase64)
@@ -352,7 +376,7 @@ export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): P
     paletteDistance: distance,
     backgroundUniformity: sample.backgroundUniformity,
     contrast: sample.contrast,
-    edgeDensity: sample.edgeDensity,
+    edgeDensity: version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? sample.edgeDensity : sample.normalizedEdgeDensity,
     meanLuminance: sample.meanLuminance,
     saturation: sample.saturation,
     warmth: sample.warmth,
@@ -360,27 +384,30 @@ export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): P
     centerOffset: sample.centerOffset,
     minimumMargin: sample.minimumMargin,
   }
+  const round = (value: number, digits: number) => version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+    ? roundLegacyMetric(value, digits)
+    : roundMetric(value, digits)
   const metrics: Record<MetricKey, number> = {
-    grayscaleSimilarity: roundScore(rawMetrics.grayscaleSimilarity * 100) / 100,
-    centralColorSimilarity: roundScore(rawMetrics.centralColorSimilarity * 100) / 100,
-    edgeSimilarity: roundScore(rawMetrics.edgeSimilarity * 100) / 100,
-    paletteDistance: roundScore(rawMetrics.paletteDistance * 100) / 100,
-    backgroundUniformity: roundScore(rawMetrics.backgroundUniformity * 100) / 100,
-    contrast: roundScore(rawMetrics.contrast * 100) / 100,
-    edgeDensity: roundScore(rawMetrics.edgeDensity * 10000) / 10000,
-    meanLuminance: roundScore(rawMetrics.meanLuminance * 100) / 100,
-    saturation: roundScore(rawMetrics.saturation * 10000) / 10000,
-    warmth: roundScore(rawMetrics.warmth * 10000) / 10000,
-    foregroundRatio: roundScore(rawMetrics.foregroundRatio * 10000) / 10000,
-    centerOffset: roundScore(rawMetrics.centerOffset * 10000) / 10000,
-    minimumMargin: roundScore(rawMetrics.minimumMargin * 10000) / 10000,
+    grayscaleSimilarity: round(rawMetrics.grayscaleSimilarity, 2),
+    centralColorSimilarity: round(rawMetrics.centralColorSimilarity, 2),
+    edgeSimilarity: round(rawMetrics.edgeSimilarity, 2),
+    paletteDistance: round(rawMetrics.paletteDistance, 2),
+    backgroundUniformity: round(rawMetrics.backgroundUniformity, 2),
+    contrast: round(rawMetrics.contrast, 2),
+    edgeDensity: round(rawMetrics.edgeDensity, 4),
+    meanLuminance: round(rawMetrics.meanLuminance, 2),
+    saturation: round(rawMetrics.saturation, 4),
+    warmth: round(rawMetrics.warmth, 4),
+    foregroundRatio: round(rawMetrics.foregroundRatio, 4),
+    centerOffset: round(rawMetrics.centerOffset, 4),
+    minimumMargin: round(rawMetrics.minimumMargin, 4),
   }
   const scores: DirectionSampleScores = {
     productFidelity: roundScore(100 * (0.3 * grayscaleSimilarity + 0.35 * centralColorSimilarityValue + 0.35 * edgeSimilarity)),
     brandFit: roundScore(100 - distance / 2.55),
-    platformReadability: readabilityScore(sample),
+    platformReadability: readabilityScore(sample, version),
     composition: compositionScore(sample),
-    differentiation: differentiationScore(sample, input.candidate),
+    differentiation: differentiationScore(sample, input.candidate, version),
   }
   const issues: string[] = []
   if (scores.productFidelity < 80) issues.push('Product fidelity is below 80')
@@ -395,7 +422,7 @@ export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): P
     issues,
     scorer: {
       name: AGENT_DIRECTION_SAMPLE_SCORER_NAME,
-      version: AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
+      version,
       sourceImageHash: input.sourceImage.hash,
       sampleImageHash: input.imageHash,
       metrics,

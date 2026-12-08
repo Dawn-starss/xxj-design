@@ -99,13 +99,14 @@ mixed 不再是“一个失败换另一个”的 Provider fallback，而是**按
 ## 4. 当前基线
 
 - 核心全量：566/566，0 fail、0 skip；核心 typecheck 与 build 通过。
-- 宿主全量：205/205，0 fail、0 skip；包含 Cordis disposer 与图像 runtime lease 生命周期回归。
+- 宿主全量：206/206，0 fail、0 skip；包含 Cordis disposer 与图像 runtime lease 生命周期回归。
 - preset 静态契约：4/4。
 - 配置/凭据、工具错误、Host service、取消与生命周期切片已完成离线验收。
 - 阶段 1 真实 DSH 安装、preset Session、persona/skill、14 工具发现、configEditor 写回、凭据提供方与标准/PTC/Cordis 探针调用已完成；证据与未覆盖边界见 `dsh-xxj-design-host/.e2e/STAGE1_DSH_EVIDENCE.md`。
 - 真实本机 ComfyUI E2E 已执行并完成最小 Demo；云端 E2E 尚未执行，也未授权。
 - 阶段 2 已实现并完成桌面验收：原生上传→intake→分组→需求→候选理解→阻断问题→答案提交→显式两阶段重分析→`sku-confirmation`。最终验收任务 `agent_task_b272cc568274ee24269ab9a5`，revision 7，真实模型，local-only。证据见 `dsh-xxj-design-host/.e2e/STAGE2_QUESTION_REANALYSIS_ACCEPTANCE_20261208.md`。
 - 最小 Demo 已完成（任务 `agent_task_f7867430a493b1ac47b64698`，revision 12 / `completed`）：本机 ComfyUI 真实生成三方向样张、自动选向、生产、审查、发布就绪与完整目录交付。证据见 `dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`。SKU 占位值门禁已生效。
+- 方向评分器 version 3 已修复 `edgeDensity` 量纲与展示指标钳制问题；70/80 阈值未变，version 2 历史证据仍可复核。证据见 `dsh-xxj-design-host/.e2e/DIRECTION_SCORER_V3_20261208.md`。
 - 动态提示词未接入 Host 生产链；固定六张方向卡仍是唯一方向来源；本地预处理、cloud-only、互补型 mixed、受控自适应工作流尚未实现。
 - 前端与 ZCode 适配尚未开始。
 
@@ -511,7 +512,7 @@ mixed 不再是“一个失败换另一个”的 Provider fallback，而是**按
 
 ## 18. 当前下一步
 
-**阶段 2 已完成桌面验收；最小完整 Demo 已用本机 ComfyUI 与自编工作流真实跑通并交付完整目录。当前执行 `IMPLEMENTATION_PLAN.md`：先修正评分器，再进入模块化详情页、动态方向与资产矩阵规划。**
+**阶段 2 已完成桌面验收；最小完整 Demo 已用本机 ComfyUI 与自编工作流真实跑通并交付完整目录；评分器 version 3 已完成校准。当前执行 `IMPLEMENTATION_PLAN.md` 批次 1～4：模块化详情页、动态方向与资产矩阵规划。**
 
 最小 Demo 证据：`dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`
 运行目录：`dsh-xxj-design-host/.e2e/demo-2026-12-08T09-32-15-451Z`

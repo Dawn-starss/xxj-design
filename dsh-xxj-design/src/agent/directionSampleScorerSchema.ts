@@ -2,7 +2,8 @@ import { z } from 'zod'
 import { sha256 } from '../core/hash.ts'
 import { stableJson } from '../core/ids.ts'
 export const AGENT_DIRECTION_SAMPLE_SCORER_NAME = 'deterministic-pixel-v1' as const
-export const AGENT_DIRECTION_SAMPLE_SCORER_VERSION = 2 as const
+export const AGENT_DIRECTION_SAMPLE_SCORER_VERSION = 3 as const
+export const LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION = 2 as const
 
 const metricKeys = [
   'grayscaleSimilarity',
@@ -26,7 +27,7 @@ const metricsSchema = z.object(Object.fromEntries(metricKeys.map((key) => [key, 
 
 export const directionSampleScorerMetadataSchema = z.object({
   name: z.literal(AGENT_DIRECTION_SAMPLE_SCORER_NAME),
-  version: z.literal(AGENT_DIRECTION_SAMPLE_SCORER_VERSION),
+  version: z.union([z.literal(LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION), z.literal(AGENT_DIRECTION_SAMPLE_SCORER_VERSION)]),
   sourceImageHash: z.string().regex(/^[a-f0-9]{64}$/),
   sampleImageHash: z.string().regex(/^[a-f0-9]{64}$/),
   metrics: metricsSchema,

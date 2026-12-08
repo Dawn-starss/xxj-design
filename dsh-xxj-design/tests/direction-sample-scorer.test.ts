@@ -182,3 +182,61 @@ test('foreground and contrast/readability threshold boundaries are explicit', as
   assert.ok(observations.some((entry) => entry.readability >= 69 && entry.readability < 70), 'expected readability in [69,70): ' + JSON.stringify(observations))
   assert.ok(observations.some((entry) => entry.readability >= 70 && entry.readability < 71), 'expected readability in [70,71): ' + JSON.stringify(observations))
 })
+
+test('version 3 normalizes edge density and no longer clamps display metrics', async () => {
+  const source = await fixture('source-v3-metrics', '#FFFFFF', '#202124')
+  const sample = await fixture('sample-v3-metrics', '#FFFFFF', '#202124')
+  const input = { candidate, sourceImage: { id: 'source-1', ...source }, imagePath: sample.path, imageHash: sample.hash, width: sample.width, height: sample.height }
+  const result = await scoreAgentDirectionSample(input)
+  assert.equal(result.scorer.version, 3)
+  assert.ok(result.scorer.rawMetrics.edgeDensity > 0 && result.scorer.rawMetrics.edgeDensity < 1)
+  assert.equal(result.scorer.metrics.edgeDensity, Math.round(result.scorer.rawMetrics.edgeDensity * 10000) / 10000)
+  assert.equal(result.scorer.metrics.contrast, Math.round(result.scorer.rawMetrics.contrast * 100) / 100)
+  assert.equal(result.scorer.metrics.meanLuminance, Math.round(result.scorer.rawMetrics.meanLuminance * 100) / 100)
+  assert.ok(result.scorer.metrics.contrast > 1, 'display metrics must preserve values above 1')
+})
+
+test('version 2 evidence remains verifiable with the legacy formula and rounding', async () => {
+  const source = await fixture('source-v2-compat', '#FFFFFF', '#202124')
+  const sample = await fixture('sample-v2-compat', '#FFFFFF', '#202124')
+  const input = { candidate, sourceImage: { id: 'source-1', ...source }, imagePath: sample.path, imageHash: sample.hash, width: sample.width, height: sample.height }
+  const legacy = await scoreAgentDirectionSample({ ...input, scorerVersion: 2 })
+  assert.equal(legacy.scorer.version, 2)
+  assert.ok(legacy.scorer.rawMetrics.edgeDensity > 1)
+  await verifyAgentDirectionSampleScorerMetadata(legacy, input)
+  await assert.rejects(
+    verifyAgentDirectionSampleScorerMetadata({ ...legacy, scorer: { ...legacy.scorer, version: 3 } }, input),
+    /scores do not match|metadata does not match/,
+  )
+})
+
+test('soft-lifestyle differentiation uses the normalized edge term in version 3', async () => {
+  const source = await fixture('source-soft-edge', '#FFFFFF', '#202124')
+  const sample = await fixture('sample-soft-edge', '#F5EFE6', '#808080', 28, 32)
+  const softCandidate: DirectionCandidate = { ...candidate, directionId: 'soft-lifestyle' }
+  const input = { candidate: softCandidate, sourceImage: { id: 'source-1', ...source }, imagePath: sample.path, imageHash: sample.hash, width: sample.width, height: sample.height }
+  const legacy = await scoreAgentDirectionSample({ ...input, scorerVersion: 2 })
+  const current = await scoreAgentDirectionSample(input)
+  assert.ok(current.scorer.rawMetrics.edgeDensity > 0 && current.scorer.rawMetrics.edgeDensity < 1)
+  assert.ok(current.scores.differentiation > legacy.scores.differentiation, 'normalized edge density must reactivate the soft-lifestyle edge term')
+})
+
+test('a genuinely soft low-edge sample can pass the soft-lifestyle differentiation threshold', async () => {
+  const source = await fixture('source-soft-pass', '#FFFFFF', '#202124')
+  const sample = await fixture('sample-soft-pass', '#F5EFE6', '#D8C3A5', 28, 32)
+  const softCandidate: DirectionCandidate = {
+    ...candidate,
+    directionId: 'soft-lifestyle',
+    palette: ['#F5EFE6', '#D8C3A5', '#5B4636'],
+  }
+  const result = await scoreAgentDirectionSample({
+    candidate: softCandidate,
+    sourceImage: { id: 'source-1', ...source },
+    imagePath: sample.path,
+    imageHash: sample.hash,
+    width: sample.width,
+    height: sample.height,
+  })
+  assert.ok(result.scores.differentiation >= 70, JSON.stringify(result.scores))
+  assert.ok(result.scores.platformReadability >= 70, JSON.stringify(result.scores))
+})

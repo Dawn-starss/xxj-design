@@ -121,6 +121,7 @@
 8. **用户事实必须有答案证据。** `source:"user"` 的 fact 必须带 `answer:<questionId>`，且值等于已提交答案；没有答案不得写入。
 9. **提问只用 `ask_agent_user_once`。** 超时已提高到 30 分钟；不要改用通用 `ask_user_question`，否则答案无法进入任务状态。
 10. **SKU 必填属性不得用占位值。** `未知`、`未提供`、`unknown` 等不能通过 `confirm_agent_skus`；未知的尺寸/材质必须先问用户，不能只为了通过分类门禁而写入。
+11. **方向评分器已升级 version 3。** `edgeDensity` 在 version 3 中按 `/255` 归一化，边缘项参考线为 0.15；展示指标不再被钳制到 1。version 2 仅用于历史证据复核，不要删除旧公式兼容分支。证据见 `dsh-xxj-design-host/.e2e/DIRECTION_SCORER_V3_20261208.md`。
 
 ## 7. 验证与命令
 

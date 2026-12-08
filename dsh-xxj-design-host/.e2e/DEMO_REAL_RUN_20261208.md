@@ -41,9 +41,9 @@
 
 方向样张原先沿用生产阶段的角色构图（下三分之一、三分法、右下），确定性评分器把这种刻意构图读成“构图差”，三个方向全部被阻断。已将样张统一为居中构图、商品高度占比 0.66，使评分比较的是风格而非几何。
 
-## 已知未修复：评分器 `edgeDensity` 量纲不一致
+## 历史已知缺陷：评分器 `edgeDensity` 量纲不一致（已于 version 3 修复）
 
-`image-runtime/operations/direction.ts`：
+`image-runtime/operations/direction.ts` 的 version 2 存在以下问题：
 
 - `edgeDensity = edgeTotal / pixels`，量纲为 0–255 梯度（实测真实样张 8–27）；
 - `readabilityScore` 用 `clamp(1 - edgeDensity / 0.2)`，`differentiationScore` 用 `clamp(1 - edgeDensity / 0.25)`。
@@ -53,7 +53,7 @@
 - `platformReadability` 实际上限为 80（45% 对比度 + 35% 亮度）；
 - `soft-lifestyle` 方向的 `differentiation` 在 readability 所需的对比度下数学上限约 47–54，**不可能达到 70 阈值**。
 
-本次未修改该公式（改评分器等于改验收口径）。真实运行中 `soft-lifestyle` 样张因此单独不达标，属于已知设计缺陷，需单独决策。
+version 3 已修复为 `edgeDensity / 255` 归一化，并以 0.15 作为低边缘密度参考线；同时修复了展示指标被 `roundScore` 钳制到 1 的问题。version 2 公式与 rounding 仅用于历史证据复核。详见 `DIRECTION_SCORER_V3_20261208.md`。
 
 ## 真实运行结果
 
@@ -74,7 +74,7 @@
 | --- | --- | --- | --- | --- |
 | 81.28 | 82.22 | 71.77 | 83.41 | 79.03 |
 
-其余两个方向未通过（分别为品牌匹配 64.55、差异化 35.27）；自动选向只取通过者中总分最高者，因此未阻断生产。这与上文 `soft-lifestyle` differentiation 结构性缺陷一致。
+其余两个方向未通过（当时分别为品牌匹配 64.55、差异化 35.27）；自动选向只取通过者中总分最高者，因此未阻断生产。该次运行使用 version 2；version 3 回归结果见 `DIRECTION_SCORER_V3_20261208.md`。
 
 生产资产（3 件）：`main-square`、`white-background`（Sharp 本地渲染）、`detail-story`。
 
@@ -90,11 +90,12 @@
 
 - 核心：`npm run build`、`npx tsc -p tsconfig.json --noEmit`
 - 核心定向：`agent-direction-samples.test.ts` 22/22、`scene-workflow.test.ts` 15/15、`agent-production-execution.test.ts` 6/6
+- 评分器 version 3：`direction-sample-scorer.test.ts` 15/15；真实样张回归与 version 2 兼容校验见 `DIRECTION_SCORER_V3_20261208.md`
 - Host 全量：`node --test` 206/206
 - 本次真实 Demo 全流程使用本机 ComfyUI；未调用云端生成，未上传或发布。
 
 ## 仍需单独决策
 
-1. `edgeDensity` 量纲缺陷使 `soft-lifestyle` differentiation 结构性不可能过线。本次未改公式，靠另外两个方向完成 Demo。
+1. `edgeDensity` 量纲缺陷已在 version 3 修复；version 2 历史证据仍可复核。真实样张的 `soft-lifestyle` 在高对比度下仍不达到差异化阈值，但这是图像特征结果，不再由公式量纲错误强制造成。
 2. 白底图只是纯白画布合成，平台合规性仍需人工复核（审查中已记为 info）。
 3. 方向样张评分对随机种子较敏感；本次通过把样张重绘强度固定为 denoise 0.5，让自编场景底色主导，连续两次运行均选中同一方向。

@@ -6,6 +6,7 @@ import { directionSampleScorerMetadataSchema } from './directionSampleScorerSche
 export {
   AGENT_DIRECTION_SAMPLE_SCORER_NAME,
   AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
+  LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
   directionSampleScorerMetadataSchema,
 } from './directionSampleScorerSchema.ts'
 export type { AgentDirectionSampleScorerMetadata, DirectionSampleScorerMetrics } from './directionSampleScorerSchema.ts'
@@ -25,6 +26,7 @@ export interface AgentDirectionSampleScorerInput {
   readonly imageHash: string
   readonly width: number
   readonly height: number
+  readonly scorerVersion?: 2 | 3
 }
 
 export interface AgentDirectionSampleScores {
@@ -60,6 +62,7 @@ export async function scoreAgentDirectionSample(input: AgentDirectionSampleScore
     imageHash: input.imageHash,
     width: input.width,
     height: input.height,
+    ...(input.scorerVersion === undefined ? {} : { scorerVersion: input.scorerVersion }),
   }) as unknown as AgentDirectionSampleScorerResult
 }
 
@@ -67,7 +70,7 @@ export async function verifyAgentDirectionSampleScorerMetadata(
   review: { readonly scores: AgentDirectionSampleScores; readonly issues: readonly string[]; readonly scorer: import('./directionSampleScorerSchema.ts').AgentDirectionSampleScorerMetadata },
   input: AgentDirectionSampleScorerInput,
 ): Promise<void> {
-  const expected = await scoreAgentDirectionSample(input)
+  const expected = await scoreAgentDirectionSample({ ...input, scorerVersion: review.scorer.version })
   if (stableJson(review.scores) !== stableJson(expected.scores)) throw new Error('Direction sample scores do not match the deterministic scorer')
   if (stableJson(review.issues) !== stableJson(expected.issues)) throw new Error('Direction sample issues do not match the deterministic scorer')
   if (stableJson(review.scorer) !== stableJson(expected.scorer)) throw new Error('Direction sample scorer metadata does not match the deterministic scorer')
