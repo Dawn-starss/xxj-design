@@ -1,0 +1,157 @@
+{
+  "meta": {
+    "id": "product-scene-variants-v2",
+    "version": 1,
+    "purpose": "Authored from scratch on 2026-12-08 for the xxj-design local demo: SDXL masked background inpainting around a separately composited product layer. No pre-existing workflow graph is reused.",
+    "checkpoint": "juggernautXL_v9_rpd2.safetensors",
+    "denoise": 0.9,
+    "steps": 14,
+    "cfg": 6.5,
+    "sampler": "dpmpp_2m",
+    "scheduler": "karras",
+    "maxGenerationPixels": 1048576,
+    "dimensionAlignment": 8,
+    "bindings": {
+      "image": "2",
+      "mask": "3",
+      "positive": "7",
+      "negative": "8",
+      "width": "4",
+      "height": "4",
+      "seed": "9",
+      "denoise": "9"
+    },
+    "outputNodeId": "11"
+  },
+  "prompt": {
+    "1": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": "juggernautXL_v9_rpd2.safetensors"
+      }
+    },
+    "2": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "3": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "4": {
+      "class_type": "ImageScale",
+      "inputs": {
+        "image": [
+          "2",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "width": 1024,
+        "height": 1024,
+        "crop": "disabled"
+      }
+    },
+    "5": {
+      "class_type": "ImageToMask",
+      "inputs": {
+        "image": [
+          "3",
+          0
+        ],
+        "channel": "red"
+      }
+    },
+    "6": {
+      "class_type": "VAEEncodeForInpaint",
+      "inputs": {
+        "pixels": [
+          "4",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ],
+        "mask": [
+          "5",
+          0
+        ],
+        "grow_mask_by": 8
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": [
+          "1",
+          1
+        ]
+      }
+    },
+    "8": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": [
+          "1",
+          1
+        ]
+      }
+    },
+    "9": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "seed": 0,
+        "steps": 14,
+        "cfg": 6.5,
+        "sampler_name": "dpmpp_2m",
+        "scheduler": "karras",
+        "positive": [
+          "7",
+          0
+        ],
+        "negative": [
+          "8",
+          0
+        ],
+        "latent_image": [
+          "6",
+          0
+        ],
+        "denoise": 0.9
+      }
+    },
+    "10": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "9",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ]
+      }
+    },
+    "11": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "10",
+          0
+        ],
+        "filename_prefix": "xxj-authored-scene"
+      }
+    }
+  }
+}

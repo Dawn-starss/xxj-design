@@ -1,0 +1,29 @@
+{
+  "name": "dsh-xxj-design-preset",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH 商品页设计增强模式：保留标准模式全部工具与配置，并增加商品页设计职责",
+  "exports": {
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "files": [
+    "cordis.patch.yml",
+    "README.md",
+    "docs/DETAIL.md",
+    "icon.svg",
+    "locale/en.json",
+    "locale/zh.json",
+    "tests/preset-contract.test.mjs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

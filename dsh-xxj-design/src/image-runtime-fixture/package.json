@@ -1,0 +1,9 @@
+{
+  "name": "dsh-xxj-design-private-image-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "sharp": "0.35.5"
+  }
+}

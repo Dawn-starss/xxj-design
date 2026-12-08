@@ -1,0 +1,135 @@
+{
+  "meta": {
+    "id": "product-fidelity-v1",
+    "version": 1,
+    "purpose": "Authored from scratch on 2026-12-08 for the xxj-design local demo: low-denoise SDXL image-to-image for direction samples; no pre-existing workflow graph is reused.",
+    "checkpoint": "juggernautXL_v9_rpd2.safetensors",
+    "denoise": 0.32,
+    "steps": 12,
+    "cfg": 6,
+    "sampler": "dpmpp_2m",
+    "scheduler": "karras",
+    "maxGenerationPixels": 1048576,
+    "dimensionAlignment": 8,
+    "bindings": {
+      "image": "1",
+      "positive": "6",
+      "negative": "7",
+      "width": "3",
+      "height": "3",
+      "seed": "8",
+      "denoise": "8"
+    },
+    "outputNodeId": "10"
+  },
+  "prompt": {
+    "1": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": ""
+      }
+    },
+    "2": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": "juggernautXL_v9_rpd2.safetensors"
+      }
+    },
+    "3": {
+      "class_type": "ImageScale",
+      "inputs": {
+        "image": [
+          "1",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "width": 1024,
+        "height": 1024,
+        "crop": "disabled"
+      }
+    },
+    "4": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "3",
+          0
+        ],
+        "vae": [
+          "2",
+          2
+        ]
+      }
+    },
+    "6": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": [
+          "2",
+          1
+        ]
+      }
+    },
+    "7": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "",
+        "clip": [
+          "2",
+          1
+        ]
+      }
+    },
+    "8": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "seed": 0,
+        "steps": 12,
+        "cfg": 6,
+        "sampler_name": "dpmpp_2m",
+        "scheduler": "karras",
+        "positive": [
+          "6",
+          0
+        ],
+        "negative": [
+          "7",
+          0
+        ],
+        "latent_image": [
+          "4",
+          0
+        ],
+        "denoise": 0.32
+      }
+    },
+    "9": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "8",
+          0
+        ],
+        "vae": [
+          "2",
+          2
+        ]
+      }
+    },
+    "10": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "9",
+          0
+        ],
+        "filename_prefix": "xxj-authored-fidelity"
+      }
+    }
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "reviews": [
+    {
+      "schemaVersion": 1,
+      "caseId": "hair-clip",
+      "reviewer": "REPLACE_WITH_REVIEWER",
+      "reviewedAt": "REPLACE_WITH_ISO8601",
+      "decision": "needs-human",
+      "checks": {
+        "productQuantityPreserved": false,
+        "silhouettePreserved": false,
+        "colorPatternMaterialPreserved": false,
+        "backgroundIntentional": false,
+        "noExtraOrDuplicatedProduct": false,
+        "textPostProcessingCorrect": false
+      },
+      "notes": [
+        "源图经视觉核验为一对共两只发夹，数量检查应按 2 只核对。",
+        "模板不是复核结论；逐图核对 source、ComfyUI scene 和 Sharp final 后再修改。",
+        "只有六项全部为 true、decision=passed 且本地检查全部通过，案例才会进入 passed。"
+      ]
+    },
+    {
+      "schemaVersion": 1,
+      "caseId": "green-pepper-fallback",
+      "reviewer": "REPLACE_WITH_REVIEWER",
+      "reviewedAt": "REPLACE_WITH_ISO8601",
+      "decision": "needs-human",
+      "checks": {
+        "productQuantityPreserved": false,
+        "silhouettePreserved": false,
+        "colorPatternMaterialPreserved": false,
+        "backgroundIntentional": false,
+        "noExtraOrDuplicatedProduct": false,
+        "textPostProcessingCorrect": false
+      },
+      "notes": [
+        "这是非配件食品原料回退用例，不应被报告成饰品。",
+        "模板不是复核结论；核对数量、轮廓、颜色/材质、背景、无重复商品与本地文字后处理。"
+      ]
+    },
+    {
+      "schemaVersion": 1,
+      "caseId": "pearl-bracelet",
+      "reviewer": "REPLACE_WITH_REVIEWER",
+      "reviewedAt": "REPLACE_WITH_ISO8601",
+      "decision": "needs-human",
+      "checks": {
+        "productQuantityPreserved": false,
+        "silhouettePreserved": false,
+        "colorPatternMaterialPreserved": false,
+        "backgroundIntentional": false,
+        "noExtraOrDuplicatedProduct": false,
+        "textPostProcessingCorrect": false
+      },
+      "notes": [
+        "这是真实单条珍珠手链用例，应保持珍珠数量与排列、白色珍珠光泽和金色延长链。",
+        "模板不是复核结论；逐图核对 source、ComfyUI scene 和 Sharp final 后再修改。"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,77 @@
+# xxj-design 工作区
+
+本地优先、Provider 中立的 DSH 商品页设计师 Agent。目标是由 AI 根据用户需求与商品证据自主策划、生成、审查和交付；固定代码负责契约、执行、校验与追溯，不替代 AI 决策。
+
+## 目录
+
+| 目录 | 职责 |
+| --- | --- |
+| `dsh-xxj-design/` | 平台无关核心引擎、CLI、Provider、状态机、学习、SKU、交付与测试 |
+| `dsh-xxj-design-host/` | DSH Cordis 宿主、15 个 Agent 工具、状态存储、Provider 路由与冻结 GUI |
+| `dsh-xxj-design-preset/` | 独立“商品页设计”preset、persona 与 skill；不复制 Host 业务 |
+| `.dsh-test-loader.mjs` | 当前 Windows 环境下运行 TypeScript 测试的临时 loader |
+| `.e2e/` | 真实环境验收证据；位于宿主包内，不属于源码交付物 |
+
+后续计划在同一工作区增加：
+
+- `adapters/zcode/`：可选 ZCode 适配层。
+
+## 当前验收状态
+
+- 阶段 2 阻断问答与显式重分析已在 DSH Desktop 真实模型下验收。
+- 最小完整商品页 Demo 已用本机 ComfyUI 与自行编写的场景工作流跑通：真实三方向样张 → 自动选向 → 本机生产 → 审稿通过 → 发布就绪 → 完整目录交付。证据见 `dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`。
+- 云端与 mixed 生成尚未执行；前端与 ZCode 适配尚未开始。
+
+## 运行边界
+
+- DSH 优先，核心引擎与宿主解耦；ZCode 接入不得复制业务逻辑。
+- 新交付链只输出完整文件夹，不输出 ZIP；旧 ZIP API 仅兼容保留。
+- GUI 当前冻结，不再修改；未来前端由独立阶段实施。
+- 默认本地优先；真实 mixed/cloud 调用必须另行明确授权。
+- cloud-only 已纳入正式路线：本地负责商品提取、蒙版、提示词与后处理，云端负责最终成品图。
+- mixed 目标为本地预处理→云端最终生成→本地后处理的互补流水线，不再采用静默失败替换。
+- 不自动启动或修改 ComfyUI，不采集淘宝，不自动上传或发布；未经用户明确授权不执行 Git 提交或推送。
+
+## 文档
+
+- `WORK_PLAN.md`：完整阶段计划、依赖、交付物和验收门槛。
+- `IMPLEMENTATION_PLAN.md`：当前完整实施计划、批次、里程碑与验收标准。
+- `dsh-xxj-design/HANDOFF.md`：主交接文档（历史快照，保持原样）。
+- `dsh-xxj-design/BACKEND_HANDOFF.md`：后端交接与当前收口状态。
+- `dsh-xxj-design/docs/TECHNICAL_MANUAL.md`：技术契约与验收边界。
+- `dsh-xxj-design-host/docs/DSH_PLUGIN_STANDARDS.md`：DSH 官方插件开发规范。
+- `dsh-xxj-design-host/docs/FRONTEND_BACKEND_BOUNDARY.md`：前后端职责、Host service 与交互边界。
+
+## 开发命令
+
+```bash
+cd dsh-xxj-design
+npm ci
+npm run typecheck
+npm run build
+
+cd ../dsh-xxj-design-host
+npm ci
+npm test
+```
+
+当前 Windows 测试环境使用工作区根目录的 loader：
+
+```bash
+cd dsh-xxj-design
+node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/<file>.test.ts
+```
+
+## 当前阶段
+
+阶段 2 代码与离线验收已完成：核心 566/566、Host 205/205、preset 4/4，均 0 skip。2026-12-08 已修复 local-only 授权语义与候选 Schema：local-only 可完成当前会话商品理解，但 `cloudProcessing=false` 仍禁止后续云端图像生成。已实现需求契约、当前 DSH 会话视觉理解、自动/显式分组、去重与身份冲突建议、阻断问题聚合、答案后显式重分析、schema 14 迁移及独立复审 GO。2026-12-08 全模式改造后，Host 注册 15 个业务工具加 1 个全局技能加载工具，preset 改为标准模式增强版。
+
+真实 DSH Desktop 会话已使用当前配置的真实模型完成原生图片上传、intake、分组、需求记录和候选理解，任务 `agent_task_90c7b8993ff7fcce35e854ee` 到达 `sku-confirmation`（revision 4）。Sharp 原生模块冲突已改为长期方案：全部图像操作在独立子进程执行，DSH Host 父进程不加载 Sharp/libvips；私有 runtime、Electron 子进程、零 Sharp 父进程与官方附件保存/读取均已验证。验收暴露的 `get_agent_source_images` 输出 Schema 缺陷已修复。随后按用户要求改为全模式可用：Host 全局注册 `product-page-designer` 与 `load_product_page_designer`，标准/PTC/Cordis 使用原生 `skill`，minimal 等模式使用唯一命名加载工具；“商品页设计”preset 保留标准模式完整工具与配置，仅追加商品设计职责。2026-12-08 已在 DSH Desktop 标准模式用真实模型完成任务 `agent_task_b272cc568274ee24269ab9a5`：首次 analyze 产生真实阻断问题，在 DSH 问题卡答题并提交，第一次 analyze 登记重分析，第二次 analyze 完成重分析，最终 revision 7、`sku-confirmation`，全程 `cloudProcessing=false`。该次同时修复了阻断分支输出空 `categoryProfile` 导致的 `INVALID_TOOL_OUTPUT`，以及用户事实缺少答案证据的绕过路径。其他兼容模式的全链真实复验仍未执行，不能把静态或离线结果算作通过。证据见 `dsh-xxj-design-host/.e2e/STAGE2_QUESTION_REANALYSIS_ACCEPTANCE_20261208.md`。证据见 `dsh-xxj-design-host/.e2e/STAGE2_DESKTOP_NATIVE_ACCEPTANCE_20261208.md` 与 `IMAGE_RUNTIME_ISOLATION_EVIDENCE.md`。
+
+后续阶段 2 验收直接使用 DSH Desktop 与真实模型，不再以 Web/mock 验收替代。当前冻结基线为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`。插件管理器真实桌面恢复已验证：preset 与 Host 的停用/启用均返回 `applied`，其他插件安装与探针安装/移除正常；全模式技能加载与 local-only 商品理解仍待桌面复验。
+
+2026-12-08 另修复 Cordis disposer 自死锁：旧代码 `await ctx.tools.register()` 会触发 callable thenable disposer 的 `.then()`，导致注册后立即注销，并在停用时等待外层 unload 自身。该问题会进一步持有插件管理器 profile 写锁，阻断其他插件操作。详见 `dsh-xxj-design-host/.e2e/CORDIS_DISPOSER_DEADLOCK_FIX_20261208.md`。
+
+阶段 1 真实 DSH 安装、preset Session、persona/skill、14 工具发现、configEditor 写回、凭据提供方与标准/PTC/Cordis 探针调用已完成，证据见 `dsh-xxj-design-host/.e2e/STAGE1_DSH_EVIDENCE.md`。
+
+真实 ComfyUI、cloud-only、云端 Provider、互补型 mixed、完整业务 E2E、AI 自主生产能力与 ZCode 适配尚未完成，不得把 mock/离线结果外推为真实生产验收。

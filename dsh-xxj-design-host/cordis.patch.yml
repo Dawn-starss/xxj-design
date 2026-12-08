@@ -1,0 +1,4 @@
+# dsh-xxj-design-host loader: register the local-only Agent tool bundle.
+- insert:
+    - id: xxj-design-host
+      name: dsh-xxj-design-host

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="商品页设计模式">
+  <rect width="64" height="64" rx="14" fill="#7c3aed"/>
+  <path d="M13 17h38v25H13z" fill="#fff"/>
+  <path d="M13 17l19 14 19-14" fill="#ede9fe"/>
+  <circle cx="24" cy="26" r="3" fill="#7c3aed"/>
+  <path d="M19 35h11M19 40h20M36 35h9" stroke="#5b21b6" stroke-width="3" stroke-linecap="round"/>
+  <path d="M23 49h18" stroke="#ddd6fe" stroke-width="4" stroke-linecap="round"/>
+</svg>

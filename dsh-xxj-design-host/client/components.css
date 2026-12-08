@@ -1,0 +1,1 @@
+.btn{transition:background-color .15s ease,border-color .15s ease,color .15s ease}.btn:hover:not(:disabled){filter:brightness(.97)}.field input,.field select,.field textarea{transition:border-color .15s ease,box-shadow .15s ease}.card,.panel,.modebar{backdrop-filter:none}[data-theme="dark"] .btn:hover:not(:disabled){filter:brightness(1.08)}

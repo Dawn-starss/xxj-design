@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "商品页设计模式",
+    "description": "保留 DSH 标准模式全部工具与配置，并增强商品页设计职责",
+    "detail": "docs/DETAIL.md"
+  }
+}

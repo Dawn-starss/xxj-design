@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "hair-clip",
+      "label": "米色蝴蝶结发夹（一对）",
+      "categoryId": "accessory",
+      "imagePath": "../../dsh-image-gen/image-198dc4e8.png",
+      "imageSha256": "2bb909653a15cc4c8681aa07ed89e6c1cb8233b06a038daefc97f8ba82fad89e",
+      "headline": "米色蝴蝶结发夹",
+      "subline": "真实发夹类目",
+      "expected": {
+        "productKind": "hair-clip",
+        "quantity": 2,
+        "features": ["米色", "蝴蝶结", "发夹"],
+        "visualChecks": [
+          "保持一对共两只发夹数量与蝴蝶结轮廓",
+          "保持米色织物或缎带质感",
+          "背景符合有意的商品场景",
+          "无额外或重复发夹",
+          "中文标题与副文案由本地 Sharp 正确叠加"
+        ]
+      }
+    },
+    {
+      "id": "green-pepper-fallback",
+      "label": "青椒整箱（非配件回退）",
+      "categoryId": "green-pepper",
+      "imagePath": "../../dsh-image-gen/image-bd47d2ef.png",
+      "imageSha256": "0eccd5028940a23dd9c3ed8085724a2ace9859a1c12053e7038ab3ef741223d1",
+      "headline": "青椒",
+      "subline": "非配件食品原料回退用例",
+      "expected": {
+        "productKind": "green-pepper-batch-non-accessory-food-ingredient-fallback",
+        "quantity": 1,
+        "features": ["青椒", "绿色", "一整箱与木箱场景"],
+        "visualChecks": [
+          "保持整箱青椒与木箱场景，不拆分成单根",
+          "保持绿色表皮与自然高光",
+          "背景符合有意的商品场景",
+          "无额外或重复青椒",
+          "中文标题与副文案由本地 Sharp 正确叠加"
+        ]
+      }
+    },
+    {
+      "id": "pearl-bracelet",
+      "label": "白色珍珠手链",
+      "categoryId": "bracelet",
+      "imagePath": "./pearl-bracelet-source.jpg",
+      "imageSha256": "ed5d12b03aebeaa97d1b4ac31edc06a9b436bde964ff76f7ea2ba7588a0e0fcd",
+      "headline": "白色珍珠手链",
+      "subline": "真实手链类目",
+      "expected": {
+        "productKind": "pearl-bracelet",
+        "quantity": 1,
+        "features": ["白色珍珠", "金色延长链", "手链"],
+        "visualChecks": [
+          "保持单条手链与珍珠排列轮廓",
+          "保持白色珍珠光泽与金色延长链",
+          "保持深青蓝织物背景意图",
+          "无额外或重复手链与珍珠",
+          "中文标题与副文案由本地 Sharp 正确叠加"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,593 @@
+import { randomUUID } from 'node:crypto'
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { basename, extname, resolve } from 'node:path'
+import { sha256 } from '../core/hash.ts'
+import { stableJson } from '../core/ids.ts'
+import { generationRequestSchema } from '../core/schemas.ts'
+import { buildTextOverlay } from '../render/textLayers.ts'
+import { postProcessComfyOutput } from '../image-runtime/index.ts'
+import { compositeProductLayer, createSceneCanvas, gradeSceneBackground, type SceneCanvasResult } from '../render/sceneCanvas.ts'
+import {
+  buildComfyPrompt,
+  generationSize,
+  loadComfyWorkflow,
+  type ComfyWorkflowDefinition,
+  type ComfyWorkflowInput,
+} from './comfyWorkflow.ts'
+import type {
+  GenerationRequest,
+  GenerationResult,
+  ImageProvider,
+  ProviderCapabilities,
+  ProviderContext,
+  ProviderHealth,
+} from './types.ts'
+
+export interface ComfyProviderOptions {
+  baseUrl?: string | undefined
+  workflowPath?: string | undefined
+  sceneWorkflowPath?: string | undefined
+  outputDir: string
+  requestTimeoutMs?: number | undefined
+  pollIntervalMs?: number | undefined
+  pollTimeoutMs?: number | undefined
+  fetchImpl?: typeof fetch | undefined
+  workflow?: string | ComfyWorkflowDefinition | undefined
+}
+
+type JsonObject = Record<string, unknown>
+
+type SceneVariantContract = {
+  key: string
+  sceneId: 'neutral-studio' | 'warm-linen' | 'cool-stone' | 'soft-lifestyle'
+  sceneDirection: string
+  lightingDirection: string
+  compositionId: 'center' | 'lower-third' | 'rule-of-thirds' | 'lower-right'
+  compositionDirection: string
+  productScale: number
+  denoise: number
+}
+
+type SceneAssetSpec = import('../core/types.ts').AssetSpec & { sceneVariant?: SceneVariantContract | undefined }
+
+function object(value: unknown): JsonObject | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value as JsonObject
+    : undefined
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+function abortError(signal?: AbortSignal): unknown {
+  return signal?.reason ?? new DOMException('The operation was aborted', 'AbortError')
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw abortError(signal)
+}
+
+function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  throwIfAborted(signal)
+  return new Promise((resolveDelay, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolveDelay()
+    }, milliseconds)
+    const onAbort = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+      reject(abortError(signal))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function localBaseUrl(value: string): string {
+  let url: URL
+  try {
+    url = new URL(value)
+  } catch {
+    throw new Error('ComfyProvider baseUrl must be an absolute HTTP URL')
+  }
+  const hostname = url.hostname.toLowerCase()
+  const loopback = hostname === 'localhost' || hostname === '[::1]' || hostname === '::1'
+    || /^127(?:\.\d{1,3}){3}$/.test(hostname)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    throw new Error('ComfyProvider baseUrl must use HTTP or HTTPS')
+  }
+  if (!loopback) throw new Error('ComfyProvider is local-only; baseUrl must point to loopback')
+  return url.toString().replace(/\/+$/, '')
+}
+
+function positiveTimeout(value: number | undefined, fallback: number, name: string): number {
+  const result = value ?? fallback
+  if (!Number.isFinite(result) || result <= 0) throw new Error(name + ' must be positive')
+  return result
+}
+
+function imageType(filename: string): string {
+  switch (extname(filename).toLowerCase()) {
+    case '.jpg':
+    case '.jpeg': return 'image/jpeg'
+    case '.webp': return 'image/webp'
+    default: return 'image/png'
+  }
+}
+
+function historyOutput(history: JsonObject, promptId: string): { filename: string; subfolder: string; type: string } {
+  const entry = object(history[promptId])
+  const status = object(entry?.status)
+  if (status?.status_str === 'error') {
+    throw new Error('ComfyUI generation failed: ' + JSON.stringify(status.messages ?? status))
+  }
+  const outputs = entry?.outputs
+  if (outputs === undefined || outputs === null) throw new Error('COMFY_PENDING')
+  const outputNodes = Object.values(object(outputs) ?? {})
+  for (const node of outputNodes) {
+    const images = object(node)?.images
+    if (!Array.isArray(images)) continue
+    for (const candidate of images) {
+      const image = object(candidate)
+      const filename = text(image?.filename)
+      if (!filename) continue
+      return {
+        filename,
+        subfolder: text(image?.subfolder) ?? '',
+        type: text(image?.type) ?? 'output',
+      }
+    }
+  }
+  throw new Error('ComfyUI history contained no output image')
+}
+
+export class ComfyProvider implements ImageProvider {
+  readonly id = 'comfyui'
+  readonly capabilities: ProviderCapabilities = {
+    referenceImages: true,
+    imageToImage: true,
+    maskInpaint: true,
+    textRendering: false,
+    maxBatch: 1,
+    supportedRatios: ['1:1', '4:5', '3:4', '16:9', '9:16'],
+    localOnly: true,
+  }
+
+  private callCount = 0
+  private readonly sourceMasks = new Map<string, string>()
+  private readonly sourceMaskPromises = new Map<string, Promise<string>>()
+  private readonly assetQueues = new Map<string, Promise<void>>()
+  private readonly baseUrl: string
+  private readonly outputDir: string
+  private readonly requestTimeoutMs: number
+  private readonly pollIntervalMs: number
+  private readonly pollTimeoutMs: number
+  private readonly fetchImpl: typeof fetch
+  private readonly workflowPath: string | undefined
+  private readonly sceneWorkflowPath: string | undefined
+  private readonly workflow: string | ComfyWorkflowDefinition | undefined
+
+  constructor(options: ComfyProviderOptions) {
+    this.baseUrl = localBaseUrl(options.baseUrl ?? 'http://127.0.0.1:8188')
+    this.outputDir = resolve(options.outputDir)
+    this.requestTimeoutMs = positiveTimeout(options.requestTimeoutMs, 30_000, 'requestTimeoutMs')
+    this.pollIntervalMs = positiveTimeout(options.pollIntervalMs, 1_000, 'pollIntervalMs')
+    this.pollTimeoutMs = positiveTimeout(options.pollTimeoutMs, 120_000, 'pollTimeoutMs')
+    this.fetchImpl = options.fetchImpl ?? fetch
+    this.workflowPath = options.workflowPath
+    this.sceneWorkflowPath = options.sceneWorkflowPath
+    this.workflow = options.workflow
+  }
+
+  protected onBeforeRestorePreviousAsset(_backupPath: string): void {}
+
+  private async withRequest<T>(signal: AbortSignal | undefined, operation: (requestSignal: AbortSignal) => Promise<T>): Promise<T> {
+    throwIfAborted(signal)
+    const controller = new AbortController()
+    const onAbort = () => controller.abort(abortError(signal))
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => controller.abort(new Error('ComfyUI request timed out after ' + this.requestTimeoutMs + 'ms')), this.requestTimeoutMs)
+    try {
+      return await operation(controller.signal)
+    } catch (error) {
+      if (signal?.aborted) throw abortError(signal)
+      if (controller.signal.aborted) throw controller.signal.reason
+      throw error
+    } finally {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+  }
+
+  private async withAssetLock<T>(key: string, signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
+    throwIfAborted(signal)
+    const previous = this.assetQueues.get(key) ?? Promise.resolve()
+    let release!: () => void
+    const current = new Promise<void>((resolveQueue) => { release = resolveQueue })
+    this.assetQueues.set(key, current)
+    let acquired = false
+    const finish = () => {
+      release()
+      if (this.assetQueues.get(key) === current) this.assetQueues.delete(key)
+    }
+    try {
+      if (signal) {
+        let onAbort: (() => void) | undefined
+        try {
+          await Promise.race([
+            previous,
+            new Promise<never>((_resolve, reject) => {
+              onAbort = () => reject(abortError(signal))
+              signal.addEventListener('abort', onAbort, { once: true })
+              if (signal.aborted) onAbort()
+            }),
+          ])
+        } finally {
+          if (onAbort) signal.removeEventListener('abort', onAbort)
+        }
+      } else {
+        await previous
+      }
+      throwIfAborted(signal)
+      acquired = true
+      return await operation()
+    } finally {
+      if (acquired) {
+        finish()
+      } else {
+        // An aborted waiter must not release later waiters ahead of the operation it was queued behind.
+        void previous.then(finish, finish)
+      }
+    }
+  }
+
+  private async responseError(response: Response): Promise<Error> {
+    let detail = ''
+    try { detail = (await response.text()).slice(0, 300) } catch { /* status remains useful */ }
+    return new Error('ComfyUI HTTP ' + response.status + (detail ? ': ' + detail : ''))
+  }
+
+  private async requestJson(path: string, init: RequestInit, signal?: AbortSignal): Promise<unknown> {
+    const response = await this.withRequest(signal, (requestSignal) => this.fetchImpl(this.baseUrl + path, { ...init, signal: requestSignal }))
+    if (!response.ok) throw await this.responseError(response)
+    return await response.json()
+  }
+
+  private async workflowDefinition(useSceneWorkflow: boolean): Promise<ComfyWorkflowDefinition> {
+    if (useSceneWorkflow) {
+      return await loadComfyWorkflow(this.sceneWorkflowPath ?? 'workflows/comfyui/product-scene-variants-v2.json')
+    }
+    if (typeof this.workflow === 'object') return this.workflow
+    return await loadComfyWorkflow(this.workflow ?? this.workflowPath ?? 'workflows/comfyui/product-fidelity-v1.json')
+  }
+
+  private async uploadImage(path: string, signal?: AbortSignal): Promise<string> {
+    const bytes = await readFile(path)
+    const form = new FormData()
+    form.append('image', new Blob([bytes], { type: imageType(path) }), basename(path))
+    form.append('type', 'input')
+    form.append('overwrite', 'true')
+    const upload = await this.requestJson('/upload/image', { method: 'POST', body: form }, signal) as JsonObject
+    const uploadedName = text(upload.name)
+    if (!uploadedName) throw new Error('ComfyUI upload response did not contain an image name')
+    const subfolder = text(upload.subfolder) ?? ''
+    return subfolder ? subfolder.replace(/\/+$/, '') + '/' + uploadedName : uploadedName
+  }
+
+  private async createSourceMask(sourcePath: string, inputHash: string, assetId: string, signal?: AbortSignal): Promise<string> {
+    const cached = this.sourceMasks.get(inputHash)
+    if (cached) return cached
+    const pending = this.sourceMaskPromises.get(inputHash)
+    if (pending) return pending
+    throwIfAborted(signal)
+    const promise = this.computeSourceMask(sourcePath, inputHash, assetId, signal)
+    this.sourceMaskPromises.set(inputHash, promise)
+    try {
+      return await promise
+    } finally {
+      if (this.sourceMaskPromises.get(inputHash) === promise) this.sourceMaskPromises.delete(inputHash)
+    }
+  }
+
+  private async computeSourceMask(sourcePath: string, inputHash: string, assetId: string, signal?: AbortSignal): Promise<string> {
+    const image = await this.uploadImage(sourcePath, signal)
+    const prompt: JsonObject = {
+      '1': { class_type: 'LoadImage', inputs: { image } },
+      '2': {
+        class_type: 'RMBG',
+        inputs: {
+          image: ['1', 0],
+          model: 'RMBG-2.0',
+          process_res: 1024,
+          sensitivity: 1.0,
+          mask_blur: 0,
+          mask_offset: 0,
+          invert_output: false,
+          refine_foreground: false,
+          background: 'Alpha',
+          background_color: '#222222',
+        },
+      },
+      '3': { class_type: 'SaveImage', inputs: { images: ['2', 2], filename_prefix: 'dsh-product-mask' } },
+    }
+    this.callCount += 1
+    const queued = await this.requestJson('/prompt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt }),
+    }, signal) as JsonObject
+    const promptId = text(queued.prompt_id)
+    if (!promptId) throw new Error('ComfyUI mask prompt response did not contain prompt_id')
+    const deadline = Date.now() + this.pollTimeoutMs
+    let output: { filename: string; subfolder: string; type: string } | undefined
+    while (!output) {
+      throwIfAborted(signal)
+      if (Date.now() >= deadline) throw new Error('ComfyUI mask polling timed out after ' + this.pollTimeoutMs + 'ms')
+      let history: JsonObject
+      try {
+        history = await this.requestJson('/history/' + encodeURIComponent(promptId), { method: 'GET' }, signal) as JsonObject
+        output = historyOutput(history, promptId)
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'COMFY_PENDING') throw error
+      }
+      if (!output) await delay(Math.min(this.pollIntervalMs, Math.max(0, deadline - Date.now())), signal)
+    }
+    const query = new URLSearchParams({ filename: output.filename, subfolder: output.subfolder, type: output.type })
+    const maskBytes = await this.withRequest(signal, async (requestSignal) => {
+      const response = await this.fetchImpl(this.baseUrl + '/view?' + query.toString(), { method: 'GET', signal: requestSignal })
+      if (!response.ok) throw await this.responseError(response)
+      return Buffer.from(await response.arrayBuffer())
+    })
+    const assetsDir = resolve(this.outputDir, 'assets')
+    await mkdir(assetsDir, { recursive: true })
+    const maskPath = resolve(assetsDir, assetId + '-source-mask.png')
+    const temporaryMaskPath = resolve(assetsDir, '.' + assetId + '-source-mask-' + randomUUID() + '.tmp')
+    try {
+      await writeFile(temporaryMaskPath, maskBytes)
+      await rename(temporaryMaskPath, maskPath)
+    } catch (error) {
+      try {
+        await rm(temporaryMaskPath, { force: true })
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'ComfyProvider source mask cleanup failed')
+      }
+      throw error
+    }
+    this.sourceMasks.set(inputHash, maskPath)
+    return maskPath
+  }
+
+  async healthcheck(context?: ProviderContext): Promise<ProviderHealth> {
+    try {
+      const response = await this.withRequest(context?.signal, (signal) => this.fetchImpl(this.baseUrl + '/system_stats', { method: 'GET', signal }))
+      if (!response.ok) throw await this.responseError(response)
+      return { ok: true, detail: 'ComfyUI local system_stats reachable' }
+    } catch (error) {
+      return { ok: false, detail: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  async generate(request: GenerationRequest, context: ProviderContext): Promise<GenerationResult> {
+    const parsed = generationRequestSchema.parse(request)
+    throwIfAborted(context.signal)
+    if (parsed.providerId !== this.id) throw new Error('ComfyProvider only accepts providerId=comfyui')
+    if (parsed.budget.allowCloud || parsed.budget.maxCloudCalls !== 0) {
+      throw new Error('ComfyProvider requires a local-only budget: allowCloud=false and maxCloudCalls=0')
+    }
+    if (parsed.budget.maxTotalCalls < 1) throw new Error('Generation budget allows no total calls')
+    if (parsed.sourceImages.length !== 1) throw new Error('ComfyProvider requires exactly one source image')
+    if (parsed.assetSpec.role === 'white-background') throw new Error('ComfyProvider does not support white-background assets')
+    const sourcePath = parsed.sourceImages[0]!
+    const assetId = parsed.assetSpec.id
+    if (!/^[A-Za-z0-9_-]+$/.test(assetId)) throw new Error('ComfyProvider asset id must be a safe filename')
+    const source = await readFile(sourcePath)
+    throwIfAborted(context.signal)
+    const inputHash = sha256(source)
+    const sceneVariant = (parsed.assetSpec as SceneAssetSpec).sceneVariant
+    const useSceneWorkflow = sceneVariant !== undefined
+    const workflow = await this.workflowDefinition(useSceneWorkflow)
+    const size = generationSize(parsed.assetSpec.width, parsed.assetSpec.height, workflow.meta.maxGenerationPixels, workflow.meta.dimensionAlignment ?? 2)
+    const assetsDir = resolve(this.outputDir, 'assets')
+    const outputPath = resolve(assetsDir, assetId + '.png')
+    return await this.withAssetLock(outputPath, context.signal, async () => {
+    this.callCount += 1
+    await mkdir(assetsDir, { recursive: true })
+    const attemptDirectory = await mkdtemp(resolve(assetsDir, '.' + assetId + '-'))
+    let backupDirectory: string | undefined
+    let backupPath: string | undefined
+    let backedUp = false
+    let published = false
+    let sceneCanvas: SceneCanvasResult | undefined
+    let promptId = ''
+    try {
+      backupDirectory = await mkdtemp(resolve(assetsDir, '.' + assetId + '-backup-'))
+      backupPath = resolve(backupDirectory, 'previous.png')
+      try {
+        await rename(outputPath, backupPath)
+        backedUp = true
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      let image: string
+      let mask: string | undefined
+      if (sceneVariant) {
+        const sourceMaskPath = await this.createSourceMask(sourcePath, inputHash, assetId, context.signal)
+        sceneCanvas = await createSceneCanvas({
+          sourcePath,
+          maskPath: sourceMaskPath,
+          outputDir: attemptDirectory,
+          assetSpec: parsed.assetSpec,
+          width: size.width,
+          height: size.height,
+        })
+        throwIfAborted(context.signal)
+        image = await this.uploadImage(sceneCanvas.imagePath, context.signal)
+        mask = await this.uploadImage(sceneCanvas.maskPath, context.signal)
+      } else {
+        image = await this.uploadImage(sourcePath, context.signal)
+      }
+
+      // The scene model must not render copy: all headline/subline pixels are added locally below.
+      const positive = sceneVariant ? [
+        parsed.prompt.sceneBrief,
+        parsed.prompt.lightingBrief,
+        parsed.prompt.compositionBrief,
+        'Bright high-key airy background only; keep the protected product placeholder bright. Do not render plants, branches, leaves, feathers, stones, pedestals, vases, bouquets, dried flowers, decorative objects or extra objects.',
+        'Do not render any text, letters, numbers, logo, watermark, price, plant, branch, leaf, feather, stone, pedestal, vase, bouquet, dried flowers, decorative object or extra object.',
+      ].join(' ') : [
+        parsed.prompt.positivePrompt.replace(/；用户文案：[^。]*/g, '').replace(/；副文案：[^。]*/g, ''),
+        ...parsed.prompt.subjectLocks,
+        'Do not render any text, letters, numbers, logo, watermark or price.',
+      ].join('；')
+      const sceneNegative = /[\u3400-\u9fff]/.test(parsed.prompt.negativePrompt)
+        ? 'low quality, blurry, underexposed'
+        : parsed.prompt.negativePrompt
+      const negative = sceneVariant
+        ? [
+          sceneNegative,
+          'text', 'letters', 'logo', 'watermark',
+          'extra product', 'duplicate product', 'altered product', 'changed pattern', 'distorted pattern',
+          'plant', 'branch', 'leaf', 'feather', 'stone', 'pedestal', 'vase', 'bouquet', 'dried flowers', 'decorative object', 'extra object',
+          'dark', 'gloomy', 'murky', 'depressing', 'underexposed',
+        ].join(', ')
+        : [parsed.prompt.negativePrompt, ...parsed.prompt.textExclusion, 'text', 'letters', 'logo', 'watermark'].join('，')
+      const input: ComfyWorkflowInput = {
+        image,
+        positive,
+        negative,
+        seed: parsed.seed ?? 1,
+        width: size.width,
+        height: size.height,
+        ...(mask === undefined ? {} : { mask }),
+        ...(sceneVariant ? { denoise: sceneVariant.denoise } : {}),
+      }
+      const prompt = buildComfyPrompt(workflow, input)
+      const queued = await this.requestJson('/prompt', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+      }, context.signal) as JsonObject
+      const queuedPromptId = text(queued.prompt_id)
+      if (!queuedPromptId) throw new Error('ComfyUI prompt response did not contain prompt_id')
+      promptId = queuedPromptId
+
+      const deadline = Date.now() + this.pollTimeoutMs
+      let output: { filename: string; subfolder: string; type: string } | undefined
+      while (!output) {
+        throwIfAborted(context.signal)
+        if (Date.now() >= deadline) throw new Error('ComfyUI polling timed out after ' + this.pollTimeoutMs + 'ms')
+        let history: JsonObject
+        try {
+          history = await this.requestJson('/history/' + encodeURIComponent(promptId), { method: 'GET' }, context.signal) as JsonObject
+          output = historyOutput(history, promptId)
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== 'COMFY_PENDING') throw error
+        }
+        if (!output) await delay(Math.min(this.pollIntervalMs, Math.max(0, deadline - Date.now())), context.signal)
+      }
+
+      const query = new URLSearchParams({ filename: output.filename, subfolder: output.subfolder, type: output.type })
+      const scene = await this.withRequest(context.signal, async (requestSignal) => {
+        const response = await this.fetchImpl(this.baseUrl + '/view?' + query.toString(), { method: 'GET', signal: requestSignal })
+        if (!response.ok) throw await this.responseError(response)
+        return Buffer.from(await response.arrayBuffer())
+      })
+      throwIfAborted(context.signal)
+      const scenePath = resolve(attemptDirectory, 'scene.png')
+      const stagedOutputPath = resolve(attemptDirectory, 'output.png')
+      await writeFile(scenePath, scene)
+      const gradedScenePath = sceneVariant ? await gradeSceneBackground({ scenePath, sceneId: sceneVariant.sceneId }) : scenePath
+      let textSourcePath = gradedScenePath
+      let composedPath: string | undefined
+      if (sceneCanvas) {
+        composedPath = resolve(attemptDirectory, 'composed.png')
+        await compositeProductLayer({ scenePath: gradedScenePath, cleanScenePath: sceneCanvas.imagePath, productLayerPath: sceneCanvas.productLayerPath, outputPath: composedPath })
+        textSourcePath = composedPath
+      }
+      const overlay = buildTextOverlay({
+        width: parsed.assetSpec.width,
+        height: parsed.assetSpec.height,
+        role: parsed.assetSpec.role,
+        ...(parsed.assetSpec.headline === undefined ? {} : { headline: parsed.assetSpec.headline }),
+        ...(parsed.assetSpec.subline === undefined ? {} : { subline: parsed.assetSpec.subline }),
+      })
+      await postProcessComfyOutput({
+        inputPath: textSourcePath,
+        outputPath: stagedOutputPath,
+        width: parsed.assetSpec.width,
+        height: parsed.assetSpec.height,
+        overlaySvg: overlay.toString('utf8'),
+      })
+      throwIfAborted(context.signal)
+      await rename(stagedOutputPath, outputPath)
+      published = true
+      // Review quantifies shadow, edge pollution and scale by aligning the published
+      // image against the product layer, so both references must outlive this attempt.
+      if (sceneCanvas) {
+        await copyFile(sceneCanvas.productLayerPath, resolve(assetsDir, assetId + '-product-layer.png'))
+        if (composedPath) await copyFile(composedPath, resolve(assetsDir, assetId + '-composed.png'))
+      }
+    } catch (error) {
+      const cleanupErrors: unknown[] = []
+      if (published) {
+        try { await rm(outputPath, { force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+      }
+      if (backedUp && backupPath) {
+        try {
+          this.onBeforeRestorePreviousAsset(backupPath)
+          await rename(backupPath, outputPath)
+          backedUp = false
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError)
+        }
+      }
+      try { await rm(attemptDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+      if (backupDirectory && !backedUp) {
+        try { await rm(backupDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+      }
+      if (cleanupErrors.length > 0) {
+        const retainedBackup = backedUp && backupPath ? '; previous asset retained at ' + backupPath : ''
+        throw new AggregateError([error, ...cleanupErrors], 'ComfyProvider generation cleanup failed' + retainedBackup)
+      }
+      throw error
+    }
+
+    const cleanupErrors: unknown[] = []
+    try { await rm(attemptDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    if (backupDirectory) {
+      try { await rm(backupDirectory, { recursive: true, force: true }) } catch (cleanupError) { cleanupErrors.push(cleanupError) }
+    }
+    if (cleanupErrors.length > 0) {
+      throw new AggregateError(cleanupErrors, 'ComfyProvider post-publication cleanup failed; published asset retained at ' + outputPath + (backupDirectory ? '; backup retained at ' + backupDirectory : ''))
+    }
+
+    return {
+      assetId,
+      providerId: this.id,
+      workflowId: workflow.meta.id,
+      seed: parsed.seed ?? 1,
+      outputPaths: [outputPath],
+      editableLayers: ['headline', 'subline'],
+      usage: { attempts: 1, successes: 1, cloudCalls: 0 },
+      warnings: [
+        'headline/subline 由本地 Sharp 后处理叠加；ComfyUI 仅生成无字场景图。',
+        ...(sceneCanvas ? ['场景蒙版白区覆盖率 ' + (sceneCanvas.maskCoverage * 100).toFixed(2) + '%；商品层已按 RMBG 商品蒙版在本地精确回贴，用干净场景参考清除生成背景中的商品残影，并混合干净场景恢复背景层次，按场景色度与方向光进行本地重打光及边缘羽化。'] : []),
+      ],
+      provenance: {
+        inputHashes: [inputHash],
+        promptVersion: workflow.meta.id,
+        createdAt: (context.now?.() ?? new Date()).toISOString(),
+        executionId: promptId,
+        requestHash: sha256(stableJson(parsed)),
+        workflowHash: sha256(stableJson(workflow)),
+        endpointOrigin: new URL(this.baseUrl).origin,
+      },
+    }
+    })
+  }
+
+  getCallCount(): number {
+    return this.callCount
+  }
+}

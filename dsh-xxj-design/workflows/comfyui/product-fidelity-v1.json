@@ -1,0 +1,134 @@
+{
+  "meta": {
+    "id": "product-fidelity-v1",
+    "version": 1,
+    "purpose": "Low-denoise product-preserving scene generation without text or watermark elements.",
+    "checkpoint": "realisticVisionV60B1_v51VAE.safetensors",
+    "denoise": 0.25,
+    "steps": 20,
+    "cfg": 6.5,
+    "sampler": "dpmpp_2m",
+    "scheduler": "karras",
+    "maxGenerationPixels": 1048576,
+    "bindings": {
+      "image": "1",
+      "positive": "2",
+      "negative": "3",
+      "width": "4",
+      "height": "4",
+      "seed": "5",
+      "denoise": "5"
+    },
+    "outputNodeId": "7"
+  },
+  "prompt": {
+    "1": {
+      "class_type": "LoadImage",
+      "inputs": {
+        "image": "product.png"
+      }
+    },
+    "2": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "a clean professional product photograph, original product preserved exactly, realistic studio scene, soft natural lighting, high detail, no words, no letters, no typography, no logo, no watermark",
+        "clip": [
+          "6",
+          1
+        ]
+      }
+    },
+    "3": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "text": "text, words, letters, typography, caption, logo, watermark, signature, label, deformed product, distorted product, changed product, duplicate product, extra objects, low quality, blurry",
+        "clip": [
+          "6",
+          1
+        ]
+      }
+    },
+    "4": {
+      "class_type": "ImageScale",
+      "inputs": {
+        "image": [
+          "1",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "width": 1024,
+        "height": 1024,
+        "crop": "disabled"
+      }
+    },
+    "5": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "6",
+          0
+        ],
+        "seed": 42,
+        "steps": 20,
+        "cfg": 6.5,
+        "sampler_name": "dpmpp_2m",
+        "scheduler": "karras",
+        "positive": [
+          "2",
+          0
+        ],
+        "negative": [
+          "3",
+          0
+        ],
+        "latent_image": [
+          "8",
+          0
+        ],
+        "denoise": 0.25
+      }
+    },
+    "6": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": {
+        "ckpt_name": "realisticVisionV60B1_v51VAE.safetensors"
+      }
+    },
+    "7": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "9",
+          0
+        ],
+        "filename_prefix": "product-fidelity-v1"
+      }
+    },
+    "8": {
+      "class_type": "VAEEncode",
+      "inputs": {
+        "pixels": [
+          "4",
+          0
+        ],
+        "vae": [
+          "6",
+          2
+        ]
+      }
+    },
+    "9": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "5",
+          0
+        ],
+        "vae": [
+          "6",
+          2
+        ]
+      }
+    }
+  }
+}

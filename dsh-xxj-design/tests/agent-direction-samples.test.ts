@@ -1,0 +1,741 @@
+import assert from 'node:assert/strict'
+import test, { after } from 'node:test'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import * as fsPromises from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import sharp from 'sharp'
+import { getCategoryProfile } from '../src/category/profile.ts'
+import { sha256 } from '../src/core/hash.ts'
+import { stableJson } from '../src/core/ids.ts'
+import type { GenerationRequest, GenerationResult, ImageProvider, ProductFacts, ProviderContext } from '../src/core/types.ts'
+import { verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
+import { produceVerifiedAgentDirectionSampleSet, type AgentDirectionSampleReviewInput } from '../src/agent/directionSamples.ts'
+import { scoreAgentDirectionSample } from '../src/agent/directionSampleScorer.ts'
+import {
+  createAgentTaskState,
+  transitionAgentTask,
+  verifyDirectionSampleReviews,
+  type AgentSourceImage,
+  type AgentTaskState,
+  type ProductGroup,
+} from '../src/agent/interaction.ts'
+import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
+import { completeAnalysisForTest, saveAnalysisForTest } from './agentSkuFixture.ts'
+import { loadComfyWorkflow } from '../src/providers/comfyWorkflow.ts'
+import { createAgentDirectionSampleTools } from '../src/tools/agentDirectionSamples.ts'
+
+const now = '2026-12-03T00:00:00.000Z'
+const storageKey = 'direction-sample-test-storage-key-at-least-32-chars'
+const fixtureDir = mkdtempSync(join(tmpdir(), 'dsh-direction-samples-'))
+const workflowPath = fileURLToPath(new URL('../workflows/comfyui/product-fidelity-v1.json', import.meta.url))
+const workflow = await loadComfyWorkflow(workflowPath)
+const workflowHash = sha256(stableJson(workflow))
+const sourcePng = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#c8a97e' } }).png().toBuffer()
+const alternateSourcePng = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#7e9ec8' } }).png().toBuffer()
+after(() => rmSync(fixtureDir, { recursive: true, force: true }))
+
+test('direction sampling healthcheck fails closed before generation or state changes', async (t) => {
+  let timeoutSignal: AbortSignal | undefined
+  const cases: Array<{ name: string; healthcheck: ImageProvider['healthcheck']; timeout?: number; expected: RegExp }> = [
+    { name: 'unhealthy', healthcheck: async () => ({ ok: false, detail: 'offline' }), expected: /healthcheck failed: offline/ },
+    { name: 'throws', healthcheck: async () => { throw new Error('probe-threw') }, expected: /healthcheck failed: probe-threw/ },
+    { name: 'timeout', healthcheck: async (context) => { timeoutSignal = context?.signal; return new Promise(() => {}) }, timeout: 5, expected: /healthcheck timed out after 5 ms/ },
+  ]
+  for (const [index, scenario] of cases.entries()) {
+    const state = await samplingState()
+    const anchor = new MemoryAgentTaskStateAnchor()
+    const directory = join(fixtureDir, 'healthcheck-' + index + '-state')
+    const outputDirectory = join(fixtureDir, 'healthcheck-' + index + '-output')
+    const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+    const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+    const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+    const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+    await store.save(initial)
+    await store.save(grouped)
+    await saveAnalysisForTest(store, analyzed)
+    const { provider, calls } = fakeProvider({ healthcheck: scenario.healthcheck })
+    const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, healthcheckTimeoutMs: scenario.timeout ?? 1_000, now: () => now })
+    await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), scenario.expected, scenario.name)
+    if (scenario.name === 'timeout') assert.equal(timeoutSignal?.aborted, true, 'timeout must abort the in-flight healthcheck')
+    assert.equal(calls.length, 0, scenario.name + ' must not generate')
+    assert.equal((await store.load(state.taskId)).revision, state.revision, scenario.name + ' must not advance revision')
+    assert.deepEqual(existsSync(outputDirectory) ? readdirSync(outputDirectory) : [], [], scenario.name + ' must not leave staging entries')
+    t.after(() => rmSync(directory, { recursive: true, force: true }))
+  }
+})
+
+function image(id: string, bytes: Buffer = sourcePng): AgentSourceImage {
+  const path = join(fixtureDir, id + '.png')
+  writeFileSync(path, bytes)
+  return { id, path, hash: sha256(bytes), width: 32, height: 32 }
+}
+
+function groupFor(sources: AgentSourceImage[], productId = 'product-1'): ProductGroup {
+  return { id: 'group-product-1', productId, sourceImageIds: sources.map((source) => source.id), primaryImageId: sources[0]!.id, status: 'grouped' }
+}
+
+function factsFor(sources: AgentSourceImage[], productId = 'product-1'): ProductFacts {
+  return {
+    productId,
+    sourceImages: sources,
+    facts: [{ key: 'product_type', value: '发夹', source: 'image', confidence: 'high', evidenceRefs: ['source:' + sources[0]!.id], requiresUserConfirmation: false }],
+    observedVisuals: ['一对发夹'], uncertainties: [], forbiddenClaims: [], skuMetadata: [],
+  }
+}
+
+async function samplingState(sources = [image('sample-source')], productId = 'product-1'): Promise<AgentTaskState> {
+  const initial = await createAgentTaskState({ sourceImages: sources, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [groupFor(sources, productId)] }, now, { storageKey })
+  return completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [factsFor(sources, productId)] }, now, { storageKey })
+}
+
+const reviewer = async (input: AgentDirectionSampleReviewInput) => scoreAgentDirectionSample({
+  candidate: input.candidate, sourceImage: input.sourceImage, imagePath: input.imagePath,
+  imageHash: input.imageHash, width: input.width, height: input.height,
+})
+
+function fakeProvider(options: { id?: string; localOnly?: boolean; maxBatch?: number; cloudCalls?: number; endpointOrigin?: string; requestHash?: string; inputHashes?: string[]; duplicatePixels?: boolean; outputRoot?: string; healthcheck?: ImageProvider['healthcheck']; onGenerate?: (request: GenerationRequest) => Promise<void> | void } = {}) {
+  const calls: GenerationRequest[] = []
+  const contexts: ProviderContext[] = []
+  const outputs: string[] = []
+  let sequence = 0
+  const provider: ImageProvider = {
+    id: options.id ?? 'comfyui',
+    capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: options.maxBatch ?? 1, supportedRatios: ['1:1'], localOnly: options.localOnly ?? true, costPerImage: 0 },
+    healthcheck: options.healthcheck ?? (async () => ({ ok: true })),
+    generate: async (request, context): Promise<GenerationResult> => {
+      contexts.push(context)
+      if (context?.signal?.aborted) throw new Error('generation aborted')
+      calls.push(request)
+      await options.onGenerate?.(request)
+      sequence += 1
+      const outputPath = join(options.outputRoot ?? fixtureDir, 'sample-output-' + sequence + '-' + Math.random().toString(16).slice(2) + '.png')
+      const background = options.duplicatePixels ? '#c8a97e' : ['#d8c3a5', '#eeeeee', '#c7d3cc'][(sequence - 1) % 3] ?? '#c7d3cc'
+      const bytes = await sharp({ create: { width: 48, height: 48, channels: 3, background } })
+        .png(options.duplicatePixels ? { compressionLevel: sequence } : {}).toBuffer()
+      writeFileSync(outputPath, bytes)
+      outputs.push(outputPath)
+      return {
+        assetId: request.assetSpec.id, providerId: 'comfyui', workflowId: workflow.meta.id, seed: request.seed,
+        outputPaths: [outputPath], editableLayers: [], usage: { attempts: 1, successes: 1, cloudCalls: options.cloudCalls ?? 0 }, warnings: [],
+        provenance: { inputHashes: options.inputHashes ?? request.sourceImages.map((path) => sha256(readFileSync(path))), promptVersion: workflow.meta.id, createdAt: now, executionId: 'execution-' + sequence, requestHash: options.requestHash ?? sha256(stableJson(request)), workflowHash, endpointOrigin: options.endpointOrigin ?? 'http://127.0.0.1:8188' },
+      }
+    },
+  }
+  return { provider, calls, contexts, outputs }
+}
+
+test('direction sampling reuses the supplied workflow object for every generation', async () => {
+  const state = await samplingState()
+  const { provider, contexts } = fakeProvider()
+  const executionWorkflow = structuredClone(workflow)
+  await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory: join(fixtureDir, 'workflow-identity-output'),
+    providerOutputRoot: fixtureDir,
+    workflowPath,
+    execution: { workflow: executionWorkflow, workflowPath, comfyBaseUrl: 'http://127.0.0.1:8188' },
+    reviewer,
+    now: () => now,
+  })
+  assert.equal(contexts.length, 3)
+  for (const context of contexts) {
+    assert.equal(context.workflow, executionWorkflow)
+    assert.equal(context.workflowPath, workflowPath)
+    assert.equal(context.comfyBaseUrl, 'http://127.0.0.1:8188')
+  }
+})
+
+test('three real local samples bind evidence, commit atomically and cold restore', async (t) => {
+  const state = await samplingState()
+  const outputDirectory = join(fixtureDir, 'success-output')
+  const { provider, calls, outputs } = fakeProvider()
+  const factsBefore = stableJson(state.productAnalyses)
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, { outputDirectory, providerOutputRoot: fixtureDir, workflowPath, reviewer, now: () => now })
+  assert.equal(calls.length, 3)
+  assert.equal(stableJson(state.productAnalyses), factsBefore)
+  assert.deepEqual(calls[1]!.prompt.subjectLocks, calls[0]!.prompt.subjectLocks)
+  assert.deepEqual(calls[2]!.prompt.subjectLocks, calls[0]!.prompt.subjectLocks)
+  const promptsWithoutSeed = calls.map(({ seed: _seed, ...request }) => stableJson(request))
+  assert.equal(new Set(promptsWithoutSeed).size, 3)
+  for (const [index, candidate] of produced.candidates.entries()) {
+    const prompt = calls[index]!.prompt
+    assert.ok(prompt.positivePrompt.includes(candidate.directionId))
+    for (const color of candidate.palette) assert.ok(prompt.positivePrompt.includes(color))
+    assert.ok(prompt.positivePrompt.includes(candidate.backgroundGuidance))
+    assert.ok(prompt.positivePrompt.includes(candidate.composition))
+    assert.ok(prompt.positivePrompt.includes(candidate.lighting))
+    assert.ok(prompt.positivePrompt.includes(candidate.positiveHint!))
+    assert.ok(prompt.negativePrompt.includes(candidate.negativeHint!))
+    assert.equal(prompt.sceneBrief, candidate.backgroundGuidance)
+    assert.ok(prompt.compositionBrief.includes(candidate.composition))
+    assert.equal(prompt.lightingBrief, candidate.lighting)
+    assert.equal(prompt.workflowRoute, 'comfyui-img2img')
+    assert.ok(prompt.controlHints.includes('direction-sample'))
+  }
+  assert.equal(produced.reviews.length, 3)
+  assert.equal(outputs.every((outputPath) => !existsSync(outputPath)), true, 'provider raw outputs must be removed after verified copy')
+  assert.equal(Object.isFrozen(produced.evidence), true)
+  assert.equal(produced.evidence.providerId, 'comfyui')
+  assert.equal(produced.evidence.cloudCalls, 0)
+  assert.equal(produced.evidence.endpointOrigin, 'http://127.0.0.1:8188')
+  assert.equal(produced.evidence.workflowHash, workflowHash)
+  assert.equal(new Set(produced.reviews.map((review) => review.imageHash)).size, 3)
+  assert.equal(existsSync(calls[0]!.sourceImages[0]!), false)
+  assert.equal(sha256(readFileSync(state.sourceImages[0]!.path)), state.sourceImages[0]!.hash)
+
+  const selected = transitionAgentTask(state, { type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: produced.evidence }, now, { storageKey })
+  assert.equal(selected.phase, 'direction-selection')
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'state-success')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  await store.save(selected)
+  const coldStore = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const restored = await coldStore.load(state.taskId)
+  assert.equal(restored.revision, selected.revision)
+  assert.deepEqual(restored.directionSampleEvidence, selected.directionSampleEvidence)
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('direction sampling forwards the abort signal and stops before the next provider call', async () => {
+  const state = await samplingState()
+  const controller = new AbortController()
+  const { provider, calls, contexts } = fakeProvider({ onGenerate: () => controller.abort() })
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory: join(fixtureDir, 'aborted-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer, signal: controller.signal,
+  }), /generation aborted/)
+  assert.equal(calls.length, 1)
+  assert.equal(contexts.length, 2)
+  assert.equal(contexts[0]?.signal, controller.signal)
+  assert.equal(contexts[1]?.signal, controller.signal)
+})
+
+test('direction sampling rejects non-local or batched providers before generation', async () => {
+  const state = await samplingState()
+  for (const options of [{ id: 'fake' }, { localOnly: false }, { maxBatch: 2 }]) {
+    const { provider, calls } = fakeProvider(options)
+    await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, { outputDirectory: join(fixtureDir, 'rejected'), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /local ComfyUI provider/)
+    assert.equal(calls.length, 0)
+  }
+})
+
+test('direction sampling rejects forged request and input hash provenance', async () => {
+  const state = await samplingState()
+  for (const options of [{ requestHash: '0'.repeat(64) }, { inputHashes: ['0'.repeat(64)] }]) {
+    const { provider } = fakeProvider(options)
+    await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, { outputDirectory: join(fixtureDir, 'forged-provenance-' + Math.random().toString(16).slice(2)), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /provenance/i)
+  }
+})
+
+test('multi-source groups fail closed instead of silently selecting the primary image', async () => {
+  const state = await samplingState([image('multi-a'), image('multi-b', alternateSourcePng)])
+  const { provider, calls } = fakeProvider()
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, { outputDirectory: join(fixtureDir, 'multi-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /exactly one source image/)
+  assert.equal(calls.length, 0)
+})
+
+test('provider cloud usage, non-loopback provenance and tampered evidence are rejected', async (t) => {
+  const state = await samplingState()
+  const cloud = fakeProvider({ cloudCalls: 1 })
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', cloud.provider, { outputDirectory: join(fixtureDir, 'cloud-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /zero cloud calls/)
+  const remote = fakeProvider({ endpointOrigin: 'https://example.com' })
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', remote.provider, { outputDirectory: join(fixtureDir, 'remote-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /loopback|origin|endpoint/i)
+
+  const local = fakeProvider()
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', local.provider, { outputDirectory: join(fixtureDir, 'tamper-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer })
+  const tampered = structuredClone(produced.evidence) as typeof produced.evidence
+  ;(tampered.executions as Array<{ outputHash: string }>)[0]!.outputHash = sha256('tampered')
+  const group = state.groups[0]!
+  await assert.rejects(verifyAgentDirectionSampleEvidence(tampered, {
+    taskId: state.taskId, productId: 'product-1',
+    sourceImages: group.sourceImageIds.map((id) => state.sourceImages.find((source) => source.id === id)!),
+    analysis: state.productAnalyses[0]!, categoryProfile: state.categoryProfile!, candidates: produced.candidates, reviews: produced.reviews,
+  }), /output|hash|match/i)
+  t.after(() => rmSync(join(fixtureDir, 'tamper-output'), { recursive: true, force: true }))
+})
+
+test('host tool persists verified samples, hides paths and rejects extra fields or stale revisions', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'tool-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  const { provider, calls, contexts } = fakeProvider()
+  const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory: join(fixtureDir, 'tool-output'), now: () => now })
+  await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1', provider: 'cloud' } as never), /Unrecognized key|strict/i)
+  await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision - 1, productId: 'product-1' }), /revision conflict/)
+  assert.equal(calls.length, 0)
+  const controller = new AbortController()
+  const result = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }, { signal: controller.signal })
+  assert.equal(contexts.length, 3)
+  assert.equal(contexts.every((context) => context.signal === controller.signal), true)
+  assert.equal(result.revision, state.revision + 1)
+  assert.equal(result.phase, 'direction-selection')
+  assert.equal(result.reviews.length, 3)
+  assert.equal(JSON.stringify(result).includes('imagePath'), false)
+  assert.equal(JSON.stringify(result).includes(storageKey), false)
+  const cold = await new FileAgentTaskStateStore({ directory, storageKey, anchor }).load(state.taskId)
+  assert.equal(cold.directionSampleEvidence['product-1']?.sampleSetId, result.sampleSetId)
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('host tool does not commit samples when task state changes during generation', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'tool-cas-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  let changed = false
+  const { provider, calls } = fakeProvider({ onGenerate: async () => {
+    if (!changed) {
+      changed = true
+      const failed = transitionAgentTask(analyzed, { type: 'failed', code: 'concurrent-change', message: 'state changed during sampling' }, now, { storageKey })
+      await store.save(failed)
+    }
+  } })
+  const outputDirectory = join(fixtureDir, 'tool-cas-output')
+  const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now })
+  await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), /changed while direction samples were generated/)
+  assert.equal(calls.length, 3)
+  assert.equal(existsSync(join(outputDirectory, state.taskId, sha256('product-1'))), false, 'CAS failure must not publish a final sample directory')
+  assert.equal(readdirSync(outputDirectory).length, 0, 'CAS failure must remove staging directories')
+  const cold = await store.load(state.taskId)
+  assert.equal(cold.phase, 'failed')
+  assert.deepEqual(cold.directionSampleEvidence, {})
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+
+test('host tool rejects reviewers without deterministic scorer metadata', async (t) => {
+  const state = await samplingState()
+  const { provider, calls } = fakeProvider()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: join(fixtureDir, 'unscored-state'), storageKey, anchor,
+    provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory: join(fixtureDir, 'unscored-output'), reviewer: (() => ({ scores: { productFidelity: 92, brandFit: 88, platformReadability: 90, composition: 86, differentiation: 84 }, issues: [] })) as unknown as typeof reviewer,
+  })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  const store = new FileAgentTaskStateStore({ directory: join(fixtureDir, 'unscored-state'), storageKey, anchor })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), /deterministic scorer metadata/)
+  assert.equal(calls.length, 1)
+  t.after(() => rmSync(join(fixtureDir, 'unscored-state'), { recursive: true, force: true }))
+  t.after(() => rmSync(join(fixtureDir, 'unscored-output'), { recursive: true, force: true }))
+})
+
+test('deterministic reviewer scores are persisted, cold-verified and tamper rejected', async (t) => {
+  const state = await samplingState()
+  const { provider } = fakeProvider()
+  const deterministicReviewer = async (input: AgentDirectionSampleReviewInput) => {
+    const result = await scoreAgentDirectionSample({
+      candidate: input.candidate,
+      sourceImage: input.sourceImage,
+      imagePath: input.imagePath,
+      imageHash: input.imageHash,
+      width: input.width,
+      height: input.height,
+    })
+    return { scores: result.scores, issues: result.issues, scorer: result.scorer }
+  }
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory: join(fixtureDir, 'deterministic-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer: deterministicReviewer, now: () => now,
+  })
+  assert.equal(produced.reviews.every((review) => review.scorer?.name === 'deterministic-pixel-v1'), true)
+  const selected = transitionAgentTask(state, { type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: produced.evidence }, now, { storageKey })
+  assert.equal(selected.phase, 'direction-selection')
+  assert.equal(selected.directionReviews['product-1']?.[0]?.scorer?.version, 2)
+
+  const tampered = structuredClone(produced.reviews) as typeof produced.reviews
+  tampered[0]!.scores.productFidelity = 0
+  await assert.rejects(verifyDirectionSampleReviews(tampered, {
+    expectedSampleSetId: produced.evidence.sampleSetId,
+    sourceImage: state.sourceImages[0],
+    candidates: produced.candidates,
+  }), /scores do not match/)
+  t.after(() => rmSync(join(fixtureDir, 'deterministic-output'), { recursive: true, force: true }))
+})
+
+test('direction sampling rejects identical decoded pixels even when PNG bytes differ', async () => {
+  const state = await samplingState()
+  const { provider, calls, outputs } = fakeProvider({ duplicatePixels: true })
+  const outputDirectory = join(fixtureDir, 'duplicate-pixels-output')
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory, providerOutputRoot: fixtureDir, workflowPath, reviewer,
+  }), /distinct decoded pixel images/)
+  assert.equal(calls.length, 3)
+  assert.equal(outputs.every((outputPath) => !existsSync(outputPath)), true, 'failed sampling must remove provider raw outputs')
+  assert.equal(readdirSync(outputDirectory).length, 0, 'failed sampling must remove copied final files')
+})
+
+test('deterministic reviewer cannot forge or clear issues', async () => {
+  const state = await samplingState()
+  const { provider, calls } = fakeProvider()
+  const forgedReviewer = async (input: AgentDirectionSampleReviewInput) => {
+    const result = await scoreAgentDirectionSample({
+      candidate: input.candidate, sourceImage: input.sourceImage, imagePath: input.imagePath,
+      imageHash: input.imageHash, width: input.width, height: input.height,
+    })
+    return { scores: result.scores, issues: ['forged'], scorer: result.scorer }
+  }
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory: join(fixtureDir, 'forged-issues-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer: forgedReviewer,
+  }), /issues do not match/)
+  assert.equal(calls.length, 3)
+})
+
+test('source and snapshot mutations during provider execution fail closed', async () => {
+  const sourceState = await samplingState()
+  const changedSource = fakeProvider({ onGenerate: () => writeFileSync(sourceState.sourceImages[0]!.path, 'changed') })
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(sourceState, 'product-1', changedSource.provider, { outputDirectory: join(fixtureDir, 'changed-source-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /source or output hash|source image hash/i)
+
+  const snapshotState = await samplingState()
+  const changedSnapshot = fakeProvider({ onGenerate: (request) => writeFileSync(request.sourceImages[0]!, 'changed snapshot') })
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(snapshotState, 'product-1', changedSnapshot.provider, { outputDirectory: join(fixtureDir, 'changed-snapshot-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /source or output hash|snapshot/i)
+})
+
+
+test('provider outputs outside the configured root are rejected without deletion', async () => {
+  const state = await samplingState()
+  const allowedRoot = join(fixtureDir, 'allowed-provider-root')
+  const outsideRoot = join(fixtureDir, 'outside-provider-root')
+  mkdirSync(allowedRoot, { recursive: true })
+  mkdirSync(outsideRoot, { recursive: true })
+  const { provider, outputs } = fakeProvider({ outputRoot: outsideRoot })
+  const outputDirectory = join(fixtureDir, 'outside-provider-output')
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory, providerOutputRoot: allowedRoot, workflowPath, reviewer,
+  }), /outside the allowed provider root/)
+  assert.equal(outputs.length, 1)
+  assert.equal(existsSync(outputs[0]!), true, 'an untrusted outside path must not be recursively deleted')
+  assert.equal(readdirSync(outputDirectory).length, 0)
+})
+
+test('host tool hashes product ids into one safe directory segment', async (t) => {
+  const productId = '../escaped-product'
+  const state = await samplingState([image('traversal-source')], productId)
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'traversal-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  const { provider, calls } = fakeProvider()
+  const outputDirectory = join(fixtureDir, 'traversal-output')
+  const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now })
+  const result = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId })
+  assert.equal(calls.length, 3)
+  assert.deepEqual(readdirSync(join(outputDirectory, state.taskId)), [sha256(productId)])
+  assert.equal(existsSync(join(fixtureDir, 'escaped-product')), false)
+  assert.equal(result.productId, productId)
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('direction retry reconciles an uncommitted publication after cold-read recovery', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'uncommitted-recovery-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  const { provider } = fakeProvider()
+  const outputDirectory = join(fixtureDir, 'uncommitted-recovery-output')
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now,
+  })
+  const originalLoad = FileAgentTaskStateStore.prototype.load
+  const originalLease = FileAgentTaskStateStore.prototype.withTaskLease
+  let failReads = false
+  let failNextSave = true
+  FileAgentTaskStateStore.prototype.withTaskLease = async function <T>(
+    taskId: string,
+    work: (state: AgentTaskState, save: (next: AgentTaskState) => Promise<void>) => Promise<T>,
+  ): Promise<T> {
+    if (failReads) throw new Error('injected-cold-read-failure')
+    return originalLease.call(this, taskId, (current, save) => work(current, async (next) => {
+      if (next.revision === state.revision + 1 && failNextSave) {
+        failNextSave = false
+        failReads = true
+        throw new Error('injected-pre-commit-save-failure')
+      }
+      await save(next)
+    })) as Promise<T>
+  }
+  try {
+    await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), (error: unknown) => {
+      assert.ok(error instanceof AggregateError)
+      assert.match(String(error.errors[0]), /injected-pre-commit-save-failure/)
+      assert.match(String(error.errors[1]), /injected-cold-read-failure/)
+      assert.equal(error.errors.length, 2)
+      return true
+    })
+    const finalDirectory = join(outputDirectory, state.taskId, sha256('product-1'))
+    const receiptPath = join(finalDirectory, '.agent-direction-publication.json')
+    assert.equal(existsSync(finalDirectory), true, 'unknown commit status must preserve final evidence')
+    assert.equal(existsSync(receiptPath), true, 'unknown commit status must preserve the recovery receipt')
+    const cold = await originalLoad.call(store, state.taskId)
+    assert.equal(cold.directionSampleEvidence['product-1'], undefined)
+
+    failReads = false
+    const retried = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' })
+    assert.equal(retried.phase, 'direction-selection')
+    assert.equal(existsSync(receiptPath), false, 'successful retry must remove the stale recovery receipt')
+    const committed = await originalLoad.call(store, state.taskId)
+    assert.ok((committed.directionSampleEvidence['product-1']?.sampleSetId.length ?? 0) > 0)
+  } finally {
+    FileAgentTaskStateStore.prototype.withTaskLease = originalLease
+  }
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('unknown cold-read commit status preserves published direction evidence', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'unknown-commit-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  const { provider } = fakeProvider()
+  const outputDirectory = join(fixtureDir, 'unknown-commit-output')
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now,
+    cleanupStagingDirectory: async (path) => {
+      if (path.includes('-staging-')) throw new Error('injected-staging-cleanup-failure')
+      await fsPromises.rm(path, { recursive: true, force: true })
+    },
+  })
+  const originalLoad = FileAgentTaskStateStore.prototype.load
+  const originalLease = FileAgentTaskStateStore.prototype.withTaskLease
+  let failReads = false
+  FileAgentTaskStateStore.prototype.withTaskLease = async function <T>(
+    taskId: string,
+    work: (state: AgentTaskState, save: (next: AgentTaskState) => Promise<void>) => Promise<T>,
+  ): Promise<T> {
+    if (failReads) throw new Error('injected-cold-read-failure')
+    return originalLease.call(this, taskId, (current, save) => work(current, async (next) => {
+      await save(next)
+      if (next.revision === state.revision + 1) {
+        failReads = true
+        throw new Error('injected-post-save-failure')
+      }
+    })) as Promise<T>
+  }
+  try {
+    await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), (error: unknown) => {
+      assert.ok(error instanceof AggregateError)
+      assert.match(String(error.errors[0]), /injected-post-save-failure/)
+      assert.match(String(error.errors[1]), /injected-cold-read-failure/)
+      assert.equal(error.errors.length, 3)
+      assert.match(String(error.errors[2]), /injected-staging-cleanup-failure/)
+      return true
+    })
+    const finalDirectory = join(outputDirectory, state.taskId, sha256('product-1'))
+    assert.equal(existsSync(finalDirectory), true, 'unknown commit status must preserve final evidence')
+    const cold = await originalLoad.call(store, state.taskId)
+    assert.ok((cold.directionSampleEvidence['product-1']?.sampleSetId.length ?? 0) > 0)
+  } finally {
+    FileAgentTaskStateStore.prototype.withTaskLease = originalLease
+  }
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('host tool returns committed samples with a warning when staging cleanup fails', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'committed-cleanup-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  const { provider } = fakeProvider()
+  const outputDirectory = join(fixtureDir, 'committed-cleanup-output')
+  let injected = false
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now,
+    cleanupStagingDirectory: async (path) => {
+      if (path.includes('-staging-')) {
+        injected = true
+        throw new Error('injected-staging-cleanup-failure')
+      }
+      await fsPromises.rm(path, { recursive: true, force: true })
+    },
+  })
+  try {
+    const result = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' })
+    assert.equal(injected, true)
+    assert.equal(result.revision, state.revision + 1)
+    assert.equal(result.phase, 'direction-selection')
+    assert.equal(result.warnings?.length, 1)
+    assert.match(result.warnings![0]!, /committed, but staging cleanup failed/)
+    const cold = await new FileAgentTaskStateStore({ directory, storageKey, anchor }).load(state.taskId)
+    assert.equal(cold.directionSampleEvidence['product-1']?.sampleSetId, result.sampleSetId)
+    await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), /revision conflict/)
+  } finally {
+    // The injected cleanup dependency is scoped to this tool instance.
+  }
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('host tool serializes concurrent direction publications for the same task and product', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'concurrent-direction-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolveGate) => { releaseFirst = resolveGate })
+  let markFirstStarted!: () => void
+  const firstStarted = new Promise<void>((resolveStarted) => { markFirstStarted = resolveStarted })
+  let generateCalls = 0
+  const { provider, calls } = fakeProvider({
+    onGenerate: async () => {
+      generateCalls += 1
+      if (generateCalls === 1) {
+        markFirstStarted()
+        await firstGate
+      }
+    },
+  })
+  const outputDirectory = join(fixtureDir, 'concurrent-direction-output')
+  const toolOptions = {
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now,
+  }
+  const tools = createAgentDirectionSampleTools(toolOptions)
+  const concurrentTools = createAgentDirectionSampleTools(toolOptions)
+  const input = { taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }
+  const firstPromise = tools.sampleAgentDirections.execute(input)
+  let secondSettled = false
+  let secondPromise!: ReturnType<typeof tools.sampleAgentDirections.execute>
+  try {
+    await firstStarted
+    secondPromise = concurrentTools.sampleAgentDirections.execute(input)
+    void secondPromise.then(() => { secondSettled = true }, () => { secondSettled = true })
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 25))
+    assert.equal(calls.length, 1)
+    assert.equal(secondSettled, false)
+    releaseFirst()
+    const [firstOutcome, secondOutcome] = await Promise.allSettled([firstPromise, secondPromise])
+    assert.equal(firstOutcome.status, 'fulfilled')
+    assert.equal(firstOutcome.value.revision, state.revision + 1)
+    assert.equal(firstOutcome.value.phase, 'direction-selection')
+    assert.equal(secondOutcome.status, 'rejected')
+    assert.match(String(secondOutcome.reason), /revision conflict/)
+    assert.equal(calls.length, 3)
+    const cold = await new FileAgentTaskStateStore({ directory, storageKey, anchor }).load(state.taskId)
+    assert.equal(cold.directionSampleEvidence['product-1']?.sampleSetId, firstOutcome.value.sampleSetId)
+    const finalDirectory = join(outputDirectory, state.taskId, sha256('product-1'))
+    assert.equal(existsSync(finalDirectory), true)
+    assert.equal(readdirSync(outputDirectory).some((name) => name.includes('-staging-')), false)
+  } finally {
+    releaseFirst()
+  }
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('abort keeps the publication lock until a started operation settles', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'abort-concurrent-direction-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolveGate) => { releaseFirst = resolveGate })
+  let markFirstStarted!: () => void
+  const firstStarted = new Promise<void>((resolveStarted) => { markFirstStarted = resolveStarted })
+  let generateCalls = 0
+  const { provider } = fakeProvider({
+    onGenerate: async () => {
+      generateCalls += 1
+      if (generateCalls === 1) {
+        markFirstStarted()
+        await firstGate
+      }
+    },
+  })
+  const outputDirectory = join(fixtureDir, 'abort-concurrent-direction-output')
+  const toolOptions = {
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now,
+  }
+  const firstTools = createAgentDirectionSampleTools(toolOptions)
+  const secondTools = createAgentDirectionSampleTools(toolOptions)
+  const input = { taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }
+  const controller = new AbortController()
+  const firstPromise = firstTools.sampleAgentDirections.execute(input, { signal: controller.signal })
+  let firstSettled = false
+  void firstPromise.then(() => { firstSettled = true }, () => { firstSettled = true })
+
+  try {
+    await firstStarted
+    controller.abort(new Error('abort during direction generation'))
+    let secondSettled = false
+    const secondPromise = secondTools.sampleAgentDirections.execute(input)
+    void secondPromise.then(() => { secondSettled = true }, () => { secondSettled = true })
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 25))
+    assert.equal(generateCalls, 1)
+    assert.equal(firstSettled, false, 'started operation must drain instead of reporting a false abort')
+    assert.equal(secondSettled, false)
+
+    const queuedController = new AbortController()
+    const queuedPromise = secondTools.sampleAgentDirections.execute(input, { signal: queuedController.signal })
+    queuedController.abort(new Error('queued operation cancelled'))
+    await assert.rejects(queuedPromise, /queued operation cancelled/)
+
+    releaseFirst()
+    await assert.rejects(firstPromise, /generation aborted/)
+    const secondResult = await secondPromise
+    assert.equal(secondResult.revision, state.revision + 1)
+    assert.equal(secondSettled, true)
+    const finalDirectory = join(outputDirectory, state.taskId, sha256('product-1'))
+    assert.equal(existsSync(finalDirectory), true)
+    assert.equal(readdirSync(outputDirectory).some((name) => name.includes('-staging-')), false)
+  } finally {
+    releaseFirst()
+  }
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})

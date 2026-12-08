@@ -1,0 +1,69 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { GenerationRequest, GenerationResult } from '../src/core/types.ts'
+import { CloudProvider } from '../src/providers/cloudProvider.ts'
+import { ProviderGenerationError } from '../src/providers/generationError.ts'
+
+function request(): GenerationRequest {
+  return {
+    idempotencyKey: 'cloud-1',
+    assetSpec: { id: 'asset-1', kind: 'main', role: 'main-square', salesTask: 'test', width: 100, height: 100, sourceImageId: 'source', requiredFacts: [], priority: 1 },
+    sourceImages: ['source.png'],
+    prompt: { positivePrompt: 'p', negativePrompt: 'n', subjectLocks: [], sceneBrief: 's', lightingBrief: 'l', compositionBrief: 'c', colorBrief: 'c', controlHints: [], textExclusion: [], uncertaintyFlags: [], workflowRoute: 'cloud-explore', confidence: 1, reasoningSummary: 'test' },
+    providerId: 'seedream',
+    budget: { allowCloud: true, maxCloudCalls: 1, maxTotalCalls: 1 },
+    privacy: { allowUpload: true },
+  }
+}
+
+const generated: GenerationResult = {
+  assetId: 'asset-1', providerId: 'transport', model: 'transport-model', outputPaths: ['cloud://one.png'], editableLayers: [],
+  usage: { attempts: 1, successes: 1, cloudCalls: 0 }, warnings: [],
+  provenance: { inputHashes: [], promptVersion: 'cloud-v1', createdAt: new Date(0).toISOString() },
+}
+
+test('CloudProvider is disabled by default and never performs implicit network calls', async () => {
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test' })
+  assert.equal((await provider.healthcheck()).ok, false)
+  await assert.rejects(provider.generate(request(), {}), /disabled/)
+})
+
+test('CloudProvider enforces cloud budget and upload permission before transport', async () => {
+  let calls = 0
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test', transport: { generate: async () => { calls += 1; return generated } } })
+  const noCloud = request(); noCloud.budget = { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 }
+  await assert.rejects(provider.generate(noCloud, {}), /allowCloud=true/)
+  const noUpload = request(); noUpload.privacy = { allowUpload: false }
+  await assert.rejects(provider.generate(noUpload, {}), /upload permission/)
+  assert.equal(calls, 0)
+})
+
+test('CloudProvider preserves structured usage for failed and retried transport calls', async () => {
+  let calls = 0
+  const provider = new CloudProvider({ id: 'seedream', model: 'test-model', transport: { async generate() { calls += 1; throw new Error('boom') } } })
+  await assert.rejects(provider.generate(request(), {}), (error: unknown) => {
+    assert.ok(error instanceof ProviderGenerationError)
+    assert.deepEqual(error.usage, { attempts: 1, cloudCalls: 1, retry: false })
+    return true
+  })
+  await assert.rejects(provider.generate(request(), {}), (error: unknown) => {
+    assert.ok(error instanceof ProviderGenerationError)
+    assert.deepEqual(error.usage, { attempts: 1, cloudCalls: 1, retry: true })
+    return true
+  })
+  assert.equal(calls, 2)
+  assert.equal(provider.getCallCount(), 2)
+})
+
+test('CloudProvider counts cloud usage and caches by idempotency key', async () => {
+  let calls = 0
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test', transport: { generate: async () => { calls += 1; return generated } } })
+  const first = await provider.generate(request(), {})
+  const second = await provider.generate(request(), {})
+  assert.equal(first.model, 'transport-model')
+  assert.equal(first.usage.cloudCalls, 1)
+  assert.deepEqual(second.outputPaths, first.outputPaths)
+  assert.match(second.warnings.join(' '), /Idempotent cache hit/)
+  assert.equal(calls, 1)
+  assert.equal(provider.getCallCount(), 1)
+})

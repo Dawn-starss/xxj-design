@@ -1,0 +1,72 @@
+{
+  "name": "dsh-xxj-design-host",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "DSH host tools for the dsh-xxj-design agent closure",
+  "exports": {
+    ".": "./index.js",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs"
+  },
+  "files": [
+    "index.js",
+    "host.js",
+    "vision-understanding.js",
+    "native-attachment-intake.js",
+    "native-session-tools.js",
+    "product-page-skill.js",
+    "lifecycle.js",
+    "errors.js",
+    "settings-config.js",
+    "credentials.js",
+    "cordis.patch.yml",
+    "README.md",
+    "icon.svg",
+    "docs/DETAIL.md",
+    "docs/DSH_PLUGIN_STANDARDS.md",
+    "docs/FRONTEND_BACKEND_BOUNDARY.md",
+    "gui-service.js",
+    "gui-detail.js",
+    "gui-task-upload.js",
+    "client/create-view.js",
+    "client.js",
+    "client/gui.html",
+    "client/gui-server.js",
+    "client/app.js",
+    "client/detail-view.js",
+    "client/ui-core.js",
+    "client/tokens.css",
+    "client/components.css",
+    "locale/en.json",
+    "locale/zh.json",
+    "skills/product-page-designer/SKILL.md",
+    "skills/product-page-designer/references/current-capabilities.md"
+  ],
+  "dependencies": {
+    "dsh-xxj-design": "file:../dsh-xxj-design"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  }
+}

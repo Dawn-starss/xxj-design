@@ -1,0 +1,89 @@
+import { z } from 'zod'
+import {
+  buildAgentDeliveryContract,
+  planAgentDeliveryInputSchema,
+  summarizeAgentDelivery,
+  type AgentDeliveryContract,
+  type AgentDeliverySummary,
+} from '../agent/delivery.ts'
+import {
+  getNextAgentTaskAction,
+  transitionAgentTask,
+  type AgentTaskPhase,
+  type AgentTaskState,
+} from '../agent/interaction.ts'
+import { FileAgentTaskStateStore, type AgentTaskStateAnchor } from '../agent/taskStateStore.ts'
+import type { ToolDefinition } from './index.ts'
+
+export interface AgentDeliveryToolHostOptions {
+  readonly stateDirectory: string
+  readonly storageKey: Uint8Array | string
+  readonly anchor: AgentTaskStateAnchor
+  readonly now?: (() => string) | undefined
+}
+
+export interface AgentDeliveryMutationInput {
+  readonly taskId: string
+  readonly expectedRevision: number
+  readonly products: z.infer<typeof planAgentDeliveryInputSchema>['products']
+}
+
+export interface AgentDeliveryToolResult {
+  readonly taskId: string
+  readonly revision: number
+  readonly phase: AgentTaskPhase
+  readonly nextAction: ReturnType<typeof getNextAgentTaskAction>
+  readonly delivery: AgentDeliveryContract
+  readonly deliverySummary: AgentDeliverySummary
+}
+
+const inputSchema = planAgentDeliveryInputSchema.extend({
+  taskId: z.string().regex(/^agent_task_[a-f0-9]{24}$/),
+  expectedRevision: z.number().int().nonnegative(),
+}).strict()
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const nested of Object.values(value as Record<string, unknown>)) deepFreeze(nested)
+  }
+  return value
+}
+
+/** Build and sign a complete product-page delivery plan before any production work starts. */
+export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): ToolDefinition<AgentDeliveryMutationInput, Promise<AgentDeliveryToolResult>> {
+  const store = new FileAgentTaskStateStore({ directory: options.stateDirectory, storageKey: options.storageKey, anchor: options.anchor })
+  return {
+    name: 'plan_agent_delivery',
+    description: 'Plan dynamic main/detail images, title candidates, selling points, specifications, SKU source mappings and publish checks',
+    sideEffects: 'local-write',
+    execute: async (input) => {
+      const parsed = inputSchema.parse(input)
+      const state = await store.load(parsed.taskId)
+      if (state.phase !== 'direction-selection') throw new Error('Delivery planning requires completed direction selection')
+      if (state.revision !== parsed.expectedRevision) throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
+      if (state.delivery) throw new Error('A signed delivery plan is immutable')
+      const now = options.now?.() ?? new Date().toISOString()
+      const delivery = buildAgentDeliveryContract({
+        createdAt: now,
+        groups: state.groups,
+        sourceImages: state.sourceImages,
+        productAnalyses: state.productAnalyses,
+        categoryProfile: state.categoryProfile!,
+        selectedDirections: state.selectedDirections,
+        skuPlans: state.skuPlans,
+        productInputs: parsed.products,
+      })
+      const planned = transitionAgentTask(state, { type: 'delivery-planned', delivery }, now, { storageKey: options.storageKey })
+      await store.save(planned)
+      return deepFreeze({
+        taskId: planned.taskId,
+        revision: planned.revision,
+        phase: planned.phase,
+        nextAction: getNextAgentTaskAction(planned),
+        delivery: planned.delivery!,
+        deliverySummary: summarizeAgentDelivery(planned.delivery)!,
+      })
+    },
+  }
+}
