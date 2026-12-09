@@ -65,12 +65,22 @@ provider.capabilities.maxBatch === 1
 
 不使用 Seedream 或云端。生产默认本机 ComfyUI，只有 mixed 模式才可能走云端。
 
-### 4.3 提示词是"规则模板 + 可选 AI"，不是数据库拼凑
+### 4.3 提示词当前是"规则 baseline + AI 覆盖"，但目标是 AI 直出
 
-- 默认：`buildStructuredPrompt`（`src/prompt/builder.ts`）本地规则拼接
-- AI 可用：`buildPrompt` + `createSessionPromptAdapter`（`dsh-xxj-design-host/prompt-adapter.js`）
-- AI 输出只允许描述性字段，经 `AIStructuredPromptPatch` 收窄 + `validatePromptFacts` 校验
+**当前实现（需要改）**：
+
+- `buildLocalPrompt` 先算规则 baseline，`applyAIPatch` 再覆盖描述字段
+- AI 可用时由 `createSessionPromptAdapter`（`dsh-xxj-design-host/prompt-adapter.js`）产出 patch
+- AI 输出经 `AIStructuredPromptPatch` 收窄 + `validatePromptFacts` 校验
 - 失败回退规则模板，并在 `uncertaintyFlags` 标记
+
+**目标实现（AI-first）**：
+
+- AI 直接产出完整 `PromptContract`，规则只在 AI 不可用/校验失败时接替
+- 回退只针对被拒字段，不整份丢弃
+- 禁止「先算模板再覆盖」这种以规则为基线的写法
+
+> 这是本项目第一原则，详见 `IMPLEMENTATION_PLAN.md` §8.1.5。
 
 ### 4.4 三个方向来自内置卡池，不是 AI 生成
 
@@ -116,7 +126,7 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 
 | 编号 | 决策 | 结论 |
 | --- | --- | --- |
-| D1 | AI 自主程度 | 采纳「AI 自主策划 + 本地确定性门禁」；两种模式：用户主导 / AI 自主 |
+| D1 | AI 自主程度 | 采纳「AI 自主策划 + 本地确定性门禁」；**范围是全链**：需求补全、风格、模块大纲、方向、文案、提示词都由 AI 默认产出；两种模式：用户主导 / AI 自主 |
 | D2 | 事实锁 | C 方案：四层锁 + 硬锁移出正向提示词 + 敏感词只拦断言性用法 + 低风险白名单 |
 | D3 | 多模型 | 先只支持 SDXL；Flux / Qwen / Seedream 留到开发末期 |
 | D4 | 看图打磨 | A 方案：会话视觉模型逐张审图，最多 2 轮定点重生 |
@@ -180,13 +190,20 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 **验收**：改风格或改方向后提示词哈希必须变化；资产能追溯到 `styleId` 与 `directionId`。
 
-### 第 2 步｜AI 自主方向（D1）
+### 第 2 步｜AI 主导策划全链（D1）
 
 两种模式：`user-directed`（有商品图 + 满足 3 项以上）/ `ai-autonomous`（只有商品图或描述模糊）。
 
-- AI 生成 3 个方向候选，严格 Schema + 风格兼容 + 禁止未确认断言
-- 内置六卡池降级为 fallback，标记 `source: 'ai' | 'fallback'`
-- 记录模型、seed、哈希
+按 AI-first 原则，六项全部「AI 直出、规则兜底」：
+
+1. 需求补全：AI 从原话 + 商品理解推导，缺口走提问
+2. 风格：AI 从风格描述派生 `StyleProfile`，内置 5 个只作种子
+3. 模块大纲：AI 规划组合与顺序，`rolePlan` 仅 fallback
+4. 方向：AI 产出 3 候选（风格归属 / 保真约束 / 理由），三方向必须真正不同
+5. 文案：AI 产出标题 / 卖点 / 详情，事实锁约束
+6. 提示词：改为 AI 直出完整 `PromptContract`
+
+每个产物记录模型、seed、输入哈希；AI 不可用标记 `source: 'fallback'` 与原因。
 
 ### 第 3 步｜事实锁分层（D2，C 方案）
 
@@ -218,6 +235,7 @@ Flux / Qwen-Image / Seedream 4.0/5.x 留到开发末期。
 
 ## 9. 不可回退的关键点
 
+0. **AI 优先，规则兜底。** 需求补全、风格、模块大纲、方向、文案、提示词默认由 AI 产出；规则只在 AI 不可用或校验失败时接替，且只回退被拒部分。不得写成「先算规则模板再让 AI 覆盖」；不得因为「规则更稳定」而把 AI 降级为可选优化项。
 1. **不要 `await` Cordis disposer 本身**，统一用 `lifecycle.js`
 2. **Host 父进程不要导入 Sharp**，所有图像操作走 `src/image-runtime/` 子进程
 3. **local-only 不等于禁止商品理解**，只禁止后续云端生图
