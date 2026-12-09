@@ -260,12 +260,13 @@ Flux / Qwen-Image / Seedream 4.0/5.x 留到开发末期。
 
 在 D6 正式实现前先积累数据，但**不得污染**：
 
-- 只导出 `recordRecipeObservation`，不导出任何查询 API；测试断言导出集合无读取函数
+- 只导出 `recordRecipeObservation`，不导出任何查询 API；`LearningStore` 不为该表增加读取方法
+- 写入现有 `agent-learning.sqlite` 的 `recipe_observations` 表，不新建第二套存储或 JSONL
 - 只记终态（`completed` / `failed`）且 provenance 完整的资产
-- 只存枚举、ID、版本、哈希、分数、归因码与 `reliability`
+- 只存枚举、ID、版本、哈希、分数、归因码与 `reliability`；`source` 必填（`ai` / `fallback`）
 - **禁止自由文本**：商品事实、用户答案、文案全文、提示词全文、绝对路径一律不写
 - 走 fallback 的资产保留 fallback 标记，不得记为纯 AI 成功
-- append-only JSONL，按 `observationId` 幂等
+- `observation_id` 主键 + `INSERT OR IGNORE` 幂等；写库失败只记警告，不阻断交付
 
 ### 第 7 步｜配方库（D6，C 方案，延后）
 

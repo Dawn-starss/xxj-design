@@ -888,34 +888,73 @@ interface Recipe {
 
 D6 正式实现前，先落地一个**只写不读**的观测层，让历史数据从现在开始积累。
 
-核心约束：**只写不读、只存结构不存文本、只记终态、显式标记可靠度。**
+核心约束：**只写不读、只存结构不存文本、只记终态、显式标记来源。**
+
+**存储：接入现有学习库，不新建第二套系统**
+
+观测写入现有 `agent-learning.sqlite` 的新表 `recipe_observations`，通过 `LearningStore` 新增的**唯一**方法 `recordRecipeObservation()` 落库。不新建 JSONL，也不新建第二个数据库——这正是「接入现有 `src/learning/`」的落地方式。
+
+表结构（`src/learning/schema.ts` 迁移新增）：
+
+```sql
+CREATE TABLE recipe_observations (
+  observation_id TEXT PRIMARY KEY,   -- taskId + attempt + assetId 派生，天然幂等
+  task_id TEXT NOT NULL,
+  recorded_at TEXT NOT NULL,
+  category_id TEXT NOT NULL,         -- 空值直接拒绝写入
+  module_ids TEXT NOT NULL,          -- JSON 数组，元素必须是模块注册表内 ID
+  style_id TEXT, style_version INTEGER,
+  direction_id TEXT,
+  provider_id TEXT NOT NULL,
+  workflow_id TEXT NOT NULL,
+  workflow_hash TEXT NOT NULL,
+  source TEXT NOT NULL CHECK (source IN ('ai','fallback')),
+  model TEXT, seed INTEGER,
+  prompt_hash TEXT NOT NULL,
+  prompt_version TEXT,
+  copy_hash TEXT,
+  outcome TEXT NOT NULL CHECK (outcome IN ('passed','failed')),
+  review_status TEXT NOT NULL,
+  scores TEXT,                       -- JSON 对象，数值
+  failure_code TEXT, failure_dimension TEXT,
+  asset_hashes TEXT,                 -- JSON 数组
+  reliability TEXT NOT NULL CHECK (reliability IN ('verified','unverified'))
+);
+```
+
+字段定义：
 
 ```ts
 interface RecipeObservation {
-  schemaVersion: 1
-  observationId: string        // 由 taskId + attempt + assetId 派生，幂等
+  observationId: string        // 主键；由 taskId + attempt + assetId 派生
+  taskId: string
   recordedAt: string
 
   // scope：全部是枚举、ID 或版本号，不含自由文本
   categoryId: string
-  moduleId: string
-  styleId: string
-  styleVersion: number
+  moduleIds: string[]          // 本次任务实际使用的模块
+  styleId?: string
+  styleVersion?: number
+  directionId?: string
   providerId: string
   workflowId: string
   workflowHash: string
 
-  // outcome
+  // 来源：AI 直出与规则回退必须分开统计，不得混记
+  source: 'ai' | 'fallback'
+  model?: string
+  seed?: number
+  promptHash: string
+  promptVersion?: string
+  copyHash?: string
+
+  // outcome：通过与失败同表不同 outcome，查询时按列过滤
   outcome: 'passed' | 'failed'
   reviewStatus: 'passed' | 'needs-human' | 'failed'
   scores: Record<string, number>
-  failureAttribution?: { dimension: string; code: string }
-
-  // provenance
-  model: string
-  seed: number
-  promptHash: string
-  promptVersion: string
+  failureCode?: string
+  failureDimension?: string
+  assetHashes?: string[]
 
   // reliability：正式配方库只把 verified 当高权重种子
   reliability: 'verified' | 'unverified'
@@ -938,23 +977,25 @@ interface RecipeObservation {
 **写入前置条件（任一不满足即不写）**
 
 1. 任务处于终态（`completed` 或 `failed`）
-2. 资产具备完整 provenance（`workflowHash` / `promptHash` / `model` / `seed`）
+2. 资产具备完整 provenance（`workflowHash` / `promptHash` / `providerId`；AI 资产还须 `model` 与 `seed`）
 3. `categoryId` 非空
-4. 未重复（按 `observationId` 幂等）
-5. 走 fallback 路径产生的资产必须保留 `fallback` 标记，不得记为纯 AI 成功
+4. 未重复（`INSERT OR IGNORE`，按 `observationId` 幂等）
+5. 走 fallback 路径产生的资产必须 `source: 'fallback'`，不得记为纯 AI 成功
+
+**写入失败不得阻断交付**：观测层是旁路记录，写库异常只记警告（含 `taskId` 与错误码），不得让已通过审稿的交付失败；也不得静默吞掉。
 
 **代码层只写不读**
 
 - 模块只导出 `recordRecipeObservation(...)`
 - **不得导出任何** `list / find / query / select / pick / match` 类 API
-- 单元测试断言：模块导出集合中不存在读取函数
+- `LearningStore` 接口为该表只增加写入方法，不增加读取方法
+- 单元测试断言：模块导出集合与该表的方法集合中不存在读取函数
 - 任何读取路径必须等 D6 正式实现，并经过独立复审
 
-**存储**
+**删除是安全的**
 
-- `<stateDirectory>/recipe-observations.jsonl`
-- append-only，不修改历史行
-- 每行带 `schemaVersion`
+- `DROP TABLE recipe_observations` 或按 `task_id` 删除，不影响任何既有任务、证据与其它学习表
+- 测试断言：清空该表后，全部既有功能与测试不受影响
 
 **为什么这样不会污染**
 
@@ -962,106 +1003,10 @@ interface RecipeObservation {
 | --- | --- |
 | 模板复用导致同质化 | 不存任何自由文本 |
 | 失败被当成功种子 | `outcome` 与 `reliability` 显式分列 |
-| 跨类目泄漏 | `categoryId` 必填且隔离 |
+| AI 与回退混记 | `source` 必填 |
+| 跨类目泄漏 | `categoryId` 必填，查询按类目隔离 |
 | 影响当前生成 | 只写不读，无读取路径 |
-| 重放产生重复 | `observationId` 幂等 |
-
-与既有学习系统的关系：
-
-- **接入现有 `src/learning/`，不新建第二套学习系统。** 复用 Agent Outbox、applied 回执、类目与商品隔离。
-- 配方写入走现有投影链路；失败归因复用现有 ReviewReport 与五维评分。
-- 配方库新增的是「按 scope 检索 + 淘汰降权」这一层，不是另一套存储。
-- 类目隔离与现有学习隔离规则一致，不得跨类目泄漏。
-
-与 AI-first 的关系：
-
-- 配方是**给 AI 的知识**（few-shot 示例、参数先验、构图偏好），不是规则生成器的数据源。
-- 规则兜底时配方可作模板起点，但这条路径只在 AI 不可用时启用。
-- 配方不得包含商品事实，也不得被当作事实证据。
-
-### 8.7.5 最小版：只写不读的配方捕获（当前版本可先落地）
-
-在完整配方库（§8.7）实现之前，先做一个**只写不读**的捕获层，目的是积累真实历史，避免将来配方库从零开始。
-
-**边界**：只写不读。代码中不得存在读取该文件的消费路径；可达性由测试断言（唯一定义处只能被写入函数引用）。
-
-#### 记录内容（结构化元数据 + 哈希，不含原文）
-
-```ts
-interface RecipeCaptureRecord {
-  schemaVersion: 1
-  capturedAt: string
-  taskId: string
-  scope: {
-    categoryId: string
-    moduleIds: string[]        // 本次任务实际使用的模块
-    styleId?: string
-    directionId?: string
-    providerId: string
-    workflowId: string
-  }
-  provenance: {
-    source: 'ai' | 'fallback'
-    model?: string
-    seed?: number
-    promptHash: string        // 只存哈希，不存提示词正文
-    copyHash?: string         // 只存哈希，不存文案正文
-    styleVersion?: number
-  }
-  outcome: {
-    scores: Record<string, number>
-    reviewStatus: 'passed'    // 只记录通过审稿的资产
-    assetHashes: string[]
-  }
-}
-```
-
-#### 防污染规则（八条，缺一不可）
-
-| 规则 | 理由 |
-| --- | --- |
-| 只记录 `reviewStatus === 'passed'` 的资产 | 失败样本最多，会淹没有效信号 |
-| 只存哈希，不存提示词/文案正文 | 正文可能含商品事实或用户隐私 |
-| 不存商品事实、用户答案、源图路径、源图哈希 | 事实类数据不得离开任务状态 |
-| 不存 `fallback` 的正向表达 | 回退走的是规则模板，把它当学习样本会自我强化 |
-| `source` 必须显式标记（`ai` / `fallback`） | 将来区分「AI 学到什么」与「规则重复了什么」 |
-| 按 `categoryId` 分文件 | 从写入第一天就类目隔离 |
-| 同一 `scope + promptHash + copyHash` 去重 | 避免重复任务污染统计 |
-| schema 版本化，可直接整体删除重建 | 捕获层不是证据，允许丢弃 |
-
-#### 失败归因单独记录，不混入配方
-
-```ts
-interface RecipeFailureRecord {
-  schemaVersion: 1
-  capturedAt: string
-  taskId: string
-  scope: { categoryId: string; moduleId: string; providerId: string; workflowId: string }
-  failureCode: string          // 例如 'product-fidelity-80' / 'readability-70'
-  dimension?: string           // 未通过的维度名
-  source: 'ai' | 'fallback'
-}
-```
-
-只记录归因码，不记录内容；同样只写不读。
-
-#### 存储与生命周期
-
-```text
-路径：<dataRoot>/recipe-capture/<categoryId>.jsonl
-       <dataRoot>/recipe-capture/<categoryId>.failures.jsonl
-写入：任务完成（completed）或审稿失败（failed）后追加一行
-读取：无。本阶段不存在任何读取方
-清理：可随时整体删除，不影响任何既有任务或证据
-```
-
-#### 验收
-
-- 写入路径只在任务终态触发，失败任务不得写入配方记录
-- 记录中不含商品事实、用户答案、源图路径、提示词/文案正文
-- 同一任务重复触发不产生重复行
-- 代码检索可证：除写入函数外无其他引用点
-- 删除该目录后，所有既有功能与测试不受影响
+| 重放产生重复 | `observationId` 主键 + `INSERT OR IGNORE` |
 
 ## 9. 立即下一步
 
@@ -1082,10 +1027,11 @@ interface RecipeFailureRecord {
 **第 1.5 步｜只写不读观测层（可与后续并行）**
 
 - 新建 `src/learning/recipeObservation.ts`，只导出 `recordRecipeObservation`
-- 只记录终态任务的结构化结果：scope 枚举 + outcome + scores + 归因 + provenance + reliability
+- 在现有 `agent-learning.sqlite` 增加 `recipe_observations` 表，不新建第二套存储
+- 只记录终态任务的结构化结果：scope 枚举 + `source` + outcome + scores + 归因 + provenance + reliability
 - **禁止自由文本**：不存商品事实、用户答案、文案全文、提示词全文、绝对路径
-- 只写不读：不导出任何查询 API，测试断言导出集合无读取函数
-- 存储 `stateDirectory/recipe-observations.jsonl`，append-only，按 `observationId` 幂等
+- 只写不读：不导出任何查询 API，`LearningStore` 不增加读取方法，测试断言导出集合无读取函数
+- 按 `observation_id` 主键 + `INSERT OR IGNORE` 幂等；写库失败只记警告，不阻断交付
 
 **第 2 步｜AI 主导策划全链（D1）**
 
