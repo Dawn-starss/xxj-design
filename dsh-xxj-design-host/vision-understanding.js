@@ -116,7 +116,7 @@ function completeSelection(value) {
   return { provider: value.provider, model: value.model, ...(value.reasoningEffort !== undefined ? { reasoningEffort: value.reasoningEffort } : {}) }
 }
 
-async function resolveSelection(ctx, agentOverride) {
+export async function resolveSelection(ctx, agentOverride) {
   const agent = agentOverride ?? ctx.exec?.agent
   const current = typeof agent?.model?.current === 'function'
     ? await Promise.resolve().then(() => agent.model.current()).catch(() => undefined)
@@ -154,7 +154,7 @@ Input JSON:
 ${payload}`
 }
 
-async function collectResponse(prepared, options, signal) {
+export async function collectResponse(prepared, options, signal) {
   let text = ''
   let finish
   try {

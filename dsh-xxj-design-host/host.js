@@ -3,6 +3,7 @@ import { HostToolError, finalizeToolContent, renderToolOutput } from './errors.j
 import { invokeDisposer, invokeRegistration, resolveDisposer } from './lifecycle.js'
 import { createDshProductGroupingAdapter, createDshProductUnderstandingAdapter } from './vision-understanding.js'
 import { createNativeSessionSourceImageTools } from './native-session-tools.js'
+import { createSessionPromptAdapter } from './prompt-adapter.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -20,6 +21,10 @@ import {
   openEphemeralLearningStore,
   safelyRemoveAgentDirectory,
   safelyRemoveEmptyAgentDirectory,
+  buildPrompt,
+  composeAgentDetailPage,
+  defaultDetailPagePath,
+  getStyle,
   planAssets,
   reviewAsset,
   sha256,
@@ -839,7 +844,7 @@ function wrapTool(name, description, parameters, timeoutMs, tool, options = {}) 
         error.name = 'AbortError'
         throw error
       }
-      return executionContext.run({ signal: exec.signal }, async () => {
+      return executionContext.run({ signal: exec.signal, agent: exec.agent }, async () => {
         const prepared = beforeExecute ? await beforeExecute(args, exec) : { args }
         if (exec.signal?.aborted) {
           const error = new Error(name + ' was cancelled before the operation could commit')
@@ -1028,6 +1033,7 @@ export function createAgentHostTools(ctx, config = {}) {
     const persisted = await loadTaskForTool(context.taskId)
     const productionAttempt = assertHostProductionAttempt(context, persisted)
     const signal = executionContext.getStore()?.signal
+    const sessionAgent = executionContext.getStore()?.agent
     const guiService = resolved.getGuiService ? resolved.getGuiService() : undefined
     const executionSettings = guiService ? await guiService.getExecutionSettings() : undefined
     assertOutputRootUnchanged()
@@ -1100,11 +1106,32 @@ export function createAgentHostTools(ctx, config = {}) {
             })
             continue
           }
+          // Adaptive prompt: the session model may author descriptive fields only; core
+          // re-validates the patch and falls back to local rules when it does not pass.
+          let structuredPrompt = buildStructuredPrompt(spec, facts, context.categoryProfile)
+          const promptAdapter = createSessionPromptAdapter({ ctx, agent: sessionAgent })
+          if (promptAdapter) {
+            const styleProfile = spec.styleDirectionId ? getStyle(spec.styleDirectionId) : undefined
+            try {
+              const built = await buildPrompt({
+                productFacts: facts,
+                categoryProfile: context.categoryProfile,
+                assetSpec: spec,
+                ...(styleProfile ? { styleDirection: { id: styleProfile.id, direction: styleProfile.description } } : {}),
+                provider: { id: 'comfyui', capabilities: { referenceImages: true, imageToImage: true, maskInpaint: true, textRendering: false, maxBatch: 1, supportedRatios: ['1:1', '4:5', '3:4', '16:9', '9:16'], localOnly: true } },
+                budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
+                ...(executionSettings?.workflowId ? { workflowVersion: executionSettings.workflowId } : {}),
+              }, { adapter: promptAdapter, signal })
+              structuredPrompt = built.prompt
+            } catch {
+              // buildPrompt already stamped an explicit fallback flag into uncertaintyFlags.
+            }
+          }
           const request = {
             idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + ':' + spec.id,
             assetSpec: spec,
             sourceImages: [source.path],
-            prompt: buildStructuredPrompt(spec, facts, context.categoryProfile),
+            prompt: structuredPrompt,
             providerId: 'comfyui',
             workflowId: executionSettings?.workflowId || 'product-fidelity-v1',
             budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
@@ -1597,7 +1624,37 @@ export function createAgentHostTools(ctx, config = {}) {
     }),
     wrapTool('review_agent_assets', '用宿主本地规则复核全部资产；needs-human按失败处理，绝不自动通过。', mutationParameters, 120_000, production.reviewAgentAssets),
     wrapTool('evaluate_agent_publish_readiness', '综合交付检查、类目预检与审核证据，生成签署的draft或publish-ready门禁。', mutationParameters, 120_000, readiness),
-    wrapTool('package_agent_assets', '仅在发布就绪门禁通过后生成并复验完整交付文件夹、联系表与证据包，完成任务状态。', mutationParameters, 120_000, production.packageAgentAssets),
+    wrapTool('package_agent_assets', '仅在发布就绪门禁通过后生成并复验完整交付文件夹、联系表与证据包，完成任务状态；随后在同一输出根下合成详情长图。', mutationParameters, 120_000, production.packageAgentAssets, {
+      // The complete-v1 folder contract stays untouched: the long page is written to a
+      // sibling directory after packaging commits, so a composition failure can never
+      // invalidate an already-verified package.
+      transform: async (value) => {
+        if (!value || typeof value !== 'object' || value.phase !== 'completed') return value
+        try {
+          const state = await loadTaskForTool(value.taskId)
+          if (state.phase !== 'completed' || !state.packagePath || state.review.status !== 'passed') {
+            return { ...value, detailPage: { status: 'skipped', reason: 'task is not in a composable completed state' } }
+          }
+          const group = state.groups[0]
+          if (!group) return { ...value, detailPage: { status: 'skipped', reason: 'task has no product group' } }
+          const platform = state.requirements?.platform
+          const supportedPlatform = ['taobao', 'tmall', '1688', 'amazon', 'tiktok', 'shopify'].includes(platform)
+            ? platform
+            : undefined
+          if (!supportedPlatform) {
+            return { ...value, detailPage: { status: 'skipped', reason: 'platform has no detail-page profile: ' + String(platform) } }
+          }
+          const root = resolve(resolved.outputDirectory, 'detail-pages', value.taskId)
+          const evidence = await composeAgentDetailPage(state, group.productId, {
+            platform: { platform: supportedPlatform },
+            outputPath: defaultDetailPagePath(root, group.productId),
+          })
+          return { ...value, detailPage: { status: 'composed', ...evidence } }
+        } catch (error) {
+          return { ...value, detailPage: { status: 'failed', reason: error instanceof Error ? error.message : String(error) } }
+        }
+      },
+    }),
   ]
   Object.defineProperty(definitions, 'close', {
     value: close,

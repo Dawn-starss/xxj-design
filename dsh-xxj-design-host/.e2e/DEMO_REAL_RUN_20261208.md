@@ -61,6 +61,8 @@ version 3 已修复为 `edgeDensity / 255` 归一化，并以 0.15 作为低边�
 结果文件：`.e2e/demo-2026-12-08T09-32-15-451Z/demo-result.json`
 校验脚本：`tests/demo-verify-run.mjs`（对已完成运行重新校验包与证据）
 
+> 透明度说明：原始运行脚本 `tests/demo-real-run.mjs` 自身在最后一步以非零退出——它用 `undefined` binding 调用 `verifyAgentPackagePath`，导致 `package-contents.json` 校验失败（`demo-run5.log` 末尾可见）。失败发生在**产物已完整生成之后**的校验调用中，产物本身未被改动（包内文件 mtime 早于重校验时间）。随后用正确 binding（`packageManifest.baseRevision` / `baseStateHash`）重新校验通过，并据实生成 `demo-result.json`。因此本记录的有效性依据是**产物哈希、binding 重校验与包成员清单**，而不是那个退出码。
+
 - 任务：`agent_task_f7867430a493b1ac47b64698`
 - 源图 SHA-256：`062f73462e91e9357f1967f0a5866e1882cf29bf09d43213a0b5c11f180fd83b`
 - 最终状态：revision 12，phase `completed`

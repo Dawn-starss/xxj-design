@@ -75,6 +75,7 @@ const MUTATING_METHODS = new Set([
   'gradeSceneBackground',
   'compositeProductLayer',
   'buildFidelityContactSheet',
+  'composeDetailPage',
   'postProcessComfyOutput',
 ])
 

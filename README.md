@@ -68,6 +68,14 @@ node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/<file>.
 
 真实 DSH Desktop 会话已使用当前配置的真实模型完成原生图片上传、intake、分组、需求记录和候选理解，任务 `agent_task_90c7b8993ff7fcce35e854ee` 到达 `sku-confirmation`（revision 4）。Sharp 原生模块冲突已改为长期方案：全部图像操作在独立子进程执行，DSH Host 父进程不加载 Sharp/libvips；私有 runtime、Electron 子进程、零 Sharp 父进程与官方附件保存/读取均已验证。验收暴露的 `get_agent_source_images` 输出 Schema 缺陷已修复。随后按用户要求改为全模式可用：Host 全局注册 `product-page-designer` 与 `load_product_page_designer`，标准/PTC/Cordis 使用原生 `skill`，minimal 等模式使用唯一命名加载工具；“商品页设计”preset 保留标准模式完整工具与配置，仅追加商品设计职责。2026-12-08 已在 DSH Desktop 标准模式用真实模型完成任务 `agent_task_b272cc568274ee24269ab9a5`：首次 analyze 产生真实阻断问题，在 DSH 问题卡答题并提交，第一次 analyze 登记重分析，第二次 analyze 完成重分析，最终 revision 7、`sku-confirmation`，全程 `cloudProcessing=false`。该次同时修复了阻断分支输出空 `categoryProfile` 导致的 `INVALID_TOOL_OUTPUT`，以及用户事实缺少答案证据的绕过路径。其他兼容模式的全链真实复验仍未执行，不能把静态或离线结果算作通过。证据见 `dsh-xxj-design-host/.e2e/STAGE2_QUESTION_REANALYSIS_ACCEPTANCE_20261208.md`。证据见 `dsh-xxj-design-host/.e2e/STAGE2_DESKTOP_NATIVE_ACCEPTANCE_20261208.md` 与 `IMAGE_RUNTIME_ISOLATION_EVIDENCE.md`。
 
+## 当前进度（2026-12-09）
+
+- 阶段 0～2 已完成；最小完整商品页 Demo 已用本机 ComfyUI 与自编场景工作流真实跑通全链：三方向样张 → 自动选向 → 本机生产 → 审稿 `passed` → 发布就绪 → `complete-v1` 完整目录交付（任务 `agent_task_f7867430a493b1ac47b64698`，revision 12）。证据：`dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`。
+- 方向评分器已升级 version 3：修正 `edgeDensity` 量纲与展示指标钳制，70/80 阈值未降，version 2 历史证据仍可复核。证据：`.e2e/DIRECTION_SCORER_V3_20261208.md`。
+- 当前测试基线：核心全量 **583/583**、Host 全量 **212/212**，均 0 fail；核心 typecheck/build 通过。
+- 当前执行计划：`IMPLEMENTATION_PLAN.md` 批次 1～4（详情模块契约、AI 大纲与自适应提示词、风格与版式分离、资产矩阵）。`WORK_PLAN.md` 仍为阶段级路线与质量门槛。
+- 商品套图/详情模块的外部产品结构对标（仅取后端契约缺口，不复制界面）：`.e2e/DESIGNKIT_BENCHMARK_20261209.md`。
+
 后续阶段 2 验收直接使用 DSH Desktop 与真实模型，不再以 Web/mock 验收替代。当前冻结基线为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`。插件管理器真实桌面恢复已验证：preset 与 Host 的停用/启用均返回 `applied`，其他插件安装与探针安装/移除正常；全模式技能加载与 local-only 商品理解仍待桌面复验。
 
 2026-12-08 另修复 Cordis disposer 自死锁：旧代码 `await ctx.tools.register()` 会触发 callable thenable disposer 的 `.then()`，导致注册后立即注销，并在停用时等待外层 unload 自身。该问题会进一步持有插件管理器 profile 写锁，阻断其他插件操作。详见 `dsh-xxj-design-host/.e2e/CORDIS_DISPOSER_DEADLOCK_FIX_20261208.md`。

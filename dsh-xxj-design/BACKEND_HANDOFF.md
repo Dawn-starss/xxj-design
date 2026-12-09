@@ -177,7 +177,8 @@
 | 独立复审 | 最终 GO，无剩余 P0/P1 |
 | 阶段 2 证据 | `dsh-xxj-design-host/.e2e/STAGE2_BACKEND_EVIDENCE.md` |
 | 桌面真实模型证据 | `.e2e/STAGE2_DESKTOP_NATIVE_ACCEPTANCE_20261208.md`；Session `session-f695ba0b-eecf-4776-9bce-8cbc17236506`；任务已到达 `sku-confirmation`；全模式复验见 `.e2e/ALL_MODES_SKILL_EVIDENCE.md`；local-only 缺陷与修复见 `.e2e/LOCAL_ONLY_ANALYSIS_FIX_20261208.md`；插件管理器阻塞根因与修复见 `.e2e/CORDIS_DISPOSER_DEADLOCK_FIX_20261208.md` |
-| 阶段 2 当前基线 | `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`；808 文件，含插件管理器真实恢复记录，测后逐文件 SHA-256 核验 |
+| 阶段 2 基线（2026-12-08，历史值） | `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`；808 文件，含插件管理器真实恢复记录，测后逐文件 SHA-256 核验 |
+| 当前基线（2026-12-09 复核） | 核心全量 **583/583**、Host 全量 **212/212**，均 0 fail；核心 typecheck/build 通过；评分器 version 3（`edgeDensity` 已归一化，70/80 阈值未降）；最小完整 Demo 已到 `completed` 并交付 `complete-v1` 目录。详见 `.e2e/DEMO_REAL_RUN_20261208.md`、`.e2e/DIRECTION_SCORER_V3_20261208.md` |
 
 桌面真实 Session `session-f695ba0b-eecf-4776-9bce-8cbc17236506` 已验证原生图片上传、intake、分组、需求记录与候选理解，任务 `agent_task_90c7b8993ff7fcce35e854ee` 到达 `sku-confirmation`（revision 4）。验收中发现的 `get_agent_source_images` 输出 Schema 缺陷已修复，原生流程 5/5、Host 全量 188/188 通过。该 Session 的 `agentPreset=standard`，当时 skill 调用失败；现已按用户要求把 canonical skill 迁入 Host 并全局注册，standard/PTC/Cordis 用原生 `skill`，minimal 等模式用 `load_product_page_designer`，不再要求切换模式。“商品页设计”preset 已保留标准模式完整工具与配置，仅追加商品设计职责。本次 `blockingQuestions=[]`，问答、答案回写与两阶段重分析分支尚未在桌面覆盖；全模式桌面复验也未执行，不得标记为完整 E2E 通过。Sharp 冲突已改为长期方案：全部图像操作在独立子进程执行，DSH Host 父进程不加载 Sharp/libvips；私有 runtime、Electron 子进程、零 Sharp 父进程与官方附件保存/读取均验证通过。证据见 `.e2e/STAGE2_DESKTOP_NATIVE_ACCEPTANCE_20261208.md`、`.e2e/IMAGE_RUNTIME_ISOLATION_EVIDENCE.md`。
 

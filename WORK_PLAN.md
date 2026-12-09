@@ -108,6 +108,7 @@ mixed 不再是“一个失败换另一个”的 Provider fallback，而是**按
 - 最小 Demo 已完成（任务 `agent_task_f7867430a493b1ac47b64698`，revision 12 / `completed`）：本机 ComfyUI 真实生成三方向样张、自动选向、生产、审查、发布就绪与完整目录交付。证据见 `dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`。SKU 占位值门禁已生效。
 - 方向评分器 version 3 已修复 `edgeDensity` 量纲与展示指标钳制问题；70/80 阈值未变，version 2 历史证据仍可复核。证据见 `dsh-xxj-design-host/.e2e/DIRECTION_SCORER_V3_20261208.md`。
 - 动态提示词未接入 Host 生产链；固定六张方向卡仍是唯一方向来源；本地预处理、cloud-only、互补型 mixed、受控自适应工作流尚未实现。
+- 商品套图/详情模块的产品结构对标见 `dsh-xxj-design-host/.e2e/DESIGNKIT_BENCHMARK_20261209.md`。
 - 前端与 ZCode 适配尚未开始。
 
 ## 5. 阶段总览
@@ -115,14 +116,14 @@ mixed 不再是“一个失败换另一个”的 Provider fallback，而是**按
 | 阶段 | 目标 | 状态 |
 | --- | --- | --- |
 | 0 | 文档、skill 与计划基线修正 | 已完成 |
-| 1 | 真实 DSH 安装、preset Session、14 工具与配置/凭据验收 | 已完成（边界见证据文档） |
+| 1 | 真实 DSH 安装、preset Session、工具与配置/凭据验收 | 已完成（边界见证据文档） |
 | 2 | AI 商品理解、用户需求契约与阻断问题聚合 | 已完成桌面验收：问答、答案回写、两阶段重分析至 `sku-confirmation` |
-| 3 | AI 动态方向与结构化提示词生成 | 部分脚手架：存在 PromptAIAdapter 与固定六方向卡，未接入 Host 生产链 |
+| 3 | AI 动态方向与结构化提示词生成 | 部分脚手架：存在 PromptAIAdapter 与固定六方向卡，未接入 Host 生产链；当前由 `IMPLEMENTATION_PLAN.md` 批次 1～4 承载 |
 | 4 | 本地预处理流水线 | 未开始（仅场景合成/后处理，无分割/蒙版流水线） |
 | 5 | cloud-only 最终成品图生成 | 未开始；Host 明确返回 UNSUPPORTED |
 | 6 | mixed 互补流水线重构 | 未开始；仅有旧 cloud-first fallback 兼容实现 |
 | 7 | 受控 AI 自适应工作流 | 未开始；仅配置项与“计划中”提示 |
-| 8 | 真实全链 E2E、独立复审与后端冻结 | 未开始；当前只到方向采样前 |
+| 8 | 真实全链 E2E、独立复审与后端冻结 | 未开始；最小完整 Demo 已于 2026-12-08 跑通全链并交付 `complete-v1` 目录，但尚未做独立复审与基线冻结 |
 | 9 | 前端开发 | 后端冻结后开始 |
 | 10 | 可选 ZCode 适配层 | 后续评估 |
 
@@ -512,7 +513,9 @@ mixed 不再是“一个失败换另一个”的 Provider fallback，而是**按
 
 ## 18. 当前下一步
 
-**阶段 2 已完成桌面验收；最小完整 Demo 已用本机 ComfyUI 与自编工作流真实跑通并交付完整目录；评分器 version 3 已完成校准。当前执行 `IMPLEMENTATION_PLAN.md` 批次 1～4：模块化详情页、动态方向与资产矩阵规划。**
+**阶段 2 已完成桌面验收；最小完整 Demo 已跑通并交付完整目录；评分器 version 3 已校准。2026-12-09 已按 `IMPLEMENTATION_PLAN.md` 完成批次 1～5 的代码与契约：平台规范、详情模块注册表、风格与版式、资产矩阵、会话模型自适应提示词、详情页长图合成，并在真实全链 E2E 中跑到 `completed` 且产出长图。下一步进入专项 debug 与批次 4/3 的剩余接线（资产矩阵接入交付计划、用户指定风格字段）。**
+
+完整产线证据：`dsh-xxj-design-host/.e2e/PIPELINE_FULL_RUN_20261209.md`
 
 最小 Demo 证据：`dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`
 运行目录：`dsh-xxj-design-host/.e2e/demo-2026-12-08T09-32-15-451Z`

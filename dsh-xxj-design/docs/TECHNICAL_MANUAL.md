@@ -56,8 +56,8 @@
 
 | 维度 | 状态 | 当前证据 | 未覆盖边界 |
 | --- | --- | --- | --- |
-| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付与阶段 2 理解契约代码/离线完成 | 核心全量 562/562/0/0；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E、动态提示词与自适应工作流 |
-| DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付与 schema 14 迁移 | 上一轮宿主 188/188/0/0；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；完整业务矩阵、模型生成停止路径与真实 ComfyUI E2E |
+| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付与阶段 2 理解契约代码/离线完成 | 核心全量 583/583/0/0（含详情契约与长图合成）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E、动态提示词与自适应工作流 |
+| DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付与 schema 14 迁移 | 宿主全量 212/212/0/0（含会话模型提示词适配器）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；完整业务矩阵、模型生成停止路径与真实 ComfyUI E2E |
 | 方向采样 | 已实现 | 健康检查、ProviderContext、超时 abort、发布锁与失败路径回归通过 | 当前版本真实 ComfyUI 全链 |
 | 生产与交付 | local 与现有 mixed 代码/离线已完成；互补型 mixed 与 cloud-only 待实现 | taskId/attempt 隔离、失败关闭、package 恢复、completed 幂等、publish-ready 门禁；完整目录含资产/来源/预览/证据 | 本地预处理流水线、cloud-only、互补型 mixed、真实 ComfyUI/云端 E2E |
 | Agent 自我学习 | 代码/离线已实现，真实宿主未验 | 新 Agent Outbox、applied 回执、weak/strong 分流、类目/商品隔离、包事件对账、恢复与 legacy v8 迁移回归通过 | 真实 ComfyUI/DSH 会话与生产验收 |
@@ -109,7 +109,7 @@ dsh-xxj-design-host/index.js
 
 宿主工具与 GUI 必须共享同一个 `FileAgentTaskStateStore` 实例。`index.js` 在注册后断言 `gui.taskStore === disposeTools.taskStore`，防止 GUI 与工具读写不同任务库。GUI 代码目前冻结保留，不参与后端验收；后续前端 Agent 必须复用同一 TaskStore/learning guard，不得另建状态源。
 
-历史运行态核对曾证明宿主工具与客户端 slot 已加载，但该证据不覆盖当前 schema 13 后端，也不证明 GUI 连接、认证路由、renderer、Desktop Peer 或完整桌面交互。当前后端验收只要求工具注册、DSH 会话可发现并调用、状态与交付契约正确；GUI 验收留待未来独立前端阶段。
+历史运行态核对曾证明宿主工具与客户端 slot 已加载，但该证据不覆盖当前 schema 14 后端，也不证明 GUI 连接、认证路由、renderer、Desktop Peer 或完整桌面交互。当前后端验收只要求工具注册、DSH 会话可发现并调用、状态与交付契约正确；GUI 验收留待未来独立前端阶段。
 
 ## 4. 代码地图
 
@@ -195,32 +195,40 @@ dsh-xxj-design-host/index.js
 
 ## 6. Agent 状态机
 
-工作阶段：
+工作阶段（`interaction.ts` `agentWorkPhaseSchema`）：
 
-`intake → analysis → direction-sampling → direction-selection → production → review → packaging → completed`
+`intake → analysis → sku-confirmation → direction-sampling → direction-selection → production → review → packaging → completed`
 
-分支：
+另有 `awaiting-user` 中断态与 `failed` 终态。阶段间不是简单线性推进：
 
-- 可进入 `awaiting-user`，由 `resumePhase` 记录恢复点。
+- **SKU 确认是 `analysis` 与 `direction-sampling` 之间的必经阶段**：`analysis-completed` 进入 `sku-confirmation`，不要写成直接进入 `direction-sampling`。
+- 可进入 `awaiting-user`，由 `resumePhase` 记录恢复点；`resumePhase` 只允许 `analysis`、`sku-confirmation`、`direction-sampling`、`direction-selection`、`review`。
 - `failed` 可从非终态进入；`completed` 与 generic failed 为终态。
 - `review-completed=passed` 进入 `packaging`；`review-completed=failed` 或 `needs-human` 进入 `failed`。只有 `failure.code=review-failed` 且 `review.status=failed`、存在完整 productionRun/assets 时，才允许通过 `production-restarted` 从 failed 回到 production，开启新 attempt 全量重生成；needs-human 与 generic failed 继续失败关闭。
 
-关键事件：
+关键事件（与 `interaction.ts` 转换谓词一致）：
 
 | 事件 | 允许转换 |
 | --- | --- |
+| requirements-updated | intake / analysis → 同阶段 |
 | products-grouped | intake → analysis |
-| analysis-completed | analysis → direction-sampling |
+| understanding-recorded | analysis → analysis |
+| analysis-completed | analysis → sku-confirmation |
+| reanalysis-requested | analysis → analysis |
+| answers-requested | analysis / sku-confirmation / direction-sampling / direction-selection / review → awaiting-user |
+| answers-submitted | awaiting-user → resumePhase |
+| skus-proposed | sku-confirmation → sku-confirmation（含 legacy 验证阶段同阶段转换） |
+| skus-confirmed | sku-confirmation → sku-confirmation 或 direction-sampling（含 legacy 同阶段转换） |
 | direction-samples-reviewed | direction-sampling → direction-sampling 或 direction-selection |
 | direction-overridden | direction-sampling / direction-selection 之间 |
 | delivery-planned | direction-selection → direction-selection |
-| answers-requested | analysis / direction-sampling / direction-selection / review → awaiting-user |
-| answers-submitted | awaiting-user → resumePhase |
-| production-started | direction-selection → production；或 failed（仅 review-failed 精确谓词）→ production |
+| production-started | direction-selection → production |
 | production-completed | production → review |
 | review-completed | review → packaging 或 failed |
 | production-restarted | failed → production；归档失败 attempt、递增 productionAttempt、清空当前运行/审核/就绪证据 |
+| readiness-evaluated | packaging → packaging |
 | package-created | packaging → completed |
+| schema-migrated-v10-to-v11 / v11-to-v12 / v12-to-v13 / v13-to-v14 | 同阶段 |
 | failed | 非 completed/failed → failed |
 
 状态 Schema 为 strict。核心不变量包括：
@@ -232,7 +240,7 @@ dsh-xxj-design-host/index.js
 - `awaiting-user` 使用 `resumePhase` 判断有效业务阶段。
 - 方向、交付、生产、审查与包证据均绑定当前任务状态。
 
-v6–v11 状态只能通过显式迁移入口升级到当前 schema 13；普通 load/save 不静默迁移，不补造分析、样张、审核或包证据。宿主在工具读取前通过 `schemaVersion`/`migrateV12Task` 提供 v12→v13 精确迁移入口，migrationBase、revision、stateHash 与锚点必须匹配。
+v6–v11 状态只能通过显式迁移入口升级到当前 schema 14；普通 load/save 不静默迁移，不补造分析、样张、审核或包证据。宿主在工具读取前通过 `schemaVersion` 与 `ensureCurrentSchema` 提供 `migrateV12Task`（v12→v13）和 `migrateV13Task`（v13→v14）两级精确迁移入口，migrationBase、revision、stateHash 与锚点必须匹配。
 
 ## 7. 状态存储与防回滚
 
@@ -416,13 +424,13 @@ cloud-only 只表示**最终成品图由云端生成**，不代表整个流程�
 - 写操作使用 POST JSON：`{ "method": "...", "input": {...} }`。
 - 媒体仅允许 GET。
 
-历史运行态核对曾确认旧 GUI 路由返回 200、匿名 API 返回 401，并确认 `connection.fetch.register` exact routes 迁移与右侧栏 slot 加载。该证据早于当前 schema 13 后端，不覆盖当前工具注册、会话工具发现、renderer、Desktop Peer 或 Connection Provider 完整语义。GUI 已取消，这些项目不再阻塞后端；未来前端阶段须重新冻结范围并单独验收。
+历史运行态核对曾确认旧 GUI 路由返回 200、匿名 API 返回 401，并确认 `connection.fetch.register` exact routes 迁移与右侧栏 slot 加载。该证据早于当前 schema 14 后端，不覆盖当前工具注册、会话工具发现、renderer、Desktop Peer 或 Connection Provider 完整语义。GUI 已取消，这些项目不再阻塞后端；未来前端阶段须重新冻结范围并单独验收。
 
 ### 11.2 当前 API 方法
 
 `capabilities.get`、`settings.get`、`settings.validate`、`settings.save`、`settings.reset`、`secrets.set`、`secrets.clear`、`models.list`、`comfy.health`、`workflows.validate`、`workflows.import`、`workflows.list`、`tasks.list`、`tasks.detail`、`tasks.create`。
 
-宿主已注册 15 个 Agent 工具（含 `update_agent_requirements` 与 `evaluate_agent_publish_readiness`），但现有 GUI 仍没有生产、方向选择、审核、readiness 或打包写 API。未来前端应优先通过 DSH 会话调用这些工具，侧栏只做辅助；不得仅凭工具工厂存在就宣称 GUI 已具备写操作。
+宿主默认注册 15 个 Agent 业务工具（含 `update_agent_requirements` 与 `evaluate_agent_publish_readiness`），另有 1 个全局技能加载工具 `load_product_page_designer`；`productUnderstandingMode === 'native-session'` 时额外条件注册 `get_agent_source_images`，因此该模式下业务工具为 16 个。现有 GUI 仍没有生产、方向选择、审核、readiness 或打包写 API。未来前端应优先通过 DSH 会话调用这些工具，侧栏只做辅助；不得仅凭工具工厂存在就宣称 GUI 已具备写操作。
 
 ### 11.3 上传限制
 
@@ -523,7 +531,7 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 | preset 静态契约 | 3/3/0/0；YAML 由 DSH 0.2.2-rc.5 安装内 parser 解析通过；真实 preset Session 未验 |
 | 3C 第一轮独立复审 | NO-GO：P0=4、P1=1、P2=3 |
 | 3C 第二轮独立复审 | P0=0；原 P1 已关闭；剩余 production warnings 持久化 P2 与少量 adopt 组合覆盖缺口 |
-| 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 13 后端；详见原 `HANDOFF.md` 与历史 manifest |
+| 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见原 `HANDOFF.md` 与历史 manifest |
 | 当前冻结基线 | 最新为 `D:/xxj-design/.handoff-config-baseline-20261207.txt`，489/489 零漂移。早期 final/backend/errors 基线仅作历史快照；3A/3B 的 78 文件与 3C 起点 13 文件清单位于原工作区，不代表当前树。文件分类与归档位置见 `docs/FILE_LIFECYCLE.md` |
 
 历史 5 个 Windows 符号链接 skip 已改用 junction fallback 实际执行对应链接拒绝边界；当前核心与宿主全量均为 0 skip，不再把历史 skip 当作当前未覆盖状态。
@@ -595,7 +603,7 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 - 3C 起点：`D:/dsh工作区/.handoff-delivery-package-baseline.txt`，冻结 13 个现有核心/宿主文件；后续复审修复已改变这些文件，因此该清单只用于追溯 3C 起点，不再代表当前树。
 - 更早的 36/40/43/45/50/51/65/73 基线、SKU dist 清单与 3B 起点范围已移入 `D:/dsh工作区/.archive/dsh-xxj-design/handoff/`；阶段 0 临时脚本与历史云输入移入 `.archive/dsh-xxj-design/temp/`。归档不改变历史结论，也不代表当前验收。
 
-manifest 自身 SHA-256 不写入本文，以避免 manifest 包含本文造成自引用；每次审计前读取 manifest 自身 revision/hash，并在审计报告中记录。3C 最终验收后必须重冻完整源码、宿主、dist 与文档清单；在重冻前，任何 3C GO 声明都无效。原 51/65/73/78 文件结论均为历史范围化证据，不覆盖当前 schema 13 directory-only 修复树。
+manifest 自身 SHA-256 不写入本文，以避免 manifest 包含本文造成自引用；每次审计前读取 manifest 自身 revision/hash，并在审计报告中记录。3C 最终验收后必须重冻完整源码、宿主、dist 与文档清单；在重冻前，任何 3C GO 声明都无效。原 51/65/73/78 文件结论均为历史范围化证据，不覆盖当前 schema 14 directory-only 修复树。
 
 ### 16.2 审计流程
 
@@ -902,10 +910,9 @@ SKU 核心链路已在代码与离线契约层实现，但真实 ComfyUI、DSH �
 
 ### 26.4 后续 Agent 接手顺序
 
-1. 先读 `BACKEND_HANDOFF.md` 与本文，确认工作树、schema 13、3C 修复状态和未提交修改。
-2. 修复 `tests/agent-production-execution.test.ts` 的 learning receipt 时序问题，保留产品门禁。
-3. 重跑核心全量、宿主全量、typecheck/build，收集完整输出。
-4. 进行第二轮 3C 独立复审，逐项关闭第一轮 P0/P1。
-5. 重冻最终基线并同步本文与 `BACKEND_HANDOFF.md`。
-6. 再执行真实 ComfyUI 与 DSH 会话 E2E；真实 mixed 云必须另行授权。
-7. 后端冻结后，前端 Agent 按会话优先模型单独实施，不复用本轮未完成的 GUI 作为验收基线。
+1. 先读 `BACKEND_HANDOFF.md`、根 `WORK_PLAN.md` 与根 `IMPLEMENTATION_PLAN.md`，确认工作树、当前 schema 14、未提交修改与当前执行批次。
+2. 跑 `dsh-xxj-design` 的 typecheck/build 与 `dsh-xxj-design-host` 全量回归确认基线；`agent-production-execution.test.ts` 的 learning receipt 时序问题已修复并通过。
+3. 按 `IMPLEMENTATION_PLAN.md` 批次推进；每批次只做定向测试加一条真实冒烟，不重复全量。
+4. 进入阶段 8 时再做独立复审、全量回归与基线重冻，并同步本文与 `BACKEND_HANDOFF.md`。
+5. 真实 ComfyUI 与 DSH 会话 E2E 已跑通最小 Demo（见 `.e2e/DEMO_REAL_RUN_20261208.md`）；真实 mixed 云必须另行授权。
+6. 后端冻结后，前端 Agent 按会话优先模型单独实施，不复用本轮未完成的 GUI 作为验收基线。

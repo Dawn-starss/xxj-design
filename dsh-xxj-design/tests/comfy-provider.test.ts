@@ -402,7 +402,17 @@ test('ComfyProvider shares an in-flight source mask across different assets', { 
     assert.equal(counts.scenePrompts, 2)
     assert.equal(first.outputPaths[0], join(directory, 'assets', 'asset_1.png'))
     assert.equal(second.outputPaths[0], join(directory, 'assets', 'asset_2.png'))
-    assert.deepEqual((await readdir(join(directory, 'assets'))).sort(), ['asset_1-source-mask.png', 'asset_1.png', 'asset_2.png'])
+    // Review quantifies shadow/edge/scale against the product layer and the pre-text
+    // composite, so both references are retained beside each published scene asset.
+    assert.deepEqual((await readdir(join(directory, 'assets'))).sort(), [
+      'asset_1-composed.png',
+      'asset_1-product-layer.png',
+      'asset_1-source-mask.png',
+      'asset_1.png',
+      'asset_2-composed.png',
+      'asset_2-product-layer.png',
+      'asset_2.png',
+    ])
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -426,7 +436,12 @@ test('ComfyProvider cleans failed source-mask publication and retries without ca
     assert.equal(counts.maskPrompts, 2, 'a failed mask computation must not populate the inputHash cache')
     assert.equal(provider.getCallCount(), 4)
     assert.equal(result.outputPaths[0], join(assetsDirectory, 'asset_1.png'))
-    assert.deepEqual((await readdir(assetsDirectory)).sort(), ['asset_1-source-mask.png', 'asset_1.png'])
+    assert.deepEqual((await readdir(assetsDirectory)).sort(), [
+      'asset_1-composed.png',
+      'asset_1-product-layer.png',
+      'asset_1-source-mask.png',
+      'asset_1.png',
+    ])
   } finally {
     await rm(directory, { recursive: true, force: true })
   }

@@ -210,6 +210,14 @@ try {
   const packaged = await call('package_agent_assets', { taskId, expectedRevision: revision })
   revision = revisionOf(packaged, revision)
 
+  // The long detail page is composed after packaging commits; a failure here must be
+  // reported, not hidden, but it must not invalidate the verified package.
+  assert.ok(packaged.detailPage, 'packaging must report detail page status')
+  assert.equal(packaged.detailPage.status, 'composed', 'detail page composition failed: ' + JSON.stringify(packaged.detailPage))
+  assert.ok(existsSync(packaged.detailPage.outputPath), 'detail page file is missing')
+  assert.ok(packaged.detailPage.height > 0 && packaged.detailPage.width > 0)
+  assert.ok(packaged.detailPage.sections.length >= 2, 'detail page must contain multiple sections')
+
   const finalState = await store.load(taskId)
   assert.equal(finalState.phase, 'completed')
   assert.ok(finalState.packagePath && existsSync(finalState.packagePath), 'package was not written')

@@ -83,3 +83,24 @@ test('candidate selection is explicit and rejects unknown IDs', () => {
   assert.throws(() => selectTitleCandidate(result, 'missing'), /Unknown title candidate/)
   assert.throws(() => selectSellingPointCandidate(result, 'missing'), /Unknown selling-point candidate/)
 })
+
+test('category ids never leak into titles when no product type is confirmed', () => {
+  const bare: ProductFacts = {
+    productId: 'houndstooth-crystal-clips',
+    sourceImages: [],
+    facts: [
+      { key: 'image.width', value: '3000', source: 'image', confidence: 'high', evidenceRefs: ['source:1'], requiresUserConfirmation: false },
+      { key: 'image.height', value: '4000', source: 'image', confidence: 'high', evidenceRefs: ['source:1'], requiresUserConfirmation: false },
+    ],
+    observedVisuals: [],
+    uncertainties: [],
+    forbiddenClaims: [],
+    skuMetadata: [],
+  }
+  const strategy = buildSalesStrategy(bare, getCategoryProfile('accessory'))
+  for (const candidate of strategy.titleCandidates) {
+    assert.doesNotMatch(candidate.text, /accessory/i, 'category id must never appear in a title')
+    assert.doesNotMatch(candidate.text, /\//, 'category path must never appear in a title')
+  }
+  assert.ok(strategy.uncertainties.some((note) => note.includes('占位')), 'placeholder title must be disclosed')
+})

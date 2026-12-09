@@ -35,3 +35,6 @@ Thumbs.db
 
 # Local agent workspace metadata
 .zcode/
+
+# Test scratch directories created by mkdtemp (e.g. tests/.learning-integration-XXXXXX)
+tests/.[!.]*/

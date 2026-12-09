@@ -168,6 +168,7 @@ export const IMAGE_RUNTIME_METHODS = [
   'buildFidelityContactSheet',
   'buildPackageContactSheet',
   'postProcessComfyOutput',
+  'composeDetailPage',
   'normalizeSeedreamOutput',
   'removeAlphaAndWrite',
 ] as const

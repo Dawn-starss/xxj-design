@@ -92,6 +92,8 @@ async function getHandler(method: string): Promise<OperationHandler> {
       return dynamicHandler('buildFidelityContactSheet', 'buildFidelityContactSheet')
     case 'buildPackageContactSheet':
       return dynamicHandler('contactSheet', 'buildPackageContactSheet')
+    case 'composeDetailPage':
+      return dynamicHandler('detailPageComposer', 'composeDetailPage')
     case 'postProcessComfyOutput':
       return dynamicHandler('providerPostprocess', 'postProcessComfyOutput')
     case 'normalizeSeedreamOutput':

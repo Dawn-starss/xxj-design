@@ -111,8 +111,14 @@ function pickFact(confirmed: ProductFact[], aliases: string[]): ProductFact | un
   return undefined
 }
 
+/**
+ * Category ids are internal identifiers ("accessory", "general/accessory") and must
+ * never surface as a product title. Only an already human-readable (CJK) leaf is
+ * usable; otherwise fall back to a neutral label and let the uncertainty note stand.
+ */
 function categoryName(profile: CategoryProfile): string {
-  return profile.categoryId.split('/').filter(Boolean).at(-1) ?? '商品'
+  const leaf = profile.categoryId.split('/').filter(Boolean).at(-1) ?? ''
+  return /^[㐀-鿿]/.test(leaf) ? leaf : '商品'
 }
 
 function stableId(prefix: string, identity: unknown): string {
@@ -153,7 +159,7 @@ export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile
     ...decisions.filter((decision) => !decision.accepted).map((decision) => decision.key + '：' + decision.value + '（' + decision.reason + '，未用于文案）'),
   ])
   if (!pickFact(confirmed, ['category', 'product_type', 'product_type_name', 'type', 'product_name', 'name', 'title'])) {
-    uncertainties.push('商品类型未确认；标题仅使用类目画像名称，需人工确认。')
+    uncertainties.push('商品类型未确认；标题使用中性占位名称，需人工确认后再发布。')
   }
 
   const productType = pickFact(confirmed, ['product_type', 'product_type_name', 'type', 'product_name', 'name', 'title', 'category'])?.value ?? categoryName(profile)

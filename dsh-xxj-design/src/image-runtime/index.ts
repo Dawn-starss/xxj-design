@@ -184,6 +184,10 @@ export async function compositeProductLayer(input: object, options?: ImageRuntim
   await invoke('compositeProductLayer', input as JsonObject, options)
 }
 
+export function composeDetailPage<T = JsonValue>(input: object, options?: ImageRuntimeRequestOptions): Promise<T> {
+  return withOptions(invoke<T>('composeDetailPage', input as JsonObject, options), options)
+}
+
 export function assessSceneFusion<T = JsonValue>(input: object, options?: ImageRuntimeRequestOptions): Promise<T> {
   return withOptions(invoke<T>('assessSceneFusion', input as JsonObject, options), options)
 }

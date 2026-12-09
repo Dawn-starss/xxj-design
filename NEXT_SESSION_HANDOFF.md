@@ -1,184 +1,264 @@
-# 模型切换交接：从这里继续
+# 交接文档：从这里继续
 
-更新：2026-12-08
+更新：2026-12-09
 
 ## 1. 先读这段
 
-项目已经迁移到 `D:/xxj-design`，请直接在当前工作区继续，不要重新初始化项目，不要修改原 `D:/dsh工作区`。
+项目已迁移到 `D:/xxj-design`。**不要修改 `D:/dsh工作区`**，不要提交 Git，不要开始前端，不要自动启动/安装 ComfyUI 或模型节点。
 
-用户最新要求：**Demo 优先，不要反复跑冗长全量测试。** 每个纵向切片只做相关定向测试、类型检查/构建和一条真实冒烟；完整 Demo 形成后，再集中做全量回归、独立复审与验收。不得弱化生产门禁，也不得把未测项写成已通过。
+当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；评分器 version 3 已修复。下一步是**专项 debug + 补齐批次 2/3/4 的剩余接线**。
 
-当前主任务：阶段 2 与最小完整商品页 Demo 均已完成；下一步按计划进入阶段 3，但先处理 Demo 中记录的已知评分器缺陷。不要开始前端，不要继续扩建零散后端能力。
+用户明确要求：**先跑通整条产线，再做专项 debug**；每个切片只做定向测试 + 类型/构建 + 一条真实冒烟，全量回归留到阶段 8。
 
 ## 2. 项目结构
 
-- `D:/xxj-design/dsh-xxj-design`：核心引擎、状态机、Provider、SKU、交付与测试。
-- `D:/xxj-design/dsh-xxj-design-host`：DSH Cordis Host、15 个业务工具、技能、附件、GUI API。
-- `D:/xxj-design/dsh-xxj-design-preset`：可选“商品页设计”增强 preset，保留标准模式完整工具与配置。
-- `D:/xxj-design/WORK_PLAN.md`：完整阶段计划。
-- `D:/xxj-design/dsh-xxj-design/BACKEND_HANDOFF.md`：详细后端交接。
-- `D:/xxj-design/dsh-xxj-design/docs/TECHNICAL_MANUAL.md`：技术契约与安全边界。
+- `dsh-xxj-design/`：核心引擎（状态机、Provider、交付、打包、测试）
+- `dsh-xxj-design-host/`：DSH Cordis 宿主（工具注册、GUI API、设置、技能）
+- `dsh-xxj-design-preset/`：标准模式增强版 preset
+- `IMPLEMENTATION_PLAN.md`：当前权威执行计划（批次 0～10）
+- `WORK_PLAN.md`：阶段级路线与质量门槛（阶段 0～10）
+- `dsh-xxj-design/docs/TECHNICAL_MANUAL.md`：技术契约
+- `dsh-xxj-design/BACKEND_HANDOFF.md`：后端交接细节
 
-## 3. 当前进度
+## 3. 当前真实能力状态
 
-### 已完成
+### 已实现并验证
 
-- 阶段 1：真实 DSH 安装、preset/persona/skill、工具发现、配置与凭据验收。
-- 阶段 2 主体：需求契约、商品理解、自动/显式分组、去重建议、阻断问题、答案回写、显式两阶段重分析、schema 14 迁移。
-- 真实桌面主链：原生图片上传 → intake → 分组 → 需求 → 候选理解 → `sku-confirmation`。
-- 全模式可用：技能由 Host 全局注册；standard/PTC/Cordis 用原生 `skill`，minimal 等模式用 `load_product_page_designer`。
-- local-only 授权语义修复：`privacyAcknowledged` 确认当前会话处理图片；`cloudProcessing` 只授权后续云端图像生成。
-- `analyze_agent_products` 暴露完整 candidate Schema，模型不再需要猜测结构。
-- Sharp/libvips 全部移入独立图像子进程，Host 父进程不加载原生图像模块。
-- Cordis callable-thenable disposer 自死锁修复；图像 runtime lease 泄漏修复。
-- 插件管理器真实恢复验证：Host/preset 停用与启用、其他插件安装、探针安装/移除均成功。
+- 商品图接入、分组、理解、阻断问答、答案回写、两阶段重分析
+- SKU 候选、确认、规格矩阵、源图映射、占位值门禁
+- 三方向真实样张（本机 ComfyUI）+ 五维确定性评分 + 自动选优
+- 交付计划、生产、审稿、发布就绪、`complete-v1` 完整目录交付
+- 白底图 Sharp 本地合成
+- 会话模型自适应提示词（已接入生产链）
+- 详情页长图合成（打包后自动产出）
+- 平台规范、详情模块注册表、风格库、版式库、资产矩阵（契约层）
+- 学习闭环、签名状态机、图像子进程隔离、发布回执与回滚
 
-### 已完成最小完整 Demo（2026-12-08）
+### 已实现但未接线
 
-- 本机 ComfyUI + 自编 `xxj-authored-scene-20261208.json`（`product-scene-variants-v2`）跑通三方向真实样张、五维评分与自动选优。
-- `plan_agent_delivery` → `start_agent_production` → `complete_agent_production` → `review_agent_assets` → `evaluate_agent_publish_readiness` → `package_agent_assets` 全链跑通并交付完整目录。
-- 证据：`dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`；运行目录 `.e2e/demo-2026-12-08T09-32-15-451Z`；任务 `agent_task_f7867430a493b1ac47b64698`，revision 12 / `completed`。
+- **资产矩阵**：规划器可用，但 `plan_agent_delivery` 仍用既有 `rolePlan`
+- **用户指定风格 `preferredStyleId`**：语义已定，字段未进 `userRequirementsSchema`
+- **AI 方向候选**：方向仍由内置六卡池参数化生成，未接 AI
 
-### 尚未完成
+### 尚未实现
 
-- 阶段 3：AI 动态方向与结构化提示词。
-- 阶段 4：本地预处理流水线。
-- 阶段 5：cloud-only。
-- 阶段 6：互补型 mixed。
-- 阶段 7：受控自适应工作流。
-- 阶段 8：真实全链 E2E、最终复审与后端冻结。
-- 阶段 9：前端。
-- ZCode 适配层。
+- 正式本地预处理流水线（阶段 4）
+- cloud-only（阶段 5）、互补型 mixed（阶段 6）
+- 受控自适应 ComfyUI 工作流（阶段 7）
+- 前端（阶段 9）、ZCode 适配（阶段 10）
 
-## 4. 真实桌面已验与未验
+## 4. 五个关键事实（避免误判）
 
-### 已验
+### 4.1 生成不依赖风格数据库
 
-- Session：`session-f695ba0b-eecf-4776-9bce-8cbc17236506`
-- 任务：`agent_task_90c7b8993ff7fcce35e854ee`
-- 结果：revision 4，`sku-confirmation`，understandingRevision 1。
-- 源图 ID：`native-upload-1`
-- 源图 SHA-256：`66fb0de13f26f438d35986933e10835941697961fc7c6a53d390cb2b45c00475`
+风格是代码内常量注册表 `src/strategy/styles.ts`（3 内置 + 2 扩展），不是数据库。主生成链不读取它；只有 `prompt-adapter` 路径尝试按 `spec.styleDirectionId` 解析。
 
-### 阶段 2 问答与两阶段重分析
+### 4.2 方向样张一定来自本机 ComfyUI
 
-- Session：`session-9994911c-3e43-44e8-bc24-59e291abd673`
-- 任务：`agent_task_b272cc568274ee24269ab9a5`
-- 结果：revision 7，`sku-confirmation`，understandingRevision 2。
-- 第一次 analyze 返回 1 个真实阻断问题；用户在 DSH 问题卡选择“未知，不作材质声明”并提交。
-- 已执行 `answers-requested` → `answers-submitted` → `reanalysis-requested` → `analysis-completed`。
-- `cloudProcessing=false`、`budgetCny=0`，未调用云端生成。
-- 证据：`dsh-xxj-design-host/.e2e/STAGE2_QUESTION_REANALYSIS_ACCEPTANCE_20261208.md`
-- 该次验收还验证了：首次 analyze 输出已修复为合法 JSON；`source:"user"` 事实必须绑定已提交答案。
+`src/agent/directionSamples.ts` 强制：
 
-### 历史任务说明
+```ts
+provider.id === 'comfyui'
+provider.capabilities.localOnly === true
+provider.capabilities.maxBatch === 1
+```
 
-- `agent_task_90c7b8993ff7fcce35e854ee` 无阻断问题，是阶段 2 主链历史证据。
-- `agent_task_b03025461b93259842b2fd2b` 与 `agent_task_2245ed27fc4ba4c43dafbc82` 是修复过程中的真实桌面运行，保留为回归和缺陷证据；最终验收以 `agent_task_b272...` 为准。
+不使用 Seedream 或云端。生产默认本机 ComfyUI，只有 mixed 模式才可能走云端。
 
-## 5. 下一步执行顺序
+### 4.3 提示词是"规则模板 + 可选 AI"，不是数据库拼凑
 
-### 第一切片：最小完整 Demo
+- 默认：`buildStructuredPrompt`（`src/prompt/builder.ts`）本地规则拼接
+- AI 可用：`buildPrompt` + `createSessionPromptAdapter`（`dsh-xxj-design-host/prompt-adapter.js`）
+- AI 输出只允许描述性字段，经 `AIStructuredPromptPatch` 收窄 + `validatePromptFacts` 校验
+- 失败回退规则模板，并在 `uncertaintyFlags` 标记
+
+### 4.4 三个方向来自内置卡池，不是 AI 生成
+
+`buildDirectionCandidates(facts, profile)`（`src/strategy/directionCandidates.ts`）：代码内六张方向卡 → 按事实/类目参数化 → 提升三张。
+
+AI 目前只参与：商品理解候选、需求提取、答案、提示词撰写。
+
+### 4.5 资产是真生成，不是数据库拼图；但"自主策划"有限
+
+- 图像内容来自 ComfyUI 扩散生成 + 商品层本地回贴
+- 但资产角色、文案、版式、模块仍由规则引擎决定
+- 要提升 AI 自主性，需完成批次 2 剩余部分
+
+## 5. 本轮新增文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `src/strategy/platformProfile.ts` | 平台×地区×语言×比例×分辨率规范 |
+| `src/strategy/detailModules.ts` | 6 类已实现 + 10 类已登记未实现的模块注册表 |
+| `src/strategy/styles.ts` | StyleProfile 注册表与确定性换一批 |
+| `src/strategy/layouts.ts` | 6 套版式模板，坐标按画布比例 |
+| `src/strategy/assetMatrix.ts` | 四类槽位规划 + 源图证据 + 平台上限 |
+| `src/image-runtime/operations/detailPageComposer.ts` | Sharp 长图合成（子进程） |
+| `src/render/detailPage.ts` | 长图合成包装 |
+| `src/agent/detailPageComposer.ts` | 长图编排、资产哈希校验、证据 |
+| `dsh-xxj-design-host/prompt-adapter.js` | 会话模型提示词适配器 |
+| `tests/detail-contracts.test.ts` | 平台/模块/风格/版式/矩阵 8 项 |
+| `tests/detail-page-composer.test.ts` | 长图合成 2 项 |
+| `tests/prompt-adapter.test.mjs` | 适配器 6 项 |
+| `.e2e/PIPELINE_FULL_RUN_20261209.md` | 完整产线与待 debug 清单 |
+| `.e2e/DESIGNKIT_BENCHMARK_20261209.md` | 外部产品对标与借鉴边界 |
+
+## 6. 当前基线
+
+- 核心全量：**583/583**，0 skip
+- Host 全量：**212/212**，0 fail
+- 核心 typecheck / build：通过
+- 真实全链：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
+- 历史 Demo 证据：`.e2e/DEMO_REAL_RUN_20261208.md`
+- 评分器：`.e2e/DIRECTION_SCORER_V3_20261208.md`
+
+## 6.5 已确认的产品决策（2026-12-10）
+
+| 编号 | 决策 | 结论 |
+| --- | --- | --- |
+| D1 | AI 自主程度 | 采纳「AI 自主策划 + 本地确定性门禁」；两种模式：用户主导 / AI 自主 |
+| D2 | 事实锁 | C 方案：四层锁 + 硬锁移出正向提示词 + 敏感词只拦断言性用法 + 低风险白名单 |
+| D3 | 多模型 | 先只支持 SDXL；Flux / Qwen / Seedream 留到开发末期 |
+| D4 | 看图打磨 | A 方案：会话视觉模型逐张审图，最多 2 轮定点重生 |
+| D5 | 外观账本 | A 方案：图像指纹 + 跨任务防撞脸 |
+| D6 | 配方库 | C 方案：延后到 AI 方向稳定后；**完整技术路径归档在 `IMPLEMENTATION_PLAN.md` §8.7，不得丢失** |
+| D7 | 已实现未接线项 | 全部做：资产矩阵、`preferredStyleId`、生产链读取选中方向 |
+| D8 | Git | 已提交检查点 |
+| — | 执行顺序 | **先修断裂，再 AI 化** |
+
+### 分层原则（不得违反）
 
 ```text
-上传商品图
-→ 商品理解
-→ 必要提问
-→ 回答后两阶段重分析
-→ SKU 确认
-→ 方向样张
-→ 方向选择
-→ 素材生成
-→ 审查
-→ 完整文件夹交付
+L1 感知层  图片理解、风格参考解析              AI
+L2 策划层  需求补全、模块大纲、方向、文案        AI
+L3 执行层  提示词编译、参数与工作流决策          AI + 规则约束
+L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定性
 ```
 
-先用本机 ComfyUI 路径，不做真实云调用。若 ComfyUI 未启动或未授权，只报告阻塞，不自动启动、不安装模型或节点。
+**AI 可以写，但不能新增事实。** 门禁不得交给 AI，否则会出现编造材质、漏安全区、样张不过也放行。
 
-当前 Demo 进度（2026-12-08）：
+### 已调研的外部方法论（huashu-design v3.5.0）
 
-- 已在 `agent_task_b272cc568274ee24269ab9a5` 上完成上传、理解、阻断问答、答案提交、两阶段重分析、SKU 确认，当前 revision 9、phase `direction-sampling`。
-- 本机 ComfyUI `127.0.0.1:8188` 未运行，按约束停止，未生成样张、未启动 ComfyUI、未安装模型或节点。
-- 该任务在 SKU 确认时使用了 `size:"未知"`、`material:"未知"` 占位值。已新增 `placeholder-attribute-value` 门禁，后续任务不得再用未知占位值确认必填 SKU 属性；该已确认任务只能作为链路证据，不应作为最终可发布 Demo。
-- 恢复 Demo 时需新建任务，用户明确提供尺寸/材质（或接受保守不写），并在 ComfyUI 可用后继续方向样张、选择、生产、审查和目录交付。
+它本身是 HTML 设计方法论插件，不是生图后端，但其「去 AI 味」体系可直接借鉴：
 
-### Demo 完成后
+| 机制 | 要点 | 对应我们的能力 |
+| --- | --- | --- |
+| AI slop 是默认值 | 需按时代版本管理默认外观 | 需维护「AI 图像默认外观清单」 |
+| 外观家族 ≠ 模板装饰 | 家族不删，装饰删 | 区分风格与装饰元素 |
+| Design Context First | 凭空必 generic | 风格参考图优先于凭空提示词 |
+| 三方向 compare | **换骨架不是换颜色** | D5 外观账本 + 方向防撞 |
+| 外观账本 | 跨项目防撞脸 | D5 |
+| 打磨环 | 逐屏看图，每轮只改最伤三处 | D4 |
+| lint 三级 | 红灯必修 / 黄灯删装饰 / 提示仅在撞车时处理 | 审稿已有 error/warning/info 可复用 |
 
-- 集中全量回归与独立代码/安全复审。
-- 检查取消、重试、崩溃恢复、并发和失败证据保留。
-- 真实 DSH Desktop 验收。
-- 更新文档并重冻基线。
+**关键教训**：huashu 记录过「为了躲 AI 味把三版收敛成浅冷规整，被评太无聊」。过度收敛是另一个陷阱，与事实锁过度保守同源。
 
-## 6. 最近的关键修复，避免回退
+## 7. 已知问题 / 待 debug
 
-1. **不要 `await` Cordis disposer 本身。** `ctx.tools.register()`、`skills.registerProvider()`、`systemPrompt.section()`、`connection.fetch.register()` 返回 callable thenable；错误 await 会立即注销并造成卸载自死锁。统一使用 `dsh-xxj-design-host/lifecycle.js`。
-2. **Host 父进程不要导入 Sharp。** 所有图像操作走 `src/image-runtime/` 独立子进程。
-3. **local-only 不要等于禁止商品理解。** 只禁止后续云端生图，当前会话分析应可继续。
-4. **candidate 是严格 Schema。** 五个顶层数组必须齐全：`observations`、`facts`、`grouping`、`conflicts`、`questions`；不得自行填写 requirements、model、source、哈希或答案 revision。
-5. **技能不能只挂在专用 preset。** canonical skill 由 Host 全局提供；专用 preset 只是标准模式增强版。
-6. **不要修改冻结 GUI。** 前端阶段尚未开始。
-7. **阻断分支不得输出空的 `categoryProfile`。** 首次 analyze 只记录 understanding 时没有 profile；输出必须省略该字段，否则 DSH 会判定 `value is not lossless JSON`。
-8. **用户事实必须有答案证据。** `source:"user"` 的 fact 必须带 `answer:<questionId>`，且值等于已提交答案；没有答案不得写入。
-9. **提问只用 `ask_agent_user_once`。** 超时已提高到 30 分钟；不要改用通用 `ask_user_question`，否则答案无法进入任务状态。
-10. **SKU 必填属性不得用占位值。** `未知`、`未提供`、`unknown` 等不能通过 `confirm_agent_skus`；未知的尺寸/材质必须先问用户，不能只为了通过分类门禁而写入。
-11. **方向评分器已升级 version 3。** `edgeDensity` 在 version 3 中按 `/255` 归一化，边缘项参考线为 0.15；展示指标不再被钳制到 1。version 2 仅用于历史证据复核，不要删除旧公式兼容分支。证据见 `dsh-xxj-design-host/.e2e/DIRECTION_SCORER_V3_20261208.md`。
+1. **scene 分支丢弃 AI 正向提示词**（P0）：`ComfyProvider` 对 `sceneVariant` 用 `sceneBrief/lightingBrief/compositionBrief` 重建正向词，`applyAIPatch` 写入的 `positivePrompt` 被忽略；负面词也会被压缩为固定短语。AI 提示词能力在主力路径上大半失效。
+2. **方向与生产的断裂**：选中方向只写进 `AssetSpec.styleDirectionId`（实际是方向 ID），生产链未消费。
+3. **风格未生效**：`preferredStyleId` 未进需求 Schema，风格不参与方向与提示词。
+4. **资产矩阵未接线**：规划器独立存在，交付计划仍由 `rolePlan` 生成。
+5. **AI 提示词未在真实会话验证**：脚本 E2E 无 `ctx.llm`，走 fallback。
+6. **长图排版**：章节留白偏大、字号偏小、标题未按模块区分。
+7. **规格表布局**：`spec-table-two-column` 尚无真实商品验证。
+8. **`sampleState` 字段陈旧**：历史任务里仍写 `not-generated`。
 
-## 7. 验证与命令
+## 8. 下一步：按 2026-12-10 决策执行
 
-开发中不要默认跑全量。优先：
+用户已就 9 项作出决策，完整落地设计见 `IMPLEMENTATION_PLAN.md` §8。**顺序：先修断裂，再 AI 化。**
+
+### 第 1 步｜修复断裂（D7，全部做）
+
+1. `userRequirementsSchema` 增加可选 `preferredStyleId`
+2. `DirectionCandidate` 增加 `styleId` / `styleVersion`
+3. `AssetSpec` 增加 `directionId`，与 `styleDirectionId` 语义分离
+4. 交付计划写入选中方向与用户指定风格
+5. Host 生产链读取方向与风格并传给 `buildPrompt`
+6. 资产矩阵接入交付槽位
+7. 同时修复上面 P0（scene 分支丢弃 AI 正向提示词）
+
+**验收**：改风格或改方向后提示词哈希必须变化；资产能追溯到 `styleId` 与 `directionId`。
+
+### 第 2 步｜AI 自主方向（D1）
+
+两种模式：`user-directed`（有商品图 + 满足 3 项以上）/ `ai-autonomous`（只有商品图或描述模糊）。
+
+- AI 生成 3 个方向候选，严格 Schema + 风格兼容 + 禁止未确认断言
+- 内置六卡池降级为 fallback，标记 `source: 'ai' | 'fallback'`
+- 记录模型、seed、哈希
+
+### 第 3 步｜事实锁分层（D2，C 方案）
+
+四层锁：L1 商品硬锁 / L2 事实硬锁 / L3 场景软约束 / L4 风格软约束。
+
+- 硬锁移出正向提示词，改走负向通道与 `controlHints`
+- 敏感词只拦断言性用法；氛围/光线/构图词白名单
+- 只回退被拒字段，避免整体退化
+
+必须避免三种退化：提示词被锁「写窄」、回退过多、负面提示词过强。
+
+### 第 4 步｜看图打磨环（D4，A 方案）
+
+会话视觉模型逐张审图 → 输出「最伤的三处」→ 仅这三处定点重生 → 最多 2 轮。
+沿用商品理解同一条会话模型链路，不引入新依赖。审稿记录 `polishRounds` / `polishFindings`。
+
+### 第 5 步｜外观账本（D5，A 方案）
+
+图像指纹（主色板、背景类型、构图骨架、光照方向、纹理）→ 跨任务比对 → 撞车提示「换骨架不是换颜色」。
+
+### 第 6 步｜多模型（D3，B 方案）
+
+先只做 SDXL：`ModelProfile` + `/object_info` 校验 + 英文标签提示词 + 必需负向词。
+Flux / Qwen-Image / Seedream 4.0/5.x 留到开发末期。
+
+### 第 7 步｜配方库（D6，C 方案，延后）
+
+依赖 AI 方向稳定后实现。**完整设计已归档在 `IMPLEMENTATION_PLAN.md` §8.7**，包含数据结构、五步流程、六个生效前提与冷启动策略，后期不得丢失。
+
+## 9. 不可回退的关键点
+
+1. **不要 `await` Cordis disposer 本身**，统一用 `lifecycle.js`
+2. **Host 父进程不要导入 Sharp**，所有图像操作走 `src/image-runtime/` 子进程
+3. **local-only 不等于禁止商品理解**，只禁止后续云端生图
+4. **candidate 是严格 Schema**，五个顶层数组必须齐全
+5. **技能必须 Host 全局注册**，不能只挂 preset
+6. **不要修改冻结 GUI**
+7. **阻断分支不得输出空 `categoryProfile`**
+8. **`source:"user"` 事实必须绑定 `answer:<questionId>` 且值一致**
+9. **提问只用 `ask_agent_user_once`，答案原样传给 `submit_agent_user_answers`**
+10. **SKU 必填属性不得用占位值**
+11. **评分器 version 3 的边缘项归一化与 v2 兼容分支不得删除**
+12. **提交答案必须与 `ask` 返回值逐字一致**
+13. **白底图必须走 Sharp**
+14. **场景融合参考（product-layer/composed）必须保留**
+15. **场景画布必须留底部空间**
+16. **`complete-v1` 打包校验必须接受白底图的 `sharp` 路由**
+
+## 10. 常用命令
 
 ```bash
-cd D:/xxj-design/dsh-xxj-design
-node node_modules/typescript/bin/tsc --noEmit --pretty false
-node node_modules/typescript/bin/tsc -p tsconfig.build.json --pretty false
-node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/agent-understanding.test.ts
-```
-
-```bash
-cd D:/xxj-design/dsh-xxj-design-host
-node --test --test-isolation=none tests/native-session-flow.test.mjs
-node --test tests/lifecycle.test.mjs
-```
-
-```bash
-cd D:/xxj-design/dsh-xxj-design-preset
+# 核心
+cd dsh-xxj-design
+npx tsc -p tsconfig.json --noEmit
+npm run build
 npm test
+
+# Host
+cd ../dsh-xxj-design-host
+node --test
+node --test tests/prompt-adapter.test.mjs
+
+# 真实全链（需要本机 ComfyUI 已启动）
+node tests/demo-real-run.mjs .e2e/demo-<name> "<source-image-path>"
+
+# 仅校验已完成运行的包与证据（不重新生成）
+node tests/demo-verify-run.mjs .e2e/demo-<name>
 ```
 
-当前最近一次离线基线（不是本次切换后重新执行）：
+## 11. 环境
 
-- 核心：566/566，0 fail、0 skip。
-- Host：205/205，0 fail、0 skip。
-- preset：4/4。
-- 基线：`D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`
-- 808 文件，零漂移。
-- Manifest SHA-256：`181bfa955c45ad468345b625f9617eb6315b8262a38d88cf0504fc4874c29cfb`
-
-## 8. 必须遵守
-
-- 不提交 Git commit。
-- 不修改 DSH 安装目录、Sharp 二进制或活动 profile；插件安装/启用走官方管理器。
-- 不执行未授权的 ComfyUI、cloud-only、mixed 真实生成。
-- 不采集淘宝，不上传或发布。
-- 不保存密钥到配置、日志、locale 或文档。
-- 不扩大 allowed source roots。
-- 不弱化 revision、哈希、签名、readiness、review、package 门禁。
-- 最终验收必须回归 DSH Desktop 与已配置真实模型，不用 Web/mock 替代。
-
-## 9. 证据索引
-
-- `dsh-xxj-design-host/.e2e/STAGE2_DESKTOP_NATIVE_ACCEPTANCE_20261208.md`
-- `dsh-xxj-design-host/.e2e/LOCAL_ONLY_ANALYSIS_FIX_20261208.md`
-- `dsh-xxj-design-host/.e2e/CORDIS_DISPOSER_DEADLOCK_FIX_20261208.md`
-- `dsh-xxj-design-host/.e2e/ALL_MODES_SKILL_EVIDENCE.md`
-- `dsh-xxj-design-host/.e2e/IMAGE_RUNTIME_ISOLATION_EVIDENCE.md`
-
-## 10. 新模型第一条回复要求
-
-先简要说明：
-
-1. 你读取到的当前阶段与未完成项；
-2. 你准备先做哪一个纵向切片；
-3. 该切片如何用最轻量的真实冒烟验证。
-
-然后直接开始，不要重新做长篇项目审计，不要先跑全量测试。
+- DSH Desktop `0.2.2-rc.5`，Cordis `4.1.0`
+- 本机 ComfyUI `0.47.0`，`http://127.0.0.1:8188`
+- 自编工作流：`xxj-authored-fidelity-20261208.json`、`xxj-authored-scene-20261208.json`
+- 真实模型：`magpie-responses/tokenrhythm/egg-alpha-004`

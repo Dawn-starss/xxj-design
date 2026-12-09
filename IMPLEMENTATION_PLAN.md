@@ -1,6 +1,6 @@
 # 商品页设计插件完整实施计划
 
-更新：2026-12-08
+更新：2026-12-09（按用户确认的产品定位与 DSH 插件形态调优，不另起炉灶）
 
 ## 1. 目标
 
@@ -21,12 +21,16 @@
 
 核心原则：
 
+- **用户显式输入的要求是第一位的。** 用户指定的风格、平台、比例、卖点、文案口径、素材数量等，是硬约束而非建议；AI 只能在用户未指定的范围内自主决策。冲突时必须显式询问或记录冲突，不得静默改写、降级或忽略。用户输入与 `source:"user"` 事实仍必须走答案提交链，保证可追溯。
+- **本项目是 DSH 插件，全部交互发生在 DSH 会话内。** 用户提问、需求澄清、AI 帮写、计划确认都优先使用 DSH 原生能力（`ask_agent_user_once` / `submit_agent_user_answers` / 会话内模型），不另建等价模块。
+- **后端契约优先于界面形态。** 本阶段只定义可校验的后端对象与门禁，不为界面交互（按钮文案、弹窗、上传控件、进度展示）预留实现；前端在阶段 9 之后单独设计。
 - AI 负责理解、策划、方向、文案和提示词；固定代码负责契约、权限、执行、校验、签名和追溯。
 - 先生成可审查的模块资产，再确定性合成长图；不让扩散模型直接生成大段中文和超长图。
 - 商品事实只来自上传图、用户明确数据和可核验参考；低置信度进入不确定项。
 - 不弱化 revision、哈希、签名、审稿、readiness 和打包门禁。
 - 不开始前端，不提交未授权云调用，不自动启动或安装 ComfyUI/模型/节点。
 - 每个纵向切片只做定向测试、类型/构建和一条真实冒烟；阶段 8 集中全量回归与独立复审。
+- 借鉴外部产品只取**后端契约层面的结构性缺口**，不复制其界面、交互与技能数量。
 
 ## 2. 当前基线
 
@@ -36,18 +40,21 @@
 - 最小完整 Demo：本机 ComfyUI 真实三方向样张、自动选向、生产、审稿、发布就绪、`complete-v1` 目录交付。
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
-- 当前回归：核心 typecheck/build 通过；核心定向 22/22、15/15、6/6；Host 全量 206/206。
+- **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
+- 当前回归：核心 typecheck/build 通过；核心全量 **583/583**（含新增契约、合成与标题回归）；Host 全量 **212/212**。
 
 尚未完成：
 
-- `edgeDensity` 量纲修正与评分器重新标定。
 - AI 动态方向接入生产链。
+- AI 自适应生图提示词（当前仍为固定规则拼装）。
+- 受控自适应 ComfyUI 工作流（当前 `workflowMode=adaptive` 只是配置项）。
 - 详情模块与资产矩阵规划。
 - 详情页长图合成器。
 - 正式本地预处理流水线。
-- cloud-only、互补型 mixed、受控自适应工作流。
+- cloud-only、互补型 mixed。
 - 最终全链 E2E、独立复审与后端冻结。
 - 前端与 ZCode 适配。
+
 
 ## 3. 总体能力模型
 
@@ -80,6 +87,36 @@ Facts + SKU + Platform
 → Deliver
 ```
 
+### 批次与 WORK_PLAN 阶段的对应关系
+
+本计划不另起炉灶，是 WORK_PLAN 阶段划分的执行细化；各批次必须能映射回 `WORK_PLAN.md` §1 的最终生产流程：
+
+| 批次 | 对应 WORK_PLAN | 说明 |
+| --- | --- | --- |
+| 0 评分器修正 | 阶段 3 前置 | 已完成（评分器 v3） |
+| 1 详情模块与平台规范 | 阶段 3 / 交付计划深化 | `plan_agent_delivery` 已有动态主图/详情图规划，本批次把模块契约显式化 |
+| 2 AI 大纲、动态方向与自适应提示词 | 阶段 3（AI 制定素材策略与动态方向、AI 编写结构化生图提示词） | 核心增量 |
+| 3 风格与版式分离 | 阶段 3 的方向输入维度 | 风格/版式是方向的输入，不改变「方向由 AI 提、样张自动选优」的既定决策 |
+| 4 资产矩阵规划器 | 阶段 3「AI 制定素材策略」 | 对既有交付计划的资产槽位深化 |
+| 5 长图合成器 | 阶段 3/4 之间的「本地后处理：文字层、尺寸、安全区」 | 确定性合成，不用扩散模型画长图 |
+| 6 本地预处理 | 阶段 4 | — |
+| 7 cloud-only 与 mixed | 阶段 5 / 6 | 按 WORK_PLAN §3 的 local/cloud-only/mixed 策略执行 |
+| 8 受控自适应工作流 | 阶段 7 | 白名单 + `/object_info` + 审批回滚 |
+| 9 全链 E2E 与冻结 | 阶段 8 | — |
+| 10 前端与 ZCode | 阶段 9 / 10 | 后端冻结后 |
+
+既有状态机（`intake→analysis→sku-confirmation→direction-sampling→direction-selection→production→review→packaging→completed`）、15 个业务工具、签名与门禁全部保持不变；新批次只在其上增加契约对象，不替换状态机。
+
+### Schema 变更规则
+
+新批次会新增契约对象（`DetailModuleSpec`、`PlatformProfile`、`StyleProfile`、`LayoutTemplate`、`AssetMatrix` 等）与少量状态字段。统一遵守：
+
+- **向后兼容的可选字段**（如 `userRequirementsSchema` 增加可选 `preferredStyleId`）不递增 `schemaVersion`、不写迁移；旧状态缺少该字段即视为未指定。
+- 注意 `userRequirementsSchema` 是 `.strict()`，未知字段会被拒绝；新增字段必须显式声明，不能依赖透传。
+- **改动必填字段、默认语义或既有字段含义**才递增 `schemaVersion` 并提供 `migrateVnnTask`；迁移必须保留 `migrationBase`、`revision`、`stateHash` 与锚点校验。
+- 新对象优先作为独立契约模块引入，不塞进 `agentTaskStateSchema`；只有确需跨阶段持久化的证据才进入状态。
+- 任何 schema 变更都必须补充正反用例：旧状态可读、非法字段被拒、哈希与签名仍可验证。
+
 ## 4. 实施批次
 
 ### 批次 0：评分器修正与可信基线（已完成）
@@ -105,11 +142,16 @@ Facts + SKU + Platform
 
 目标：把“生成一张详情图”升级为“规划一个内容模块”。
 
+**状态（2026-12-09）**：契约与测试已落地——`src/strategy/platformProfile.ts`、`src/strategy/detailModules.ts`，`tests/detail-contracts.test.ts` 8/8 通过。
+
 工作：
 
 - 新增 `DetailModuleSpec`，字段包括模块类型、营销目标、必需事实、源图、文案计划、布局计划、Provider 计划、审稿策略。
-- 首期实现六类模块：首屏主视觉、核心卖点、商品细节、使用场景、规格参数、SKU 展示。
-- 新增 `PlatformProfile`：主图/详情图尺寸、比例、数量、长图最大高度、文字安全区、最小字号、格式与文件大小。
+- 模块分类采用**可扩展注册表**，按本项目电商语义定义，不照搬外部产品的分类命名：
+  - 首期实现六类：首屏主视觉、核心卖点、商品细节、使用场景、规格参数、SKU 展示。
+  - 其余类型登记为已知但未实现，调用时显式返回“未支持”，禁止静默降级。
+  - 每个模块类型必须声明：营销目标、必需事实键、缺事实时的阻断行为、默认版式、默认审稿策略。
+- 新增 `PlatformProfile`：主图/详情图尺寸、比例、数量、长图最大高度、文字安全区、最小字号、格式与文件大小，并包含**地区、语言、分辨率档位**三个维度；平台与地区组合决定规范，语言决定文案与文字层规则。
 - 模块 Schema 与平台规范使用严格校验，失败关闭。
 
 验收：
@@ -117,63 +159,103 @@ Facts + SKU + Platform
 - 每个模块都能追溯到商品事实与源图。
 - 缺少必需事实时阻断，不静默生成。
 - 平台规范可被规划器与审稿器共同执行。
+- 未实现模块类型必须显式返回“未支持”，不得静默降级为其他模块。
 
-### 批次 2：AI 内容大纲与动态方向
+### 商品信息收集：不新增模块
 
-目标：让 AI 根据商品与需求提出模块组合和视觉方向，固定方向卡降级为 fallback。
+用户卖点与需求澄清**由 DSH 会话原生承担**，本阶段不实现独立的卖点输入契约：
+
+- 缺失的商品事实由 `blockingQuestionsFromUnderstanding` 推导为阻断问题，经 `ask_agent_user_once` 一次性聚合提交。
+- 用户在 DSH 问题卡作答，答案经 `submit_agent_user_answers` 逐条校验后写入状态。
+- AI 帮写等价能力由会话内模型直接完成；插件只需保证 **AI 建议不得成为 `source:"user"` 事实**——现有校验已要求 `source:"user"` 事实必须绑定 `answer:<questionId>` 且值完全一致。
+
+后端唯一需要补强的是：规划器必须能读取 `answers` 与 `uncertainties`，据此判定各模块的必需事实是否满足。
+
+
+
+### 批次 2：AI 内容大纲、动态方向与自适应提示词
+
+目标：让 AI 根据商品与需求自主提出模块组合、视觉方向和生图提示词，固定规则降级为 fallback。这是本项目后端的核心增量能力。
+
+**状态（2026-12-09）**：提示词链路已接入生产——`dsh-xxj-design-host/prompt-adapter.js`（复用 DSH 会话模型，输出经 `AIStructuredPromptPatch` 收窄）已接到 `complete_agent_production` 的 ComfyUI 分支；adapter 不可用或校验失败时回退本地规则并在 `uncertaintyFlags` 标记。`tests/prompt-adapter.test.mjs` 6/6 通过。AI 路径的真实效果需在 DSH 会话内验证（脚本 E2E 无 `ctx.llm`，走 fallback）。
 
 工作：
 
-- 新增 AI 方向候选 Schema：构图、灯光、背景、配色、叙事、保真约束、理由。
-- 接入现有 `PromptAIAdapter`。
-- AI 输出必须通过事实锁、禁止声明、文字安全区和 Provider 能力校验。
-- 保存模型、提示词版本、输入哈希、seed、工作流版本与修订链。
-- 固定六方向卡作为保守回退，并明确标记 fallback 来源。
+- 新增 AI 模块大纲与方向候选 Schema：模块组合、构图、灯光、背景、配色、叙事、保真约束、理由。
+- **AI 自主决策的边界**：用户已显式指定模块、数量、比例、平台、卖点或风格时，AI 必须作为硬约束遵守；AI 只在用户未指定的维度自主规划，并把自主决策的理由写入候选，供审稿与用户复核。
+- **AI 自适应生图提示词**：由 AI 依据模块类型、方向、版式、商品事实与 Provider 能力生成 `PromptContract`，替换当前 Host 直接调用 `buildStructuredPrompt` 的固定规则拼装。
+  - 提示词必须携带事实锁、禁止声明、文字安全区约束与负面约束。
+  - 提示词与模块、方向、版式、资产角色、源图哈希强绑定；任一输入变化必须产生新版本。
+  - 保存模型、提示词版本、输入哈希、seed、工作流版本与修订链。
+- 接入现有 `PromptAIAdapter`，输出经严格 Schema 校验后落库，失败关闭。
+- AI 输出必须通过事实锁、禁止声明、文字安全区和 Provider 能力校验；校验失败回退或阻断，不静默通过。
+- 固定六方向卡与固定提示词模板作为保守回退，并明确标记 fallback 来源。
 
 验收：
 
-- 不同商品/需求能产生不同模块大纲与方向。
-- AI 不可用时明确回退或阻断。
-- 提示词与商品事实、模块、方向和资产角色绑定。
+- 不同商品/需求能产生不同模块大纲、方向与提示词。
+- AI 不可用时明确回退或阻断，回退来源在状态中可见。
+- 提示词与商品事实、模块、方向、版式和资产角色绑定。
+- 篡改提示词或输入哈希能被检出；同一输入可复现同一提示词版本。
 
-### 批次 3：风格库、风格分析与换一批
 
-目标：吸收 DesignKit 公开页面中“爆款风格分析、风格选择、换一批风格”的产品方法。
+### 批次 3：风格与版式分离
+
+目标：把“视觉气质”和“信息排布”拆成两个可独立版本化、可独立替换的后端维度。
+
+**状态（2026-12-09）**：`src/strategy/styles.ts`（3 个内置方向 + 2 个扩展风格，`preferredStyleId` 语义）与 `src/strategy/layouts.ts`（6 套版式）已落地并有测试。用户指定风格的字段尚未加入 `userRequirementsSchema`（批次 3 剩余项）。
 
 工作：
 
+- **在既有 `styleDirectionId` / `preferredStyleDirectionId` 契约上扩展，不另立并行体系**：`AssetSpec.styleDirectionId` 已在 `assetPlanner` → `delivery` → `prompt` 全链流转，当前取值为固定方向卡 ID（默认 `sharp-clean-editorial`），学习上下文也已能给出 `preferredStyleDirectionId`。本批次把它从“方向卡 ID”升级为可版本化的 `StyleProfile` 引用，保持同一字段与同一优先级语义。
 - 建立可版本化的 `StyleProfile`：色彩、材质、光线、构图、氛围、适用类目与禁用项。
-- 支持用户选择多个风格或让 AI 推荐。
-- “换一批风格”从风格库中进行确定性轮换或带 seed 的抽样，并记录候选与拒绝原因。
+- 新增独立 `LayoutTemplate`（版式）：信息层级、标题位置、卖点排布、参数表结构、文字安全区占用。
+  - 风格回答“看起来什么气质”，版式回答“信息怎么排”。
+  - 同一风格可配多套版式，同一版式可用于多种风格；两者不得互相覆盖。
+  - 需要精确信息排布的资产必须绑定版式，未绑定时阻断而非使用默认版式静默生成。
+- **用户显式指定的风格是第一位的硬约束**。用户可在 DSH 会话中直接指定风格（作为需求输入，或经 `ask_agent_user_once` 收集确认）；AI 必须尊重用户指定的风格，不得静默替换、忽略或降级。用户指定风格与商品事实、平台规范或 Provider 能力冲突时，走既有阻断问题机制显式询问并记录冲突，不静默改写。
+- 用户未指定风格时，由 AI 推荐；「换一批」必须确定性轮换或带 seed 抽样，并记录候选与拒绝原因。
+- 边界澄清：风格是方向的**输入**，不是方向本身。既定决策不变——**方向**由 AI 提出、真实样张验证后自动选优；用户指定风格不等于用户选方向。
 - 风格分析只描述公开可见视觉特征，不复刻受版权保护的具体素材。
-- 风格选择必须与商品事实、平台规范和 Provider 能力兼容。
+- 风格与版式选择必须与商品事实、平台规范和 Provider 能力兼容。
 
 验收：
 
 - 同一商品可产生多组可解释的风格候选。
 - 换一批结果可复现、可追溯。
 - 不把风格参考当作商品事实。
+- 风格与版式在状态中分别记录、可分别替换；更换版式不改变风格评分，反之亦然。
 
 ### 批次 4：资产矩阵规划器
 
-目标：实现类似商品套图的“白底/卖点/场景/细节/智能匹配”数量配置。
+目标：把“生成 N 张图”变成“N 个有明确职责的资产计划”。
+
+**状态（2026-12-09）**：`src/strategy/assetMatrix.ts` 已落地（四类槽位、源图证据、平台上限校验、确定性轮转），`tests/detail-contracts.test.ts` 覆盖。尚未接入 `plan_agent_delivery` 的槽位来源（批次 4 剩余项）。
 
 工作：
 
-- 新增 `AssetMatrix` 与槽位规划器。
-- 用户配置数量，AI 为每个槽位分配源图、卖点、模块类型、方向、比例和 Provider。
+- 新增 `AssetMatrix`，四类资产各自独立配置数量：白底图、卖点图、场景图、其他（AI 智能匹配）。
+  - “其他”由 AI 根据剩余卖点与源图自动决定模块类型，必须记录分配理由。
+  - 四类数量之和即总资产数，必须在计划摘要中可校验，供用户确认。
+- 支持多张商品源图；规划器必须记录每张源图的使用证据，禁止同一源图无理由重复占用。
+- 新增槽位规划器：AI 为每个槽位分配源图、卖点、模块类型、方向、版式、比例和 Provider。
 - 支持“上架文案生成”开关；文案与图片共用事实和卖点规划。
 - 规划结果先生成待确认计划，再进入方向采样或生产。
+
 
 验收：
 
 - 配置 7 张图时输出 7 个明确资产计划，不是 7 次无规划生成。
 - 卖点不重复、不遗漏；源图使用有证据。
 - 文案开关关闭时不生成上架文案。
+- 源图数量不设外部产品式的硬上限；既有 `1～N 张源图` 契约保持不变，每张源图的使用必须留证据，未使用也需说明原因。
+
 
 ### 批次 5：详情页长图合成器
 
 目标：把已通过审稿的模块资产确定性组织成详情页长图。
+
+**状态（2026-12-09）**：已落地并接入交付——`src/image-runtime/operations/detailPageComposer.ts`（Sharp 子进程内渲染）、`src/agent/detailPageComposer.ts`（审稿通过后才合成、校验资产哈希）、`package_agent_assets` 在打包提交后合成到 `outputDirectory/detail-pages/<taskId>/`。`complete-v1` 包契约未改动，合成失败只回报 `detailPage.status=failed`，不影响已验包。`tests/detail-page-composer.test.ts` 2/2 通过。
 
 工作：
 
@@ -223,22 +305,27 @@ Facts + SKU + Platform
 - 预算与云调用计数准确。
 - 失败不伪装成功，不静默替换 Provider。
 
-### 批次 8：受控自适应工作流
+### 批次 8：受控自适应 ComfyUI 工作流
 
-目标：让 `workflowMode=adaptive` 真正改变执行行为。
+目标：让 `workflowMode=adaptive` 真正改变执行行为——AI 能在白名单范围内调整工作流结构，而不是只选两套固定 JSON。
+
+前置依赖：批次 2 的 `PromptContract`（提示词已结构化并可校验）、批次 6 的预处理输出（画布/蒙版/商品层规范）、既有 `comfyWorkflow.ts` 的 `meta` 契约（`id`/`bindings`/`outputNodeId`/`denoise` 上限）。
 
 工作：
 
-- 白名单模板/节点。
-- `/object_info` 校验。
-- 参数适配与版本绑定。
-- 审批、回滚与执行证据。
+- **AI 提出工作流方案**：根据模块类型、资产角色、商品特征与 Provider 能力，输出候选工作流结构（节点选择、连线、参数），而不是只做参数微调。
+- 白名单模板/节点：可用的 `class_type`、可用模型、允许的 `denoise`/`steps`/`cfg` 区间必须显式声明；白名单外一律拒绝。
+- `/object_info` 实时校验：节点与输入字段必须在本机 ComfyUI 实例中真实存在，避免生成不可执行图。
+- 参数适配与版本绑定：工作流定义、AI 方案、最终绑定参数三者分别留存哈希，资产必须能追溯到具体版本。
+- 审批、回滚与执行证据：新结构首次使用需显式确认；失败可回退到已验证工作流，且回退本身留痕。
+- 现有 `product-fidelity-v1`（denoise ≤ 0.35）与 `product-scene-variants-v2`（蒙版重绘 + 局部回贴）保留为已验证基线，自适应不得绕过其商品保真约束。
 
 验收：
 
-- 未校验节点不得执行。
-- 工作流版本与生成资产绑定。
-- 失败可回滚到已验证工作流。
+- 未校验节点不得执行；白名单外结构被拒绝且不产生副作用。
+- 工作流版本与生成资产绑定；篡改任一版本哈希可被检出。
+- 失败可回滚到已验证工作流，且回退原因与证据写入状态。
+- 自适应路径产出的资产仍能通过既有审稿、readiness 与打包门禁。
 
 ### 批次 9：全链 E2E、独立复审与后端冻结
 
@@ -263,6 +350,61 @@ Facts + SKU + Platform
 - 前端展示任务、模块、资产矩阵、审稿与交付。
 - 不绕过后端状态机、签名和门禁。
 - ZCode 适配层作为可选入口，不复制业务逻辑。
+
+### 批次 1～4 落地分解（当前迭代）
+
+以下为可直接开工的分解，按依赖顺序排列。所有路径相对 `dsh-xxj-design/src` 与 `dsh-xxj-design-host`。
+
+#### 批次 1：详情模块与平台规范（纯契约）
+
+新增 `src/strategy/detailModules.ts`：
+
+- `DETAIL_MODULE_TYPES` 注册表：六类已实现 + 其余登记为 `implemented: false`。
+- 每类声明 `marketingGoal`、`requiredFactKeys`、`onMissingFact: 'block' | 'degrade'`、`defaultLayoutId`、`reviewPolicy`。
+- 导出 `resolveDetailModule(type)`；未实现类型抛明确错误，不返回兜底模块。
+
+新增 `src/strategy/platformProfile.ts`：
+
+- `PlatformProfile` 契约：尺寸、比例、数量上限、长图最大高度、文字安全区、最小字号、格式、文件大小、**地区、语言、分辨率档位**。
+- `resolvePlatformProfile(platform, region, language, ratio, resolution)`；未支持组合显式报错。
+
+测试：`tests/detail-modules.test.ts`、`tests/platform-profile.test.ts`（契约严格性、未知类型拒绝、地区/语言组合）。
+
+#### 批次 2：AI 自适应提示词接入生产链（核心增量）
+
+现状：`src/prompt/` 已有 `buildPrompt`、`PromptAIAdapter`、`AIStructuredPromptPatch`（AI 只可写描述性字段，事实锁本地权威），但只在 `agent/orchestrator.ts` 使用；Host 生产链仍直接调 `buildStructuredPrompt`（`src/prompt/builder.ts`）。
+
+改造：
+
+- 在 `dsh-xxj-design-host/host.js` 生产循环中，把 `prompt: buildStructuredPrompt(spec, facts, categoryProfile)` 替换为 `buildPrompt(...)` + 注入 adapter（AI 可用时）与 `revisionInstructions`。
+- adapter 输出必须经 `AIStructuredPromptPatch` 收窄 + `validatePromptFacts` 校验；失败按 `attributePromptFailure` 归因（`prompt`/`facts`/`provider`/`workflow`/`needs-human`），不可静默通过。
+- 保留 `buildStructuredPrompt` 作为 adapter 不可用/校验失败时的显式 fallback，并在资产上标记 `promptSource: 'ai' | 'fallback'`。
+- 新增方向候选 Schema：`src/strategy/directionCandidates.ts` 增加 AI 产出入口，输出构图/灯光/背景/配色/叙事/保真约束/理由；固定六卡保留为 fallback。
+- 提示词版本链：复用 `src/prompt/revision.ts` 的 `parentRunId`/`parentRevision`，把模型、输入哈希、seed、工作流版本、提示词哈希写入资产 provenance。
+
+测试：`tests/prompt-ai-production.test.ts`（AI 路径、fallback 路径、校验失败阻断、哈希绑定、篡改检出）。
+
+#### 批次 3：风格与版式（在既有 `styleDirectionId` 上扩展）
+
+- `src/strategy/styles.ts`：`StyleProfile`（色彩/材质/光线/构图/氛围/适用类目/禁用项），版本化；`AssetSpec.styleDirectionId` 继续作为唯一入口，值从固定卡 ID 扩展为 `StyleProfile.id`。
+- `src/strategy/layouts.ts`：`LayoutTemplate`（信息层级、标题位置、卖点排布、参数表结构、安全区占用）。
+- 用户指定风格：`userRequirementsSchema`（`src/agent/understanding.ts`）新增**可选** `preferredStyleId`（`.strict()`，必须显式声明）；未指定时由 AI 推荐。冲突走既有阻断问题机制。
+- 需要精确排布的资产在 `assetPlanner` 中强制要求 `layoutId`，缺失即阻断。
+
+测试：`tests/style-layout.test.ts`（风格/版式正交、分别替换、用户指定优先级、冲突阻断、可选字段向后兼容）。
+
+#### 批次 4：资产矩阵
+
+- `src/strategy/assetMatrix.ts`：四类槽位（白底/卖点/场景/其他=AI 智能匹配）数量配置 + 槽位分配，输出待确认计划。
+- 与既有 `agent/delivery.ts` 的 `rolePlan` 衔接：矩阵为输入，`rolePlan` 仍负责角色到 AssetSpec 的映射，不重复实现。
+- 每个槽位记录源图 ID 与使用证据；未使用源图需注明原因。
+- 文案开关关闭时不产生文案资产。
+
+测试：`tests/asset-matrix.test.ts`（数量守恒、卖点不重复、源图证据、开关生效）。
+
+#### 迭代验收
+
+每批次：新增定向测试 → `npx tsc -p tsconfig.json --noEmit` → `npm run build` → 相关定向测试 → 一条真实冒烟。批次 2 与 4 各做一次真实 ComfyUI 冒烟；全量回归留到阶段 8。
 
 ## 5. 建议里程碑
 
@@ -318,15 +460,293 @@ Facts + SKU + Platform
 - 长图合成涉及中文排版，需要确定性渲染与平台规范。
 - 多模块规划容易产生卖点重复、源图滥用和事实漂移。
 - 云端与 mixed 会扩大授权、隐私和成本风险。
+- 版式与风格分离后，组合数量上升，需防止“风格通过但版式不可用”的静默降级。
+- 多图源输入会放大分割与商品层保护的不确定性，必须有源图级证据。
 
 非目标：
 
 - 不做通用设计平台。
 - 不进入视频生成主线。
-- 不做“高度复刻爆款图”产品能力。
-- 不复制 DesignKit 的全部技能数量。
+- **不做“高度复刻”能力**：参考图只能提取公开可见的风格与结构特征，不得替换其具体素材、文案或像素结构。
+- 不采集第三方平台商品图；参考图必须由用户显式上传，且仅用于风格/版式特征提取。
+- 不复制 DesignKit 的全部技能数量；服饰穿戴、品牌设计、海报、自媒体、办公、图像处理等非电商主线能力不纳入。
+- 不做竞品分析、关键词分析等平台数据抓取类能力。
 - 不在后端冻结前开发前端。
 
-## 8. 立即下一步
+## 8. 决策落地计划（2026-12-10 确认）
 
-批次 0 已完成：`edgeDensity` 已归一化，评分器 version 3 已通过真实样张回归与 version 2 历史证据兼容校验。下一步执行批次 1～4，完成模块化详情页与商品套图两个真实 Demo。
+用户已就 9 项事项作出决策，本节为可执行版本。**执行顺序：先修断裂，再 AI 化。**
+
+### 8.0 核对时发现的两个真实缺陷（必须先修）
+
+**缺陷 A：AI 写的 `positivePrompt` 在 scene 工作流下不生效。**
+
+`ComfyProvider.generate` 对 `sceneVariant` 分支重建正向提示词：
+
+```js
+const positive = sceneVariant ? [
+  parsed.prompt.sceneBrief,
+  parsed.prompt.lightingBrief,
+  parsed.prompt.compositionBrief,
+  'Bright high-key airy background only; ...',
+  'Do not render any text, ...',
+].join(' ') : [...]
+```
+
+即：AI 通过 `applyAIPatch` 改写的 `positivePrompt` 被丢弃，只有 `sceneBrief` / `lightingBrief` / `compositionBrief` 生效；负面提示词则经中文检测后被压缩为固定短语。**结果是 AI 提示词能力在主力路径上大半失效。** 修复方式：scene 分支改为「结构化 brief + AI 正向补充」组装，并保留 AI 负面提示词的分层结构。
+
+**缺陷 B：方向与风格从未进入提示词。**
+
+`AssetSpec.styleDirectionId` 存的是方向 ID，且 `buildPrompt` 调用时未传 `direction`。选中方向只用于资产标记，不影响生成。
+
+### 8.1 D7：修复断裂（第一优先级）
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| 需求加 `preferredStyleId` | `src/agent/understanding.ts` `userRequirementsSchema` | 可选字段，`.strict()` 下显式声明；向后兼容，不升 schemaVersion |
+| 方向加 `styleId` / `styleVersion` | `src/strategy/directionCandidates.ts` | 可选字段，旧数据可读 |
+| `AssetSpec` 加 `directionId` | `src/core/types.ts` + `src/core/schemas.ts` | 保留 `styleDirectionId` 兼容；语义分离 |
+| 交付计划写入方向与风格 | `src/agent/delivery.ts` `rolePlan` | 从 `selectedDirections` 与 `requirements.preferredStyleId` 取值 |
+| 生产链读取方向与风格 | `dsh-xxj-design-host/host.js` | `buildPrompt` 传入 `direction` 与 `styleDirection` |
+| 资产矩阵接入交付 | `src/agent/delivery.ts` | 矩阵作为槽位来源，`rolePlan` 保留为 fallback |
+
+验收：同一商品改风格或改方向后，提示词哈希必须变化；资产 evidence 能追溯到 `styleId` 与 `directionId`。
+
+### 8.2 D1：AI 自主方向（核心增量）
+
+两种策划模式：
+
+```text
+用户主导（user-directed）
+  触发：有商品图 + 满足 3 项以上（风格/平台/数量/文案/场景）
+  行为：按用户要求执行，AI 只补全未指定部分并提问确认
+
+AI 自主（ai-autonomous）
+  触发：只有商品图，或描述模糊（"轻奢质感""高级一点"）
+  行为：图片理解 → AI 推导 → 生成待确认大纲与方向 → 提问（≤3）→ 样张验证 → 自动选优 → 生产
+```
+
+模式判定落地：新增 `planningMode` 字段（`user-directed` | `ai-autonomous`），由需求完整度打分决定，记录判定依据。
+
+AI 方向生成：
+
+```text
+新增 src/agent/directionPlanning.ts
+  - AiDirectionPlanSchema：3 候选 × {方向名、构图、光线、背景、配色、叙事、保真约束、理由、风格归属}
+  - 严格校验：与 StyleProfile 兼容；不引入未确认事实；不与禁用项冲突
+  - 失败回退内置六卡池，标记 source: 'ai' | 'fallback'
+新增 host 端 adapter（复用会话模型，与 prompt-adapter 同构）
+sample_agent_directions 调用前先生成候选并落库
+```
+
+验收：不同商品产生不同方向；AI 不可用时可见回退标记；方向候选带模型、seed、哈希。
+
+### 8.3 D2：事实锁分层（C 方案）
+
+四层模型：
+
+```text
+L1 商品层（硬锁） 形态/颜色/材质/比例/像素来源   AI 不得改动
+L2 事实层（硬锁） 已确认事实可写，未确认不可写
+L3 场景层（软约束） 氛围/光线/道具/背景叙事      AI 自由
+L4 风格层（软约束） 色板/质感/构图倾向           风格内自由
+```
+
+具体改动：
+
+1. **硬锁移出正向提示词**：`subjectLocks` 不再拼进 `positivePrompt`，改写入 `negativePrompt` 的否定句式与 `controlHints`。
+2. **敏感词分级**：新增 `ASSERTIVE_TERM_PATTERNS`，仅在「是/为/纯/真/天然/100%/认证」等断言语境下拦截；描述性用法（「银色光泽感」）放行。
+3. **低风险白名单**：氛围词、光线词、构图词不设敏感词限制。
+4. **修复缺陷 A**：scene 分支组装改为 `sceneBrief + lightingBrief + compositionBrief + aiPositiveSupplement`；负面提示词改为结构化拼接（保留 AI 负向片段 + 本地硬约束）。
+5. **回退降噪**：校验失败时记录具体被拒项，并只回退被拒字段，不再整份丢弃。
+
+必须避免的三种退化（用户明确指出）：
+
+| 风险 | 表现 | 对策 |
+| --- | --- | --- |
+| 提示词被锁「写窄」 | 只能写中性词 | 软约束层放行氛围/光线/构图 |
+| 回退过多 | 输出趋同 | 只回退被拒字段，保留其余 AI 表达 |
+| 负向提示词过强 | 画面保守 | 负向分「硬约束」与「风格建议」两档 |
+
+### 8.4 D4：看图打磨环（A 方案）
+
+```text
+生成资产 → 逐张缩略图 → 会话视觉模型审图
+→ 输出「最伤的三处」+ 修改建议
+→ 仅对这三处定点重生成
+→ 最多 2 轮，第 2 轮仍不通过则保留原资产并标记 needs-human
+```
+
+沿用流程最初的会话视觉模型（与商品理解同一条链路），不引入新依赖。
+
+审稿记录新增：`polishRounds`（次数）、`polishFindings`（每轮三处问题）、`polishAccepted`（是否采纳）。
+
+约束：不得用看图结果替代像素统计门禁；两者是叠加关系。
+
+### 8.5 D5：外观账本（A 方案）
+
+```text
+新增 src/strategy/appearanceLedger.ts
+指纹维度：主色板、背景类型、构图骨架、光照方向、纹理特征
+存储：<outputDirectory>/appearance-ledger.jsonl（本机）
+生成前：比对最近 N 条，撞车则提示「换骨架或换来源，不是换颜色」
+交付后：写入本次资产指纹
+```
+
+与 huashu-design 的 `ledger` 同构，防止「这个工具产出的所有东西都长一样」。
+
+### 8.6 D3：多模型先支持 SDXL（B 方案）
+
+第一阶段只做 SDXL：
+
+```text
+新增 ModelProfile（family: 'sdxl'）
+  promptLanguage: 'en'
+  promptStyle: 'tags'
+  supportsNegative: true
+  defaultCfg: 7
+  nativeResolution: [1024, 1024]
+提交前用 /object_info 校验 checkpoint 与节点存在
+提示词按族编译：英文标签 + 必需负向词
+```
+
+Flux / Qwen-Image / Seedream 4.0 / 5.x 留到开发末期，档案结构预留。
+
+### 8.7 D6：配方库（C 方案，延后但保留完整技术路径）
+
+**本节只归档设计，不在本阶段实现。**
+
+```
+配方 = 某个类目 × 某个模块 × 某个风格 × 某个 Provider × 某个工作流
+      → 一次通过审稿的表达方式与参数
+```
+
+数据结构：
+
+```ts
+interface Recipe {
+  id: string
+  scope: {
+    categoryId: string
+    moduleId: string        // hero / selling-points / product-detail ...
+    styleId: string
+    providerId: string
+    workflowId: string
+  }
+  kind: 'direction' | 'prompt' | 'copy' | 'layout' | 'params'
+  payload: {
+    // 只存表达与参数，不存商品事实
+    compositionHint?: string
+    lightingHint?: string
+    promptFragments?: string[]
+    negativeFragments?: string[]
+    params?: { denoise?: number; cfg?: number; steps?: number }
+    copyPattern?: string
+  }
+  evidence: {
+    taskId: string
+    assetIds: string[]
+    scores: Record<string, number>
+    reviewStatus: 'passed'
+  }
+  stats: {
+    uses: number
+    passed: number
+    failed: number
+    lastUsedAt: string
+  }
+  version: number
+}
+```
+
+一次任务的完整流程：
+
+```text
+① 任务开始
+   → 按 scope 检索 top-K 配方
+   → 作为 AI few-shot 参考 + 规则 fallback 初值
+② AI 生成
+   → 方向候选 / 文案 / 提示词
+   → 配方只作参考，不照抄
+③ 生产与审稿
+   → 真实生成
+   → 五维评分 + 资产审稿
+④ 结果回流
+   → 通过：uses+1, passed+1，记录分数
+   → 失败：记录失败归因（哪个维度、什么原因）
+⑤ 淘汰与降权
+   → 连续失败或分数下降 → 降权 / 停用
+   → 保留探索比例，避免固化
+```
+
+真正起作用的前提（缺一即退化为日志）：
+
+| 条件 | 说明 |
+| --- | --- |
+| 必须进入生成输入 | 配方要作为 AI few-shot 或规则初值，否则只是记录 |
+| 必须有反馈闭环 | 审稿结果与评分要回写，否则不会变好 |
+| 必须有淘汰机制 | 否则坏配方会长期占据 top-K |
+| 必须可复现 | 配方版本 + seed + prompt hash 一起留痕 |
+| 必须类目隔离 | 配饰的配方不能污染家具 |
+| 必须保留探索 | 一定比例使用非最优配方，避免自我强化偏差 |
+
+冷启动：不预置几百张卡；只预置少量高质量种子配方（每个类目 × 核心模块 2～3 条），其余靠任务积累。
+
+## 9. 立即下一步
+
+批次 0～5 的代码与契约已落地，真实全链已跑通（核心 583/583、Host 212/212）。
+
+按 2026-12-10 决策，下一步严格按以下顺序推进：
+
+**第 1 步｜修复断裂（D7）**
+
+1. `userRequirementsSchema` 增加可选 `preferredStyleId`
+2. `DirectionCandidate` 增加 `styleId` / `styleVersion`
+3. `AssetSpec` 增加 `directionId`，与 `styleDirectionId` 语义分离
+4. 交付计划写入选中方向与用户指定风格
+5. Host 生产链读取方向与风格并传给 `buildPrompt`
+6. 资产矩阵接入交付槽位
+7. 同时修复 §8.0 的两个缺陷（scene 分支丢弃 AI 正向提示词、方向从未进入提示词）
+
+**第 2 步｜AI 自主方向（D1）**
+
+- 两种模式判定：`user-directed` / `ai-autonomous`
+- AI 生成 3 个方向候选，严格 Schema + 风格兼容校验
+- 内置卡池降级为 fallback，并标记来源
+
+**第 3 步｜事实锁分层（D2）**
+
+- 四层锁模型；硬锁移出正向提示词
+- 敏感词只拦断言性用法；低风险白名单
+- 只回退被拒字段，避免整体退化
+
+**第 4 步｜看图打磨环（D4）**
+
+- 会话视觉模型逐张审图，输出「最伤三处」
+- 定点重生，最多 2 轮
+
+**第 5 步｜外观账本（D5）**
+
+- 图像指纹 + 跨任务防撞脸
+
+**第 6 步｜多模型（D3，SDXL 先行）**
+
+- `ModelProfile` + `/object_info` 探测 + 按族编译提示词
+
+**第 7 步｜配方库（D6，延后）**
+
+- 依赖 AI 方向稳定后实现；完整设计已归档在 §8.7
+
+### 每个切片的验收纪律
+
+- 新增定向测试 → typecheck → build → 一条真实冒烟
+- 全量回归留到阶段 8
+- 不得为通过而降低阈值或删除拒绝路径
+- 不得把环境失败写成通过
+
+### 参考文档
+
+- 对标调研：`dsh-xxj-design-host/.e2e/DESIGNKIT_BENCHMARK_20261209.md`
+- 产线与待 debug：`dsh-xxj-design-host/.e2e/PIPELINE_FULL_RUN_20261209.md`
+- 评分器：`dsh-xxj-design-host/.e2e/DIRECTION_SCORER_V3_20261208.md`
+- 去 AI 味方法论：本文件 §8.4 / §8.5 与 huashu-design 的 lint + polish + ledger 三件套同构
