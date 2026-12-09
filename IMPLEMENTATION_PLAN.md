@@ -884,6 +884,88 @@ interface Recipe {
 
 冷启动：不预置几百张卡；只预置少量高质量种子配方（每个类目 × 核心模块 2～3 条），其余靠任务积累。
 
+#### 8.7.1 最小只写版（本阶段先做，只写不读）
+
+D6 正式实现前，先落地一个**只写不读**的观测层，让历史数据从现在开始积累。
+
+核心约束：**只写不读、只存结构不存文本、只记终态、显式标记可靠度。**
+
+```ts
+interface RecipeObservation {
+  schemaVersion: 1
+  observationId: string        // 由 taskId + attempt + assetId 派生，幂等
+  recordedAt: string
+
+  // scope：全部是枚举、ID 或版本号，不含自由文本
+  categoryId: string
+  moduleId: string
+  styleId: string
+  styleVersion: number
+  providerId: string
+  workflowId: string
+  workflowHash: string
+
+  // outcome
+  outcome: 'passed' | 'failed'
+  reviewStatus: 'passed' | 'needs-human' | 'failed'
+  scores: Record<string, number>
+  failureAttribution?: { dimension: string; code: string }
+
+  // provenance
+  model: string
+  seed: number
+  promptHash: string
+  promptVersion: string
+
+  // reliability：正式配方库只把 verified 当高权重种子
+  reliability: 'verified' | 'unverified'
+}
+```
+
+**禁止写入的字段（硬规则）**
+
+| 禁止 | 原因 |
+| --- | --- |
+| 商品事实值（材质/尺寸/颜色等） | 跨任务泄漏，会污染下游 |
+| 用户答案原文 | 隐私 |
+| 生成文案全文 | 会被当模板复用，导致同质化 |
+| 提示词全文 | 含商品特定描述，跨类目有害 |
+| 源图绝对路径、文件名 | 隐私与路径泄漏 |
+| 模型原始回复 | 不可控，可能含幻觉 |
+
+**只允许写入**：枚举、ID、版本、哈希、分数、归因码。**没有自由文本，就无法被当作模板直接复用。**
+
+**写入前置条件（任一不满足即不写）**
+
+1. 任务处于终态（`completed` 或 `failed`）
+2. 资产具备完整 provenance（`workflowHash` / `promptHash` / `model` / `seed`）
+3. `categoryId` 非空
+4. 未重复（按 `observationId` 幂等）
+5. 走 fallback 路径产生的资产必须保留 `fallback` 标记，不得记为纯 AI 成功
+
+**代码层只写不读**
+
+- 模块只导出 `recordRecipeObservation(...)`
+- **不得导出任何** `list / find / query / select / pick / match` 类 API
+- 单元测试断言：模块导出集合中不存在读取函数
+- 任何读取路径必须等 D6 正式实现，并经过独立复审
+
+**存储**
+
+- `<stateDirectory>/recipe-observations.jsonl`
+- append-only，不修改历史行
+- 每行带 `schemaVersion`
+
+**为什么这样不会污染**
+
+| 风险 | 防护 |
+| --- | --- |
+| 模板复用导致同质化 | 不存任何自由文本 |
+| 失败被当成功种子 | `outcome` 与 `reliability` 显式分列 |
+| 跨类目泄漏 | `categoryId` 必填且隔离 |
+| 影响当前生成 | 只写不读，无读取路径 |
+| 重放产生重复 | `observationId` 幂等 |
+
 与既有学习系统的关系：
 
 - **接入现有 `src/learning/`，不新建第二套学习系统。** 复用 Agent Outbox、applied 回执、类目与商品隔离。
@@ -896,6 +978,90 @@ interface Recipe {
 - 配方是**给 AI 的知识**（few-shot 示例、参数先验、构图偏好），不是规则生成器的数据源。
 - 规则兜底时配方可作模板起点，但这条路径只在 AI 不可用时启用。
 - 配方不得包含商品事实，也不得被当作事实证据。
+
+### 8.7.5 最小版：只写不读的配方捕获（当前版本可先落地）
+
+在完整配方库（§8.7）实现之前，先做一个**只写不读**的捕获层，目的是积累真实历史，避免将来配方库从零开始。
+
+**边界**：只写不读。代码中不得存在读取该文件的消费路径；可达性由测试断言（唯一定义处只能被写入函数引用）。
+
+#### 记录内容（结构化元数据 + 哈希，不含原文）
+
+```ts
+interface RecipeCaptureRecord {
+  schemaVersion: 1
+  capturedAt: string
+  taskId: string
+  scope: {
+    categoryId: string
+    moduleIds: string[]        // 本次任务实际使用的模块
+    styleId?: string
+    directionId?: string
+    providerId: string
+    workflowId: string
+  }
+  provenance: {
+    source: 'ai' | 'fallback'
+    model?: string
+    seed?: number
+    promptHash: string        // 只存哈希，不存提示词正文
+    copyHash?: string         // 只存哈希，不存文案正文
+    styleVersion?: number
+  }
+  outcome: {
+    scores: Record<string, number>
+    reviewStatus: 'passed'    // 只记录通过审稿的资产
+    assetHashes: string[]
+  }
+}
+```
+
+#### 防污染规则（八条，缺一不可）
+
+| 规则 | 理由 |
+| --- | --- |
+| 只记录 `reviewStatus === 'passed'` 的资产 | 失败样本最多，会淹没有效信号 |
+| 只存哈希，不存提示词/文案正文 | 正文可能含商品事实或用户隐私 |
+| 不存商品事实、用户答案、源图路径、源图哈希 | 事实类数据不得离开任务状态 |
+| 不存 `fallback` 的正向表达 | 回退走的是规则模板，把它当学习样本会自我强化 |
+| `source` 必须显式标记（`ai` / `fallback`） | 将来区分「AI 学到什么」与「规则重复了什么」 |
+| 按 `categoryId` 分文件 | 从写入第一天就类目隔离 |
+| 同一 `scope + promptHash + copyHash` 去重 | 避免重复任务污染统计 |
+| schema 版本化，可直接整体删除重建 | 捕获层不是证据，允许丢弃 |
+
+#### 失败归因单独记录，不混入配方
+
+```ts
+interface RecipeFailureRecord {
+  schemaVersion: 1
+  capturedAt: string
+  taskId: string
+  scope: { categoryId: string; moduleId: string; providerId: string; workflowId: string }
+  failureCode: string          // 例如 'product-fidelity-80' / 'readability-70'
+  dimension?: string           // 未通过的维度名
+  source: 'ai' | 'fallback'
+}
+```
+
+只记录归因码，不记录内容；同样只写不读。
+
+#### 存储与生命周期
+
+```text
+路径：<dataRoot>/recipe-capture/<categoryId>.jsonl
+       <dataRoot>/recipe-capture/<categoryId>.failures.jsonl
+写入：任务完成（completed）或审稿失败（failed）后追加一行
+读取：无。本阶段不存在任何读取方
+清理：可随时整体删除，不影响任何既有任务或证据
+```
+
+#### 验收
+
+- 写入路径只在任务终态触发，失败任务不得写入配方记录
+- 记录中不含商品事实、用户答案、源图路径、提示词/文案正文
+- 同一任务重复触发不产生重复行
+- 代码检索可证：除写入函数外无其他引用点
+- 删除该目录后，所有既有功能与测试不受影响
 
 ## 9. 立即下一步
 
@@ -912,6 +1078,14 @@ interface Recipe {
 5. Host 生产链读取方向与风格并传给 `buildPrompt`
 6. 资产矩阵接入交付槽位
 7. 同时修复 §8.0 的两个缺陷（scene 分支丢弃 AI 正向提示词、方向从未进入提示词）
+
+**第 1.5 步｜只写不读观测层（可与后续并行）**
+
+- 新建 `src/learning/recipeObservation.ts`，只导出 `recordRecipeObservation`
+- 只记录终态任务的结构化结果：scope 枚举 + outcome + scores + 归因 + provenance + reliability
+- **禁止自由文本**：不存商品事实、用户答案、文案全文、提示词全文、绝对路径
+- 只写不读：不导出任何查询 API，测试断言导出集合无读取函数
+- 存储 `stateDirectory/recipe-observations.jsonl`，append-only，按 `observationId` 幂等
 
 **第 2 步｜AI 主导策划全链（D1）**
 
