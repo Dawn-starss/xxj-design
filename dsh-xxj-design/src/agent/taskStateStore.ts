@@ -393,7 +393,6 @@ export class FileAgentTaskStateStore {
     this.queues.set(state.taskId, next)
     try {
       await next
-      this.recordTerminalRecipeObservations(state)
     } finally {
       if (this.queues.get(state.taskId) === next) this.queues.delete(state.taskId)
     }
@@ -849,6 +848,9 @@ export class FileAgentTaskStateStore {
         this.writeAtomicSync(statePath(this.directory, restored.taskId), serialized)
         this.writeAtomicSync(headPath(this.directory, restored.taskId), JSON.stringify(record, null, 2) + '\n')
       })
+      // Both `save` and `withTaskLease` finish here, so terminal observations are
+      // recorded regardless of which path committed the completed/failed state.
+      this.recordTerminalRecipeObservations(restored)
       return 'created'
   }
 
