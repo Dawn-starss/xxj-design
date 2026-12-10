@@ -1023,13 +1023,14 @@ interface RecipeObservation {
 - 迁移 v9：`src/learning/schema.ts` 新建 `recipe_observations`，`source` / `outcome` / `review_status` / `reliability` 均带 CHECK。
 - 公共写入：`src/learning/recipeObservation.ts` 只导出 `recordRecipeObservation`；`src/learning/recipeObservationTask.ts` 为内部终态适配器，不导出到包入口。
 - 存储：`LearningStore.recordRecipeObservation` 只做 `INSERT OR IGNORE`，无任何读取方法。
-- 触发：`FileAgentTaskStateStore.save` 仅在 `completed` / `failed` 成功落盘后调用；写库失败只告警，不影响任务与交付。
+- 触发：`FileAgentTaskStateStore` 的统一保存路径（`save` 与 `withTaskLease`）仅在 `completed` / `failed` 成功落盘后调用；写库失败只告警，不影响任务与交付。
 - Provenance：`agentProductionExecutionSchema` 路由新增可选 `workflowId` / `workflowHash` / `promptHash` / `promptVersion` / `promptSource` / `seed`；Host 生产链填充，ComfyProvider 结果补充 checkpoint 模型名。
 - 测试：`tests/recipe-observation.test.ts` 5 项；`tests/agent-e2e`、`tests/agent-production-execution` 复跑通过；真实冒烟脚本新增 `recipe_observations` 行数断言。
+- 真实验证：`.e2e/demo-2026-12-10-d7c` 通过（`ok: true`，phase `completed`，review `passed`），终态写入 2 条观测（hero / usage-scene，`source: fallback`，`reliability: verified`）。
 
 ## 9. 立即下一步
 
-批次 0～5 的代码与契约已落地；2026-12-09 真实全链已跑通（核心 593/593、Host 212/212）。2026-12-10 的 D7 真实冒烟因 ComfyUI 服务挂起阻塞（方向样张第 3 张轮询超时，`/interrupt` 无效），待重启后重跑，不得用 12-09 旧证据替代 D7 验收。
+批次 0～5 的代码与契约已落地；2026-12-09 真实全链已跑通（核心 593/593、Host 212/212）。2026-12-10 的 D7 真实冒烟已通过：`.e2e/demo-2026-12-10-d7c`，phase `completed`，review `passed`，`preferredStyleId=bright-commerce` 生效，终态写入 2 条 `recipe_observations`。
 
 按 2026-12-10 决策，下一步严格按以下顺序推进：
 
@@ -1043,7 +1044,7 @@ interface RecipeObservation {
 6. 资产矩阵接入交付槽位
 7. 同时修复 §8.0 的两个缺陷（scene 分支丢弃 AI 正向提示词、方向从未进入提示词）
 
-**验证（2026-12-10）**：核心 593/593、Host 212/212、preset 4/4；新增 `tests/delivery-wiring.test.ts` 5 项与 scene AI 正向词 1 项。真实 ComfyUI 冒烟未完成，阻塞原因见 §9 开头。
+**验证（2026-12-10）**：核心 593/593、Host 212/212、preset 4/4；新增 `tests/delivery-wiring.test.ts` 5 项与 scene AI 正向词 1 项；真实 ComfyUI 冒烟通过（`.e2e/demo-2026-12-10-d7c`）。
 
 **第 1.5 步｜只写不读观测层（已完成 2026-12-10）**
 

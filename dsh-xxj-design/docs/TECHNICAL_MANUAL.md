@@ -535,7 +535,7 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 | 3C 第一轮独立复审 | NO-GO：P0=4、P1=1、P2=3 |
 | 3C 第二轮独立复审 | P0=0；原 P1 已关闭；剩余 production warnings 持久化 P2 与少量 adopt 组合覆盖缺口 |
 | 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见 `docs/archive/2026-12-10-superseded/dsh-xxj-design-HANDOFF.md` 与历史 manifest |
-| 当前基线（2026-12-10） | 核心全量 593/593、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。D7 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
+| 当前基线（2026-12-10） | 核心全量 593/593、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过；D7 真实冒烟通过（`.e2e/demo-2026-12-10-d7c`）。D7 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
 
 历史 5 个 Windows 符号链接 skip 已改用 junction fallback 实际执行对应链接拒绝边界；当前核心与宿主全量均为 0 skip，不再把历史 skip 当作当前未覆盖状态。
 

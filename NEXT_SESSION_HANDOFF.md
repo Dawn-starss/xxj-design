@@ -133,8 +133,7 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 - Host 全量：**212/212**，0 fail（新 dist + 用户风格优先级修正后复跑）
 - 核心 typecheck / build：通过
 - 真实全链（D7 前）：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
-- D7 真实冒烟：**阻塞**。`.e2e/demo-2026-12-10-d7` 在方向样张第 3 张挂起，ComfyUI 600s 轮询超时；`/interrupt` 两次返回 200 但队列未退出，日志停在模型加载后。未重启用户 ComfyUI。待用户重启后重跑：
-  `node tests/demo-real-run.mjs .e2e/demo-2026-12-10-d7b .e2e/demo-2026-12-09-pipeline/source.jpg`
+- D7 真实冒烟：**通过**。`.e2e/demo-2026-12-10-d7c`，`ok: true`，phase `completed`，review `passed`；`preferredStyleId=bright-commerce` 生效且方向/风格分离断言通过；终态写入 2 条 `recipe_observations`（hero / usage-scene，`source: fallback`，`reliability: verified`）。
 - 历史 Demo 证据：`.e2e/DEMO_REAL_RUN_20261208.md`
 - 评分器：`.e2e/DIRECTION_SCORER_V3_20261208.md`
 
@@ -200,12 +199,11 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 ### 仍待 debug
 
-1. **D7 真实冒烟阻塞（2026-12-10）**：`.e2e/demo-2026-12-10-d7` 在方向样张第 3 张挂起，ComfyUI 600s 轮询超时；`/interrupt` 两次 200 但队列未退出，日志停在模型加载后。代码路径未变（样张阶段不消费 D7 新字段），但未完成端到端验证。待用户重启 ComfyUI 后重跑；不得把 12-09 的旧全链证据当作 D7 验收。
-2. **AI 提示词未在真实会话验证**：脚本 E2E 无 `ctx.llm`，走 fallback；需在 DSH Desktop 会话内验证 AI 分支与 fallback 标记。
-3. **长图排版**：章节留白偏大、字号偏小、标题未按模块区分。
-4. **规格表布局**：`spec-table-two-column` 尚无真实商品验证。
-5. **`sampleState` 字段陈旧**：历史任务里仍写 `not-generated`。
-6. **scene 本地 fallback 的方向表达**：无 AI 时场景提示词仍由 `sceneVariant` 决定，方向只影响输入哈希；方向对场景画面的实际影响依赖 AI 英文提示词路径。
+1. **AI 提示词未在真实会话验证**：脚本 E2E 无 `ctx.llm`，走 fallback；需在 DSH Desktop 会话内验证 AI 分支与 fallback 标记。
+2. **长图排版**：章节留白偏大、字号偏小、标题未按模块区分。
+3. **规格表布局**：`spec-table-two-column` 尚无真实商品验证。
+4. **`sampleState` 字段陈旧**：历史任务里仍写 `not-generated`。
+5. **scene 本地 fallback 的方向表达**：无 AI 时场景提示词仍由 `sceneVariant` 决定，方向只影响输入哈希；方向对场景画面的实际影响依赖 AI 英文提示词路径。
 
 ## 8. 下一步：按 2026-12-10 决策执行
 
@@ -213,7 +211,7 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 ### 第 1 步｜修复断裂（D7，全部做）——已完成 2026-12-10
 
-已落地并回归：`preferredStyleId`、方向 `styleId/styleVersion`、`AssetSpec.directionId/moduleId/layoutId`、交付写入方向与风格、生产读取并传入 `buildPrompt`、资产矩阵接入、两个 P0。核心 593/593、Host 212/212。真实 ComfyUI 冒烟因服务挂起阻塞，待重启后重跑；下一步从第 2 步开始。
+已落地并回归：`preferredStyleId`、方向 `styleId/styleVersion`、`AssetSpec.directionId/moduleId/layoutId`、交付写入方向与风格、生产读取并传入 `buildPrompt`、资产矩阵接入、两个 P0。核心 593/593、Host 212/212；真实 ComfyUI 冒烟已通过（`.e2e/demo-2026-12-10-d7c`）。下一步从第 2 步开始。
 
 1. `userRequirementsSchema` 增加可选 `preferredStyleId`
 2. `DirectionCandidate` 增加 `styleId` / `styleVersion`
