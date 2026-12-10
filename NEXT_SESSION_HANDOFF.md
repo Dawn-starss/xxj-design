@@ -6,7 +6,7 @@
 
 项目已迁移到 `D:/xxj-design`。**不要修改 `D:/dsh工作区`**，Git 按 D8 决策提交检查点，不要开始前端，不要自动启动/安装 ComfyUI 或模型节点。
 
-当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；D7、D1 第 1 批（方向/文案/模块）与 D2（事实锁分层）已接线。下一步是 **D4 看图打磨环**；真实桌面验收按用户要求等项目整体完成后统一执行。
+当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；D7、D1 第 1 批（方向/文案/模块）、D2（事实锁分层）与 D4（看图打磨环）已接线。下一步是 **D4.5 真实感维度 + AI 默认外观清单**；真实桌面验收按用户要求等项目整体完成后统一执行。
 
 用户明确要求：**先跑通整条产线，再做专项 debug**；每个切片只做定向测试 + 类型/构建 + 一条真实冒烟，全量回归留到阶段 8。
 
@@ -58,11 +58,18 @@
 - **场景/负向组装**：scene positive = 本地 scene/lighting/composition + AI supplement；negative = 本地硬约束 + AI 负向片段
 - **事实来源分级**：仅 `user` / `image` 高置信可断言；`reference`、中置信、`inferred`、低置信不可进入生产提示词与文案
 
+### 已实现并接线（2026-12-11，D4 看图打磨环）
+
+- **证据契约**：`src/agent/polish.ts` 的 `polishRounds` / `polishFindings` / `polishAccepted` 随生产输出、run evidence 与 task state 传播；未接受时 passed review 直接被核心拒绝
+- **视觉审图**：`polish-review.js` 用当前会话视觉模型逐张审图，每张最多 3 个最伤问题，严格 JSON、事实锁请求与图片哈希校验
+- **定点重生**：`polish-loop.js` 纯函数循环，只对问题资产带 `revisionInstructions` 重生，最多 2 轮，合并资产与路由；审图失败不伪造证据
+- **审稿门禁**：打磨两轮仍有问题 → Host reviewer 返回 `needs-human`；视觉审图只是叠加证据，不替代确定性审稿
+
 ### 仍未接线
 
 - **需求补全/风格派生**：继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，未新建任务级 StyleProfile 注册表
 - **完整 PromptContract 直出**：当前为 AI 描述字段 patch + 本地硬锁，硬约束不外推
-- **D1/D2 真实桌面实跑**：离线测试已验证；按用户要求，真实 DSH Desktop + 真实模型验证等项目整体完成后统一执行
+- **D1/D2/D4 真实桌面实跑**：离线测试已验证；按用户要求，真实 DSH Desktop + 真实模型验证等项目整体完成后统一执行
 
 ### 尚未实现
 
@@ -150,8 +157,8 @@ AI 现在参与：商品理解候选、需求提取、答案、方向候选、�
 
 ## 6. 当前基线
 
-- 核心全量：**622/623**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正；修正后关键回归 108/108），0 skip（D7 +6，归档核心 `SKILL.md` −1，第 1.5 步观测层 +5，D1 方向/文案/模块 +20，D2 锁分层 +10）
-- Host 全量：**226/226**，0 fail（D1 三个适配器各 5 项；超时调整后注册测试复跑 28/28）
+- 核心全量：D2 全量 **622/623**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正）；D4 后关键回归 **85/85**，核心全量未重跑（按用户要求只跑关键点）
+- Host 全量：**237/237**，0 fail（含 D4 polish-review 5、polish-loop 6）
 - preset：**4/4**，0 fail
 - 核心 typecheck / build：通过
 - 真实全链（D7 前）：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
@@ -289,10 +296,14 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 验证：核心全量 **622/623**（唯一失败为旧 controlHints 断言，已修正；修正后关键回归 108/108）、Host **226/226**、preset **4/4**；新增 `prompt-locks` 5、`prompt-rollback` 5；`prompt-loop`、`sales-strategy`、scene、Comfy 回归通过。真实桌面验收按用户要求延后到整体完成后统一执行。
 
-### 第 4 步｜看图打磨环（D4，A 方案）
+### 第 4 步｜看图打磨环（D4，A 方案）——已完成 2026-12-11
 
 会话视觉模型逐张审图 → 输出「最伤的三处」→ 仅这三处定点重生 → 最多 2 轮。
-沿用商品理解同一条会话模型链路，不引入新依赖。审稿记录 `polishRounds` / `polishFindings`。
+
+- 核心：`src/agent/polish.ts` 记录 `polishRounds` / `polishFindings` / `polishAccepted`，随生产输出、run evidence 与 task state 传播；未接受时 passed review 直接拒绝
+- Host：`polish-review.js` 严格 JSON + 图片哈希 + 事实锁请求；`polish-loop.js` 纯函数两轮循环，只对问题资产带 `revisionInstructions` 重生并合并资产/路由
+- 门禁：两轮后仍有问题 → Host reviewer 返回 `needs-human`；视觉审图不替代确定性审稿
+- 验证：Host 全量 **237/237**、preset **4/4**、核心 D4 关键回归 **85/85**；核心全量 D4 后未重跑（按用户要求只跑关键点）
 
 ### 第 4.5 步｜真实感维度 + AI 默认外观清单
 
@@ -355,7 +366,7 @@ Flux / Qwen-Image / Seedream 4.0/5.x 留到开发末期。
 
 ### 后续阶段
 
-- [ ] **D4 看图打磨环**：当前进行中；会话视觉模型逐张审图 → 最伤三处 → 定点重生，最多 2 轮。
+- [x] **D4 看图打磨环**：已完成 2026-12-11；会话视觉模型逐张审图 → 最伤三处 → 只对问题资产定点重生，最多 2 轮；未接受强制 needs-human。
 - [ ] **D4.5 真实感维度**：`realism` 六维与版本化 AI 默认外观清单。
 - [ ] **D5 外观账本**：图像指纹 + 跨任务防撞脸。
 - [ ] **D3 SDXL 模型档案**：`ModelProfile` + `/object_info` 探测 + 按族编译提示词。

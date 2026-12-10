@@ -42,7 +42,7 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归（2026-12-11，D2 已完成）：核心 typecheck/build 通过；核心全量 623 项中 **622 通过**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正；修正后关键回归 **108/108**）；Host 全量 **226/226**；preset 4/4；无产品代码失败。
+- 当前回归（2026-12-11，D4 已完成）：核心 typecheck/build 通过；核心 D4 关键回归 **85/85**（D4 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
 
 尚未完成：
 
@@ -1093,10 +1093,14 @@ interface RecipeObservation {
 - 边界：§8.3.4 输出侧检测（OCR / 主色直方图 / 禁用元素检测）仍是后续硬化项；本轮完成的是提示词侧四层锁。
 - 验证：新增 `tests/prompt-locks.test.ts` 5 项、`tests/prompt-rollback.test.ts` 5 项；`prompt-loop`、`sales-strategy`、scene、Comfy 回归通过；核心全量 **622/623**（唯一失败为旧断言，修正后关键回归 108/108）、Host **226/226**、preset **4/4**。
 
-**第 4 步｜看图打磨环（D4）**
+**第 4 步｜看图打磨环（D4，已完成 2026-12-11）**
 
-- 会话视觉模型逐张审图，输出「最伤三处」
-- 定点重生，最多 2 轮
+- 核心证据：`src/agent/polish.ts` 记录 `polishRounds` / `polishFindings` / `polishAccepted`；随 production output → run evidence → task state 传播；未接受时 `review-completed(passed)` 直接拒绝。
+- 视觉审图：Host `polish-review.js` 用当前会话视觉模型逐张审图，每张最多 3 个「最伤」问题，严格 JSON、事实锁请求、图片哈希校验。
+- 定点重生：Host `polish-loop.js` 纯函数循环，只对问题资产带 `revisionInstructions` 重生，最多 2 轮；重生资产与路由按 assetId 合并；审图失败不伪造证据。
+- 生产接线：共享 staging，基础轮保持原幂等键，打磨轮追加轮次键；未接受时 Host reviewer 返回 `needs-human`。
+- 验证：核心 `agent-polish` 3 项；Host `polish-review` 5 项、`polish-loop` 6 项；Host 全量 **237/237**、preset **4/4**；核心 D4 关键回归 **85/85**（D4 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）。
+- 边界：真实 DSH Desktop + 视觉模型未实跑；视觉审图是叠加证据，不替代确定性审稿门禁。
 
 **第 4.5 步｜真实感维度（去 AI 味的量化落点）**
 
