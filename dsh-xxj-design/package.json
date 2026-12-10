@@ -24,7 +24,6 @@
   "files": [
     "dist/",
     "README.md",
-    "SKILL.md",
     "workflows/",
     "fixtures/",
     "image-runtime-fixture/"

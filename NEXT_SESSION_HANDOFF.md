@@ -15,10 +15,10 @@
 - `dsh-xxj-design/`：核心引擎（状态机、Provider、交付、打包、测试）
 - `dsh-xxj-design-host/`：DSH Cordis 宿主（工具注册、GUI API、设置、技能）
 - `dsh-xxj-design-preset/`：标准模式增强版 preset
-- `IMPLEMENTATION_PLAN.md`：当前权威执行计划（批次 0～10）
-- `WORK_PLAN.md`：阶段级路线与质量门槛（阶段 0～10）
+- `IMPLEMENTATION_PLAN.md`：唯一执行计划（§8 决策落地、§9 下一步）
+- `WORK_PLAN.md`：阶段级路线与质量门槛（与 §8 对齐）
 - `dsh-xxj-design/docs/TECHNICAL_MANUAL.md`：技术契约
-- `dsh-xxj-design/BACKEND_HANDOFF.md`：后端交接细节
+- `docs/archive/2026-12-10-superseded/`：已归档的旧交接与旧说明，不再作为开发入口
 
 ## 3. 当前真实能力状态
 
@@ -128,7 +128,7 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 
 ## 6. 当前基线
 
-- 核心全量：**589/589**，0 skip（D7 新增 6 项：交付接线 5 + scene AI 正向词 1）
+- 核心全量：**588/588**，0 skip（D7 新增 6 项：交付接线 5 + scene AI 正向词 1；归档核心 `SKILL.md` 时移除其 1 项契约测试）
 - Host 全量：**212/212**，0 fail（新 dist + 用户风格优先级修正后复跑）
 - 核心 typecheck / build：通过
 - 真实全链（D7 前）：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
@@ -212,7 +212,7 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 ### 第 1 步｜修复断裂（D7，全部做）——已完成 2026-12-10
 
-已落地并回归：`preferredStyleId`、方向 `styleId/styleVersion`、`AssetSpec.directionId/moduleId/layoutId`、交付写入方向与风格、生产读取并传入 `buildPrompt`、资产矩阵接入、两个 P0。核心 589/589、Host 212/212。真实 ComfyUI 冒烟因服务挂起阻塞，待重启后重跑；下一步从第 2 步开始。
+已落地并回归：`preferredStyleId`、方向 `styleId/styleVersion`、`AssetSpec.directionId/moduleId/layoutId`、交付写入方向与风格、生产读取并传入 `buildPrompt`、资产矩阵接入、两个 P0。核心 588/588、Host 212/212。真实 ComfyUI 冒烟因服务挂起阻塞，待重启后重跑；下一步从第 2 步开始。
 
 1. `userRequirementsSchema` 增加可选 `preferredStyleId`
 2. `DirectionCandidate` 增加 `styleId` / `styleVersion`

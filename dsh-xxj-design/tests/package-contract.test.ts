@@ -9,7 +9,6 @@ import * as api from '../src/index.ts'
 import * as collectionApi from '../src/collection/index.ts'
 
 const packageJson = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8')) as Record<string, unknown>
-const skill = readFileSync(fileURLToPath(new URL('../SKILL.md', import.meta.url)), 'utf8')
 
 test('package entry points and scene APIs are publicly exported', () => {
   assert.equal(packageJson.main, './dist/index.js')
@@ -133,7 +132,6 @@ test('package distribution includes built entry points and builds before packing
   const scripts = packageJson.scripts as Record<string, string>
   assert.ok(files.includes('dist/'))
   assert.ok(files.includes('README.md'))
-  assert.ok(files.includes('SKILL.md'))
   assert.equal(scripts.prepack, 'npm run build')
 })
 
@@ -145,7 +143,7 @@ test('npm pack uses an isolated temporary build and contains every public runtim
   try {
     mkdirSync(staging)
     mkdirSync(destination)
-    for (const entry of ['package.json', 'README.md', 'SKILL.md']) {
+    for (const entry of ['package.json', 'README.md']) {
       cpSync(join(projectRoot, entry), join(staging, entry))
     }
 
@@ -170,22 +168,11 @@ test('npm pack uses an isolated temporary build and contains every public runtim
     const [packed] = JSON.parse(output) as { filename: string; files: { path: string }[] }[]
     assert.ok(packed)
     const paths = new Set(packed.files.map((file) => file.path))
-    for (const entry of ['dist/index.js', 'dist/index.d.ts', 'dist/tools/index.js', 'dist/tools/index.d.ts', 'dist/collection/index.js', 'dist/collection/index.d.ts', 'dist/image-runtime/index.js', 'dist/image-runtime/client.js', 'dist/image-runtime/child.js', 'dist/image-runtime/runtime-installer.js', 'README.md', 'SKILL.md']) {
+    for (const entry of ['dist/index.js', 'dist/index.d.ts', 'dist/tools/index.js', 'dist/tools/index.d.ts', 'dist/collection/index.js', 'dist/collection/index.d.ts', 'dist/image-runtime/index.js', 'dist/image-runtime/client.js', 'dist/image-runtime/child.js', 'dist/image-runtime/runtime-installer.js', 'README.md']) {
       assert.ok(paths.has(entry), 'missing packed entry: ' + entry)
     }
     assert.ok(statSync(join(destination, packed.filename)).size > 0)
   } finally {
     rmSync(workspace, { recursive: true, force: true })
   }
-})
-
-test('skill metadata is machine-readable and keeps the offline boundary explicit', () => {
-  const frontmatter = skill.match(/^---\n([\s\S]*?)\n---\n/)
-  assert.ok(frontmatter)
-  assert.match(frontmatter[1]!, /^name: dsh-xxj-design$/m)
-  assert.match(frontmatter[1]!, /^version: \d+\.\d+\.\d+$/m)
-  assert.match(frontmatter[1]!, /^description: .+/m)
-  assert.match(frontmatter[1]!, /^allowed-tools: .+/m)
-  assert.match(skill, /不访问真实淘宝/)
-  assert.match(skill, /run_generation 必须显式注入 runner/)
 })

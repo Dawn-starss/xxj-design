@@ -1,8 +1,8 @@
 # dsh-xxj-design 技术手册
 
-> 文档基线：2026-12-08。适用于 `D:/xxj-design` 工作区内的 `dsh-xxj-design` 核心包与 `dsh-xxj-design-host` 宿主包当前代码。“云朵配置台”仅指桌面 GUI 工作台的设计代号，不是插件包名。
+> 文档基线：2026-12-10。适用于 `D:/xxj-design` 工作区内的 `dsh-xxj-design` 核心包与 `dsh-xxj-design-host` 宿主包当前代码。“云朵配置台”仅指桌面 GUI 工作台的设计代号，不是插件包名。
 > 本文描述实现与契约，不替代运行验收。未实现、未运行、未人工确认的事项均单独标注。
-> 当前开发阶段：用户已明确取消 GUI 制作，先完成并冻结后端，再由另一个 Agent 单独制作前端。现有 GUI 代码冻结保留，不再继续修改；后端验收不依赖 GUI。主交互未来应以 DSH 会话为中心，侧边栏只作为辅助。原有 `HANDOFF.md` 保持历史交接快照，不再修改；后端继续开发以 `BACKEND_HANDOFF.md` 与本文为准。统一阶段计划见 `D:/xxj-design/WORK_PLAN.md`。
+> 当前开发阶段：用户已明确取消 GUI 制作，先完成并冻结后端，再由另一个 Agent 单独制作前端。现有 GUI 代码冻结保留，不再继续修改；后端验收不依赖 GUI。主交互以 DSH 会话为中心，侧边栏只作为辅助。执行计划以根目录 `IMPLEMENTATION_PLAN.md` 为准，交接与基线以 `NEXT_SESSION_HANDOFF.md` 为准，本文是技术契约；阶段级路线见根目录 `WORK_PLAN.md`。历史交接与旧说明已归档到 `docs/archive/2026-12-10-superseded/`，不再作为开发入口。
 
 ## 1. 项目定位
 
@@ -56,7 +56,7 @@
 
 | 维度 | 状态 | 当前证据 | 未覆盖边界 |
 | --- | --- | --- | --- |
-| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线与阶段 2 理解契约代码/离线完成 | 核心全量 589/589/0/0（含详情契约、长图合成、交付接线与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 直出提示词与自适应工作流 |
+| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线与阶段 2 理解契约代码/离线完成 | 核心全量 588/588/0/0（含详情契约、长图合成、交付接线与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 直出提示词与自适应工作流 |
 | DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付与 schema 14 迁移 | 宿主全量 212/212/0/0（含会话模型提示词适配器、方向/风格接线与用户风格优先级）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；模型生成停止路径与真实 ComfyUI E2E |
 | 方向采样 | 已实现 | 健康检查、ProviderContext、超时 abort、发布锁与失败路径回归通过 | 当前版本真实 ComfyUI 全链 |
 | 生产与交付 | local 与现有 mixed 代码/离线已完成；互补型 mixed 与 cloud-only 待实现 | taskId/attempt 隔离、失败关闭、package 恢复、completed 幂等、publish-ready 门禁；完整目录含资产/来源/预览/证据 | 本地预处理流水线、cloud-only、互补型 mixed、真实 ComfyUI/云端 E2E |
@@ -533,8 +533,8 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 | preset 静态契约 | 3/3/0/0；YAML 由 DSH 0.2.2-rc.5 安装内 parser 解析通过；真实 preset Session 未验 |
 | 3C 第一轮独立复审 | NO-GO：P0=4、P1=1、P2=3 |
 | 3C 第二轮独立复审 | P0=0；原 P1 已关闭；剩余 production warnings 持久化 P2 与少量 adopt 组合覆盖缺口 |
-| 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见原 `HANDOFF.md` 与历史 manifest |
-| 当前冻结基线 | 最新为 `D:/xxj-design/.handoff-config-baseline-20261207.txt`，489/489 零漂移。早期 final/backend/errors 基线仅作历史快照；3A/3B 的 78 文件与 3C 起点 13 文件清单位于原工作区，不代表当前树。文件分类与归档位置见 `docs/FILE_LIFECYCLE.md` |
+| 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见 `docs/archive/2026-12-10-superseded/dsh-xxj-design-HANDOFF.md` 与历史 manifest |
+| 当前基线（2026-12-10） | 核心全量 588/588、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。D7 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
 
 历史 5 个 Windows 符号链接 skip 已改用 junction fallback 实际执行对应链接拒绝边界；当前核心与宿主全量均为 0 skip，不再把历史 skip 当作当前未覆盖状态。
 
@@ -882,7 +882,7 @@ SKU 核心链路已在代码与离线契约层实现，但真实 ComfyUI、DSH �
 - 本轮只允许修改核心后端、宿主工具/状态/Provider/交付逻辑、后端测试与文档。
 - `dsh-xxj-design-host/client/`、`client.js`、`gui.html`、GUI 样式与 GUI 写 API 冻结，不得继续修改。
 - 后端验收不依赖 GUI；真实 DSH 验收要求会话能发现并调用 15 个 Agent 业务工具，状态、学习、审核与目录交付闭环正确。
-- 原 `HANDOFF.md` 是历史交接快照，保持原样；后端继续开发以 `BACKEND_HANDOFF.md` 与本文为准。
+- 执行计划以 `IMPLEMENTATION_PLAN.md` 为准，交接与基线以 `NEXT_SESSION_HANDOFF.md` 为准；历史交接与旧说明已归档到 `docs/archive/2026-12-10-superseded/`。
 - 未来前端 Agent 必须复用后端工具与 TaskStore，不得另建状态源或绕过签名、revision、readiness、review 与 package 门禁。
 
 ### 26.2 会话优先交互契约
@@ -912,9 +912,9 @@ SKU 核心链路已在代码与离线契约层实现，但真实 ComfyUI、DSH �
 
 ### 26.4 后续 Agent 接手顺序
 
-1. 先读 `BACKEND_HANDOFF.md`、根 `WORK_PLAN.md` 与根 `IMPLEMENTATION_PLAN.md`，确认工作树、当前 schema 14、未提交修改与当前执行批次。
+1. 先读根 `IMPLEMENTATION_PLAN.md`、`NEXT_SESSION_HANDOFF.md` 与 `WORK_PLAN.md`，确认工作树、当前 schema 14、未提交修改与下一步。
 2. 跑 `dsh-xxj-design` 的 typecheck/build 与 `dsh-xxj-design-host` 全量回归确认基线；`agent-production-execution.test.ts` 的 learning receipt 时序问题已修复并通过。
-3. 按 `IMPLEMENTATION_PLAN.md` 批次推进；每批次只做定向测试加一条真实冒烟，不重复全量。
-4. 进入阶段 8 时再做独立复审、全量回归与基线重冻，并同步本文与 `BACKEND_HANDOFF.md`。
-5. 真实 ComfyUI 与 DSH 会话 E2E 已跑通最小 Demo（见 `.e2e/DEMO_REAL_RUN_20261208.md`）；真实 mixed 云必须另行授权。
+3. 按 `IMPLEMENTATION_PLAN.md` §9 推进；每批次只做定向测试加一条真实冒烟，不重复全量。
+4. 进入验收阶段时做独立复审、全量回归与基线重冻，并同步 `IMPLEMENTATION_PLAN.md`、`NEXT_SESSION_HANDOFF.md` 与本文。
+5. 真实 ComfyUI 与 DSH 会话 E2E：2026-12-09 已完成最小 Demo；2026-12-10 的 D7 冒烟因 ComfyUI 挂起阻塞，待重启后重跑。真实 mixed 云必须另行授权。
 6. 后端冻结后，前端 Agent 按会话优先模型单独实施，不复用本轮未完成的 GUI 作为验收基线。

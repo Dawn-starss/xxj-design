@@ -34,11 +34,11 @@
 
 ## 文档
 
-- `WORK_PLAN.md`：完整阶段计划、依赖、交付物和验收门槛。
-- `IMPLEMENTATION_PLAN.md`：当前完整实施计划、批次、里程碑与验收标准。
-- `dsh-xxj-design/HANDOFF.md`：主交接文档（历史快照，保持原样）。
-- `dsh-xxj-design/BACKEND_HANDOFF.md`：后端交接与当前收口状态。
+- `IMPLEMENTATION_PLAN.md`：**唯一执行计划**（§8 决策落地、§9 下一步）。
+- `NEXT_SESSION_HANDOFF.md`：会话交接、当前基线与已知问题。
+- `WORK_PLAN.md`：阶段级路线与质量门槛（与 §8 对齐，不重复决策细节）。
 - `dsh-xxj-design/docs/TECHNICAL_MANUAL.md`：技术契约与验收边界。
+- `docs/archive/2026-12-10-superseded/`：已归档的旧交接与旧说明，不再作为开发入口。
 - `dsh-xxj-design-host/docs/DSH_PLUGIN_STANDARDS.md`：DSH 官方插件开发规范。
 - `dsh-xxj-design-host/docs/FRONTEND_BACKEND_BOUNDARY.md`：前后端职责、Host service 与交互边界。
 
@@ -73,7 +73,7 @@ node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/<file>.
 - 阶段 0～2 已完成；最小完整商品页 Demo 已用本机 ComfyUI 与自编场景工作流真实跑通全链：三方向样张 → 自动选向 → 本机生产 → 审稿 `passed` → 发布就绪 → `complete-v1` 完整目录交付（任务 `agent_task_f7867430a493b1ac47b64698`，revision 12）。证据：`dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`。
 - 2026-12-10：D7 断裂接线完成——用户指定风格 `preferredStyleId` 优先于方向派生风格；交付条目写入语义 `directionId` 与真实 `styleDirectionId`；生产链把方向/风格传入 `buildPrompt`（prompt-v5）；资产矩阵可经 `assetMatrix` + `platform` 接管交付槽位；scene 分支保留 AI 正向提示词，仅追加背景安全后缀。
 - 方向评分器已升级 version 3：修正 `edgeDensity` 量纲与展示指标钳制，70/80 阈值未降，version 2 历史证据仍可复核。证据：`.e2e/DIRECTION_SCORER_V3_20261208.md`。
-- 当前测试基线：核心全量 **589/589**、Host 全量 **212/212**，均 0 fail；核心 typecheck/build 通过。
+- 当前测试基线：核心全量 **588/588**、Host 全量 **212/212**，均 0 fail；核心 typecheck/build 通过。
 - 当前执行计划：`IMPLEMENTATION_PLAN.md` §8 决策落地（D1–D8）与批次 1～4；D7 已完成，下一步是第 2 步 AI 主导策划全链。`WORK_PLAN.md` 仍为阶段级路线与质量门槛。
 - 商品套图/详情模块的外部产品结构对标（仅取后端契约缺口，不复制界面）：`.e2e/DESIGNKIT_BENCHMARK_20261209.md`。
 
