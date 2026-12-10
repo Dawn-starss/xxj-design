@@ -154,12 +154,15 @@ export function planDetailPageSections(state: AgentTaskState, productId: string)
     const asset = assets.find((candidate) => candidate.assetId === item.id)
     if (!asset) throw new Error('Planned asset has not been produced: ' + item.id)
     if (asset.hash.length !== 64) throw new Error('Asset hash is malformed: ' + item.id)
-    const module = moduleForAssetRole(item.role)
+    // Planned assets may carry an explicit module and layout from the asset matrix;
+    // fall back to role-derived planning for legacy deliveries without them.
+    const module = item.moduleId ? resolveDetailModule(item.moduleId) : moduleForAssetRole(item.role)
     const moduleId = module?.id ?? 'hero'
     // Only implemented modules may render; unknown detail roles fail closed.
     if (item.role !== 'white-background') resolveDetailModule(moduleId)
 
-    const layoutId = item.role === 'detail-facts' && specTable.length >= 3 ? 'spec-table-two-column' : layoutForRole(item.role)
+    let layoutId = item.layoutId && getLayout(item.layoutId) ? item.layoutId : layoutForRole(item.role)
+    if (item.role === 'detail-facts' && specTable.length >= 3) layoutId = 'spec-table-two-column'
     if (!getLayout(layoutId)) throw new Error('Missing layout template: ' + layoutId)
 
     let sectionTitle = title

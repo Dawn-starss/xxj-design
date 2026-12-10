@@ -10,6 +10,8 @@ const nonEmpty = z.string().trim().min(1)
 
 export const userRequirementsSchema = z.object({
   platform: nonEmpty,
+  /** Explicit user style choice; wins over direction-derived styling. Unknown ids fail closed downstream. */
+  preferredStyleId: nonEmpty.optional(),
   audience: nonEmpty,
   brandTone: nonEmpty,
   scenes: z.array(nonEmpty).min(1),

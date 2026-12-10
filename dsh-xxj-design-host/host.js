@@ -78,7 +78,9 @@ const outputSchema = {
 const requirementsSchema = {
   type: 'object', additionalProperties: false,
   properties: {
-    platform: { type: 'string' }, audience: { type: 'string' }, brandTone: { type: 'string' },
+    platform: { type: 'string' },
+    preferredStyleId: { type: 'string', description: '用户明确指定的风格 ID（如 warm-editorial）；用户输入优先于方向派生风格。未知 ID 会在交付时失败关闭。' },
+    audience: { type: 'string' }, brandTone: { type: 'string' },
     scenes: { type: 'array', items: { type: 'string' } },
     priceBand: { type: 'string' }, intendedUse: { type: 'string' },
     restrictions: { type: 'array', items: { type: 'string' } },
@@ -1068,6 +1070,23 @@ export function createAgentHostTools(ctx, config = {}) {
           let source = facts.sourceImages.find((image) => image.id === spec.sourceImageId)
           if (!planned && !source) source = facts.sourceImages[0]
           if (!source) throw new Error('Product facts have no source image: ' + facts.productId)
+          // Direction and style are signed into the delivery; resolve the full
+          // direction contract from task state so both reach the prompt.
+          const directionCandidate = spec.directionId
+            ? (persisted.directionCandidates[facts.productId] ?? []).find((candidate) => candidate.directionId === spec.directionId)
+            : (persisted.directionCandidates[facts.productId] ?? []).find((candidate) => candidate.id === direction.candidateId)
+          const directionContext = directionCandidate ? {
+            directionId: directionCandidate.directionId,
+            palette: directionCandidate.palette,
+            composition: directionCandidate.composition,
+            lighting: directionCandidate.lighting,
+            backgroundGuidance: directionCandidate.backgroundGuidance,
+            ...(directionCandidate.positiveHint ? { positiveHint: directionCandidate.positiveHint } : {}),
+            ...(directionCandidate.negativeHint ? { negativeHint: directionCandidate.negativeHint } : {}),
+            ...(directionCandidate.name ? { name: directionCandidate.name } : {}),
+            ...(directionCandidate.rationale ? { rationale: directionCandidate.rationale } : {}),
+            ...(directionCandidate.styleId ? { styleId: directionCandidate.styleId } : {}),
+          } : undefined
           // White-background deliverables are plain canvas composites, not generated
           // images; ComfyUI refuses them by contract, so Sharp renders them locally.
           if (spec.role === 'white-background') {
@@ -1076,7 +1095,7 @@ export function createAgentHostTools(ctx, config = {}) {
               idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + ':' + spec.id,
               assetSpec: spec,
               sourceImages: [source.path],
-              prompt: buildStructuredPrompt(spec, facts, context.categoryProfile),
+              prompt: buildStructuredPrompt(spec, facts, context.categoryProfile, directionContext),
               providerId: 'sharp',
               workflowId: 'sharp-composite-v1',
               budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
@@ -1108,15 +1127,19 @@ export function createAgentHostTools(ctx, config = {}) {
           }
           // Adaptive prompt: the session model may author descriptive fields only; core
           // re-validates the patch and falls back to local rules when it does not pass.
-          let structuredPrompt = buildStructuredPrompt(spec, facts, context.categoryProfile)
+          let structuredPrompt = buildStructuredPrompt(spec, facts, context.categoryProfile, directionContext)
           const promptAdapter = createSessionPromptAdapter({ ctx, agent: sessionAgent })
           if (promptAdapter) {
-            const styleProfile = spec.styleDirectionId ? getStyle(spec.styleDirectionId) : undefined
+            // The signed delivery item already carries the effective style (user
+            // choice wins at planning time); fall back to the candidate's style
+            // only when the item's value is missing or no longer resolvable.
+            const styleProfile = getStyle(spec.styleDirectionId ?? '') ?? getStyle(directionCandidate?.styleId ?? '')
             try {
               const built = await buildPrompt({
                 productFacts: facts,
                 categoryProfile: context.categoryProfile,
                 assetSpec: spec,
+                ...(directionContext ? { direction: directionContext } : {}),
                 ...(styleProfile ? { styleDirection: { id: styleProfile.id, direction: styleProfile.description } } : {}),
                 provider: { id: 'comfyui', capabilities: { referenceImages: true, imageToImage: true, maskInpaint: true, textRendering: false, maxBatch: 1, supportedRatios: ['1:1', '4:5', '3:4', '16:9', '9:16'], localOnly: true } },
                 budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
@@ -1528,10 +1551,27 @@ export function createAgentHostTools(ctx, config = {}) {
     wrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性五维评分并自动选优；仅调用本机ComfyUI。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' } }, required: ['taskId', 'expectedRevision', 'productId'],
     }, 1_800_000, directions.sampleAgentDirections),
-    wrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。', {
+    wrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。可选传入资产矩阵槽位数与平台，由矩阵决定槽位。', {
       type: 'object', additionalProperties: false,
       properties: {
         taskId: taskIdSchema, expectedRevision: expectedRevisionSchema,
+        assetMatrix: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            whiteBackground: { type: 'integer' },
+            sellingPoint: { type: 'integer' },
+            scene: { type: 'integer' },
+            other: { type: 'integer' },
+            generateListingCopy: { type: 'boolean' },
+          },
+          required: ['whiteBackground', 'sellingPoint', 'scene', 'other', 'generateListingCopy'],
+        },
+        platform: {
+          type: 'object', additionalProperties: false,
+          properties: { platform: { type: 'string' }, region: { type: 'string' }, language: { type: 'string' } },
+          required: ['platform'],
+        },
+        seed: { type: 'integer' },
         products: {
           type: 'array',
           items: {

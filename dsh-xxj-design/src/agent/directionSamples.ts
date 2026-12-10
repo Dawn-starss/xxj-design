@@ -253,7 +253,8 @@ export async function produceVerifiedAgentDirectionSampleSet(
         height: 1024,
         sourceImageId: source.id,
         requiredFacts: analysis.facts.filter(isConfirmedFact).map((fact) => fact.key),
-        styleDirectionId: candidate.directionId,
+        directionId: candidate.directionId,
+        styleDirectionId: candidate.styleId ?? candidate.directionId,
         ...(usesSceneWorkflow ? { sceneVariant: sceneVariantForCandidate(candidate) } : {}),
         priority: index + 1,
       }

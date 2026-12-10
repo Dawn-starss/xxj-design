@@ -38,13 +38,15 @@
 
 ## 待专项 debug 清单（按严重度）
 
+> 2026-12-10 更新：第 1、6、7 项已修（D7）；第 4 项源码已修，待新一次真实运行确认；第 2、3、5 项仍待处理。
+
 1. ~~**长图标题取到了类目名**~~（已修）：根因是无用户事实时 `salesStrategy.categoryName` 把内部类目 ID `accessory` 当成商品类型写进标题。已改为内部标识回退中性「商品」，并在 `detailPageComposer` 中把中性占位标题替换为模块标签。回归：`tests/sales-strategy.test.ts` 新增「category ids never leak into titles」，5/5 通过。
 2. **章节标题重复**：两个场景章节都显示「使用场景」；需要按模块序号区分（如「使用场景 1/2」）或改用卖点标题。
 3. **排版留白过大、字号偏小**：章节高度与文字比例需按平台规范重新标定；当前 `heightRatio` 保守。
 4. **白底图曾进入长图**：已在源码中跳过 `white-background`，但本轮运行使用的是修复前的 dist，需在下轮运行确认。
 5. **AI 提示词路径未在真实会话验证**：脚本 E2E 无 `ctx.llm`，走本地规则 fallback；需在 DSH Desktop 会话内验证 AI 分支与 `uncertaintyFlags` 标记。
-6. **`preferredStyleId` 尚未进入 `userRequirementsSchema`**：用户指定风格目前只能通过方向卡间接体现。
-7. **资产矩阵未接入 `plan_agent_delivery`**：规划器已可用，但交付计划仍由既有 `rolePlan` 生成槽位。
+6. ~~**`preferredStyleId` 尚未进入 `userRequirementsSchema`**~~（已修 2026-12-10）：现已进入需求 Schema 与 Host 工具 Schema，交付计划写入真实风格 ID，未知 ID 失败关闭。
+7. ~~**资产矩阵未接入 `plan_agent_delivery`**~~（已修 2026-12-10）：`plan_agent_delivery` 现可传 `assetMatrix` + `platform`，由矩阵生成槽位；未传时回退 `rolePlan`。
 
 ## 未覆盖
 

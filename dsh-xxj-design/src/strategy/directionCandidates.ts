@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { sha256 } from '../core/hash.ts'
 import { isConfirmedFact } from '../core/facts.ts'
 import type { CategoryProfile, ProductFacts } from '../core/types.ts'
+import { DEFAULT_STYLE_ID, getStyle } from './styles.ts'
 
 export const DIRECTION_CANDIDATES_SCHEMA_VERSION = 1
 export const DIRECTION_EXPLORATION_POOL_SIZE = 6
@@ -49,6 +50,10 @@ const directionCandidateSchema = z.object({
   learningSourceEventIds: z.array(z.string().min(1)).optional(),
   learningPreferred: z.boolean().optional(),
   styleDirection: styleDirectionSchema.optional(),
+  // Style is the "feel" a direction draws from; direction is the concrete plan.
+  // Both stay optional so saved tasks from before this split keep parsing.
+  styleId: z.string().min(1).optional(),
+  styleVersion: z.number().int().positive().optional(),
   positiveHint: z.string().optional(),
   negativeHint: z.string().optional(),
   structureDraft: z.string().optional(),
@@ -119,6 +124,19 @@ const NOT_GENERATED_SAMPLE: DirectionSampleState = {
   realSample: false,
   imagePath: null,
   reason: '本地方向探索不调用图像 Provider，不伪造真实 AI 样张；仅提供可执行结构草案。',
+}
+
+/**
+ * Six cards reference the style registry instead of inventing parallel visuals.
+ * The three promoted cards map 1:1; the remaining three reuse the closest style.
+ */
+const DIRECTION_STYLE_ID: Readonly<Record<string, string>> = {
+  'sharp-clean-editorial': 'sharp-clean-editorial',
+  'warm-editorial': 'warm-editorial',
+  'soft-lifestyle': 'soft-lifestyle',
+  'monochrome-gallery': 'sharp-clean-editorial',
+  'color-block-pop': 'bright-commerce',
+  'dark-premium-studio': 'luxury-minimal',
 }
 
 /**
@@ -228,6 +246,8 @@ export function buildDirectionCandidates(facts: ProductFacts, profile: CategoryP
       categoryProfileVersion: profile.version,
       directionId: spec.directionId,
     })
+    const styleId = DIRECTION_STYLE_ID[spec.directionId] ?? DEFAULT_STYLE_ID
+    const styleVersion = getStyle(styleId)?.version ?? 1
     return directionCandidateSchema.parse({
       id: candidateCardId,
       directionId: spec.directionId,
@@ -239,6 +259,8 @@ export function buildDirectionCandidates(facts: ProductFacts, profile: CategoryP
       composition: spec.composition,
       lighting: spec.lighting,
       backgroundGuidance: spec.backgroundGuidance,
+      styleId,
+      styleVersion,
       categoryVocabularyReferences: vocabulary,
       factKeys,
       uncertaintyFlags: uncertainties,

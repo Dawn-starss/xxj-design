@@ -34,11 +34,16 @@
 - 平台规范、详情模块注册表、风格库、版式库、资产矩阵（契约层）
 - 学习闭环、签名状态机、图像子进程隔离、发布回执与回滚
 
-### 已实现但未接线
+### 已实现并接线（2026-12-10，D7）
 
-- **资产矩阵**：规划器可用，但 `plan_agent_delivery` 仍用既有 `rolePlan`
-- **用户指定风格 `preferredStyleId`**：语义已定，字段未进 `userRequirementsSchema`
-- **AI 方向候选**：方向仍由内置六卡池参数化生成，未接 AI
+- **资产矩阵**：`plan_agent_delivery` 可传 `assetMatrix` + `platform`，由矩阵生成槽位（模块/版式/源图/理由）；不传时回退 `rolePlan`
+- **用户指定风格 `preferredStyleId`**：已进 `userRequirementsSchema` 与 Host 工具 Schema，用户选择优先于方向派生风格，未知 ID 失败关闭
+- **方向与风格进入提示词**：交付条目写入 `directionId` 与真实 `styleDirectionId`；生产链解析完整方向并传给 `buildPrompt`（prompt-v5）
+- **scene 分支 AI 正向提示词**：ComfyProvider 不再用 brief 重建正向词，AI `positivePrompt` 直达工作流，本地仅追加背景安全约束
+
+### 仍未接线
+
+- **AI 方向候选**：方向仍由内置六卡池参数化生成，未接 AI（第 2 步 D1）
 
 ### 尚未实现
 
@@ -51,7 +56,12 @@
 
 ### 4.1 生成不依赖风格数据库
 
-风格是代码内常量注册表 `src/strategy/styles.ts`（3 内置 + 2 扩展），不是数据库。主生成链不读取它；只有 `prompt-adapter` 路径尝试按 `spec.styleDirectionId` 解析。
+风格是代码内常量注册表 `src/strategy/styles.ts`（3 内置 + 2 扩展），不是数据库；没有按风格检索的历史样张库。D7 之后：
+
+- 交付计划把真实风格 ID 写入每个资产的 `styleDirectionId`；
+- 生产链按 `getStyle` 解析风格描述并传给 `buildPrompt`；
+- 用户显式 `preferredStyleId` 优先于方向派生风格；
+- 风格只影响提示词表达，不参与任何像素拼接或模板套用。
 
 ### 4.2 方向样张一定来自本机 ComfyUI
 
@@ -67,10 +77,12 @@ provider.capabilities.maxBatch === 1
 
 ### 4.3 提示词当前是"规则 baseline + AI 覆盖"，但目标是 AI 直出
 
-**当前实现（需要改）**：
+**当前实现（D7 后，仍待第 2 步 AI 直出）**：
 
 - `buildLocalPrompt` 先算规则 baseline，`applyAIPatch` 再覆盖描述字段
-- AI 可用时由 `createSessionPromptAdapter`（`dsh-xxj-design-host/prompt-adapter.js`）产出 patch
+- AI 可用时由 `createSessionPromptAdapter`（`dsh-xxj-design-host/prompt-adapter.js`）产出 patch；请求中已包含选中方向、风格与用户指定风格
+- scene 分支不再丢弃 AI `positivePrompt`，ComfyProvider 只追加“仅背景、无文字、无道具”的安全后缀
+- 方向与风格已进入 `PromptBuildInput` 与 `hashPromptInput`，改方向或改风格会改变提示词哈希（prompt-v5）
 - AI 输出经 `AIStructuredPromptPatch` 收窄 + `validatePromptFacts` 校验
 - 失败回退规则模板，并在 `uncertaintyFlags` 标记
 
@@ -84,9 +96,9 @@ provider.capabilities.maxBatch === 1
 
 ### 4.4 三个方向来自内置卡池，不是 AI 生成
 
-`buildDirectionCandidates(facts, profile)`（`src/strategy/directionCandidates.ts`）：代码内六张方向卡 → 按事实/类目参数化 → 提升三张。
+`buildDirectionCandidates(facts, profile)`（`src/strategy/directionCandidates.ts`）：代码内六张方向卡 → 按事实/类目参数化 → 提升三张。每张卡现在携带 `styleId` / `styleVersion`，交付时把语义 `directionId` 与真实风格 ID 分开写入资产。
 
-AI 目前只参与：商品理解候选、需求提取、答案、提示词撰写。
+AI 目前只参与：商品理解候选、需求提取、答案、提示词撰写。方向候选本身仍是卡池参数化，AI 生成要到第 2 步。
 
 ### 4.5 资产是真生成，不是数据库拼图；但"自主策划"有限
 
@@ -107,6 +119,7 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 | `src/render/detailPage.ts` | 长图合成包装 |
 | `src/agent/detailPageComposer.ts` | 长图编排、资产哈希校验、证据 |
 | `dsh-xxj-design-host/prompt-adapter.js` | 会话模型提示词适配器 |
+| `tests/delivery-wiring.test.ts` | 交付方向/风格分离、用户风格优先、资产矩阵与方向提示词哈希 5 项 |
 | `tests/detail-contracts.test.ts` | 平台/模块/风格/版式/矩阵 8 项 |
 | `tests/detail-page-composer.test.ts` | 长图合成 2 项 |
 | `tests/prompt-adapter.test.mjs` | 适配器 6 项 |
@@ -115,10 +128,12 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 
 ## 6. 当前基线
 
-- 核心全量：**583/583**，0 skip
-- Host 全量：**212/212**，0 fail
+- 核心全量：**589/589**，0 skip（D7 新增 6 项：交付接线 5 + scene AI 正向词 1）
+- Host 全量：**212/212**，0 fail（新 dist + 用户风格优先级修正后复跑）
 - 核心 typecheck / build：通过
-- 真实全链：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
+- 真实全链（D7 前）：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
+- D7 真实冒烟：**阻塞**。`.e2e/demo-2026-12-10-d7` 在方向样张第 3 张挂起，ComfyUI 600s 轮询超时；`/interrupt` 两次返回 200 但队列未退出，日志停在模型加载后。未重启用户 ComfyUI。待用户重启后重跑：
+  `node tests/demo-real-run.mjs .e2e/demo-2026-12-10-d7b .e2e/demo-2026-12-09-pipeline/source.jpg`
 - 历史 Demo 证据：`.e2e/DEMO_REAL_RUN_20261208.md`
 - 评分器：`.e2e/DIRECTION_SCORER_V3_20261208.md`
 
@@ -175,20 +190,29 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 ## 7. 已知问题 / 待 debug
 
-1. **scene 分支丢弃 AI 正向提示词**（P0）：`ComfyProvider` 对 `sceneVariant` 用 `sceneBrief/lightingBrief/compositionBrief` 重建正向词，`applyAIPatch` 写入的 `positivePrompt` 被忽略；负面词也会被压缩为固定短语。AI 提示词能力在主力路径上大半失效。
-2. **方向与生产的断裂**：选中方向只写进 `AssetSpec.styleDirectionId`（实际是方向 ID），生产链未消费。
-3. **风格未生效**：`preferredStyleId` 未进需求 Schema，风格不参与方向与提示词。
-4. **资产矩阵未接线**：规划器独立存在，交付计划仍由 `rolePlan` 生成。
-5. **AI 提示词未在真实会话验证**：脚本 E2E 无 `ctx.llm`，走 fallback。
-6. **长图排版**：章节留白偏大、字号偏小、标题未按模块区分。
-7. **规格表布局**：`spec-table-two-column` 尚无真实商品验证。
-8. **`sampleState` 字段陈旧**：历史任务里仍写 `not-generated`。
+### 已修复（2026-12-10，D7）
+
+1. ~~**scene 分支丢弃 AI 正向提示词**~~：ComfyProvider 现在以 `positivePrompt` 为准，只追加背景安全后缀；AI 负面词为英文时保留。回归见 `tests/comfy-provider.test.ts`「keeps the AI-authored positive prompt in scene mode」。
+2. ~~**方向与生产的断裂**~~：交付条目写入语义 `directionId` 与真实 `styleDirectionId`，生产链解析候选并把完整方向传给 `buildPrompt`。
+3. ~~**风格未生效**~~：`preferredStyleId` 已进需求 Schema、Host 工具 Schema 与交付计划；用户选择优先于方向派生风格。
+4. ~~**资产矩阵未接线**~~：`plan_agent_delivery` 接受 `assetMatrix` + `platform`，由矩阵生成模块/版式/源图槽位；未传时回退 `rolePlan`。
+
+### 仍待 debug
+
+1. **D7 真实冒烟阻塞（2026-12-10）**：`.e2e/demo-2026-12-10-d7` 在方向样张第 3 张挂起，ComfyUI 600s 轮询超时；`/interrupt` 两次 200 但队列未退出，日志停在模型加载后。代码路径未变（样张阶段不消费 D7 新字段），但未完成端到端验证。待用户重启 ComfyUI 后重跑；不得把 12-09 的旧全链证据当作 D7 验收。
+2. **AI 提示词未在真实会话验证**：脚本 E2E 无 `ctx.llm`，走 fallback；需在 DSH Desktop 会话内验证 AI 分支与 fallback 标记。
+3. **长图排版**：章节留白偏大、字号偏小、标题未按模块区分。
+4. **规格表布局**：`spec-table-two-column` 尚无真实商品验证。
+5. **`sampleState` 字段陈旧**：历史任务里仍写 `not-generated`。
+6. **scene 本地 fallback 的方向表达**：无 AI 时场景提示词仍由 `sceneVariant` 决定，方向只影响输入哈希；方向对场景画面的实际影响依赖 AI 英文提示词路径。
 
 ## 8. 下一步：按 2026-12-10 决策执行
 
 用户已就 9 项作出决策，完整落地设计见 `IMPLEMENTATION_PLAN.md` §8。**顺序：先修断裂，再 AI 化。**
 
-### 第 1 步｜修复断裂（D7，全部做）
+### 第 1 步｜修复断裂（D7，全部做）——已完成 2026-12-10
+
+已落地并回归：`preferredStyleId`、方向 `styleId/styleVersion`、`AssetSpec.directionId/moduleId/layoutId`、交付写入方向与风格、生产读取并传入 `buildPrompt`、资产矩阵接入、两个 P0。核心 589/589、Host 212/212。真实 ComfyUI 冒烟因服务挂起阻塞，待重启后重跑；下一步从第 2 步开始。
 
 1. `userRequirementsSchema` 增加可选 `preferredStyleId`
 2. `DirectionCandidate` 增加 `styleId` / `styleVersion`

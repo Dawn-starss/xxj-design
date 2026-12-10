@@ -13,6 +13,7 @@ import {
   type AgentTaskState,
 } from '../agent/interaction.ts'
 import { FileAgentTaskStateStore, type AgentTaskStateAnchor } from '../agent/taskStateStore.ts'
+import { resolvePlatformProfile } from '../strategy/platformProfile.ts'
 import type { ToolDefinition } from './index.ts'
 
 export interface AgentDeliveryToolHostOptions {
@@ -26,6 +27,16 @@ export interface AgentDeliveryMutationInput {
   readonly taskId: string
   readonly expectedRevision: number
   readonly products: z.infer<typeof planAgentDeliveryInputSchema>['products']
+  /** Optional slot-count matrix; requires an explicit platform. */
+  readonly assetMatrix?: {
+    readonly whiteBackground: number
+    readonly sellingPoint: number
+    readonly scene: number
+    readonly other: number
+    readonly generateListingCopy: boolean
+  } | undefined
+  readonly platform?: { readonly platform: string; readonly region?: string | undefined; readonly language?: string | undefined } | undefined
+  readonly seed?: number | undefined
 }
 
 export interface AgentDeliveryToolResult {
@@ -37,9 +48,27 @@ export interface AgentDeliveryToolResult {
   readonly deliverySummary: AgentDeliverySummary
 }
 
+const assetMatrixSchema = z.object({
+  whiteBackground: z.number().int().nonnegative(),
+  sellingPoint: z.number().int().nonnegative(),
+  scene: z.number().int().nonnegative(),
+  other: z.number().int().nonnegative(),
+  generateListingCopy: z.boolean(),
+}).strict()
+
+const platformQuerySchema = z.object({
+  platform: z.string().trim().min(1),
+  region: z.string().trim().min(1).optional(),
+  language: z.string().trim().min(1).optional(),
+}).strict()
+
 const inputSchema = planAgentDeliveryInputSchema.extend({
   taskId: z.string().regex(/^agent_task_[a-f0-9]{24}$/),
   expectedRevision: z.number().int().nonnegative(),
+  /** Explicit slot counts; when supplied the asset matrix plans delivery slots. */
+  assetMatrix: assetMatrixSchema.optional(),
+  platform: platformQuerySchema.optional(),
+  seed: z.number().int().nonnegative().optional(),
 }).strict()
 
 function deepFreeze<T>(value: T): T {
@@ -64,6 +93,7 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
       if (state.revision !== parsed.expectedRevision) throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
       if (state.delivery) throw new Error('A signed delivery plan is immutable')
       const now = options.now?.() ?? new Date().toISOString()
+      const platform = parsed.platform ? resolvePlatformProfile(parsed.platform) : undefined
       const delivery = buildAgentDeliveryContract({
         createdAt: now,
         groups: state.groups,
@@ -73,6 +103,11 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
         selectedDirections: state.selectedDirections,
         skuPlans: state.skuPlans,
         productInputs: parsed.products,
+        ...(state.requirements?.preferredStyleId ? { preferredStyleId: state.requirements.preferredStyleId } : {}),
+        directionCandidates: state.directionCandidates,
+        ...(parsed.assetMatrix ? { assetMatrix: parsed.assetMatrix } : {}),
+        ...(platform ? { platform } : {}),
+        ...(parsed.seed === undefined ? {} : { seed: parsed.seed }),
       })
       const planned = transitionAgentTask(state, { type: 'delivery-planned', delivery }, now, { storageKey: options.storageKey })
       await store.save(planned)

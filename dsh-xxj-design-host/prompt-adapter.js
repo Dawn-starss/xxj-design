@@ -21,8 +21,9 @@ const SYSTEM_INSTRUCTION = [
   '1. 不得新增或改写任何商品事实（材质、尺寸、颜色、工艺、功能、认证）；只使用输入中已确认的事实。',
   '2. 不得要求生成文字、字母、数字、Logo、水印、价格；文字层由本地排版完成。',
   '3. 不得要求改变商品形态、比例或颜色；商品像素必须来自原图。',
-  '4. positivePrompt 用英文描述背景、光线、构图与材质氛围；negativePrompt 用英文列出需避免的内容。',
-  '5. 若输入已给出风格、方向、版式或用户明确要求，必须遵守，不得替换。',
+  '4. 场景只允许背景、材质与光线，不得添加植物、花瓶、道具、装饰物、额外商品或虚构场景元素。',
+  '5. positivePrompt 用英文描述背景、光线、构图与材质氛围；negativePrompt 用英文列出需避免的内容。',
+  '6. 若输入已给出风格、方向、版式或用户明确要求，必须遵守，不得替换。',
 ].join('\n')
 
 function adapterError(code, message) {
@@ -71,6 +72,15 @@ export function buildPromptRequest(input) {
   const guide = input.styleDirection
     ? '风格：' + input.styleDirection.id + '；方向：' + input.styleDirection.direction
     : '风格：由系统指定'
+  const direction = input.direction
+    ? [
+      '创作方向：' + input.direction.directionId + (input.direction.name ? '（' + input.direction.name + '）' : ''),
+      '构图：' + input.direction.composition,
+      '光线：' + input.direction.lighting,
+      '背景：' + input.direction.backgroundGuidance,
+      input.direction.positiveHint ? '方向要点：' + input.direction.positiveHint : '',
+    ].filter(Boolean).join('；')
+    : ''
   return [
     '请为下面这个商品页资产撰写生图提示词。',
     '',
@@ -78,6 +88,7 @@ export function buildPromptRequest(input) {
     '资产用途：' + (input.assetSpec.salesTask ?? '商品页素材'),
     '尺寸：' + input.assetSpec.width + '×' + input.assetSpec.height,
     guide,
+    direction,
     '',
     '已确认的商品事实：',
     confirmed.length > 0 ? confirmed.join('\n') : '- （暂无已确认事实）',

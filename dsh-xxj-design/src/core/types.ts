@@ -180,7 +180,13 @@ export interface AssetSpec {
   headline?: string | undefined
   subline?: string | undefined
   requiredFacts: string[]
+  /** Style profile id from the style registry ("what it feels like"). */
   styleDirectionId?: string | undefined
+  /** Concrete direction the asset was planned from ("how this shot is built"). */
+  directionId?: string | undefined
+  /** Detail module and layout chosen by the asset matrix, when one planned the slot. */
+  moduleId?: string | undefined
+  layoutId?: string | undefined
   sceneVariant?: SceneVariant | undefined
   priority: number
 }

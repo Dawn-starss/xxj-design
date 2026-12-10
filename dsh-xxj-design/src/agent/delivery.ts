@@ -27,6 +27,10 @@ import { buildSkuClassifications, getSkuClassificationIssues } from '../publish/
 import { skuMatrixSchema, validateSkuPlan, type SkuPlan } from '../publish/skuContract.ts'
 import { buildSalesStrategy, type SalesStrategy } from '../strategy/salesStrategy.ts'
 import { getSceneVariantForRole } from '../strategy/scenePlan.ts'
+import { planAssetMatrix, type AssetMatrixConfig } from '../strategy/assetMatrix.ts'
+import { assertPlatformImageFits, platformSize, type PlatformProfile } from '../strategy/platformProfile.ts'
+import { resolveStyle } from '../strategy/styles.ts'
+import type { DirectionCandidate } from '../strategy/directionCandidates.ts'
 import { canonicalJson } from './stateSigning.ts'
 
 export const AGENT_DELIVERY_CONTRACT_VERSION = 1 as const
@@ -170,7 +174,13 @@ function assetId(productId: string, slotId: string): string {
   return 'asset_' + sha256(AGENT_DELIVERY_CONTRACT_VERSION + ':' + productId + ':' + slotId).slice(0, 20)
 }
 
-function rolePlan(productId: string, sourceImageId: string, profile: CategoryProfile, strategy: SalesStrategy, directionId: string): AssetSpec[] {
+/** The two identities every planned asset must carry: style ("feel") and direction ("plan"). */
+interface PlannedAssetIdentity {
+  readonly directionId: string
+  readonly styleId: string
+}
+
+function rolePlan(productId: string, sourceImageId: string, profile: CategoryProfile, strategy: SalesStrategy, identity: PlannedAssetIdentity): AssetSpec[] {
   const confirmedKeys = [...new Set(strategy.factsUsed.map((fact) => fact.key))]
   const requiredFacts = confirmedKeys.length > 0 ? confirmedKeys : ['image.width', 'image.height']
   const requiredRoles = new Set(profile.publishSchema.requiredAssetRoles)
@@ -205,9 +215,57 @@ function rolePlan(productId: string, sourceImageId: string, profile: CategoryPro
     return plannedImageSchema.parse({
       id: assetId(productId, slotId), slotId, sequence: index + 1,
       kind: item.kind, role: item.role, salesTask: item.salesTask, width, height, sourceImageId,
-      requiredFacts, styleDirectionId: directionId, priority: index,
+      requiredFacts, directionId: identity.directionId, styleDirectionId: identity.styleId, priority: index,
       ...(sceneVariant ? { sceneVariant } : {}),
     })
+  })
+}
+
+/**
+ * Asset-matrix planner for delivery. Counts come from the caller; the matrix only
+ * assigns responsibility, source image, module and layout to each slot. `rolePlan`
+ * stays the fallback when no matrix is supplied.
+ */
+function matrixPlan(input: {
+  productId: string
+  profile: CategoryProfile
+  strategy: SalesStrategy
+  identity: PlannedAssetIdentity
+  sources: ReadonlyArray<{ id: string; width: number; height: number }>
+  config: AssetMatrixConfig
+  platform: PlatformProfile
+  seed?: number | undefined
+}): AssetSpec[] {
+  if (input.config.sellingPoint > input.strategy.sellingPointCandidates.length) {
+    throw new Error('Selling-point slots exceed the generated selling-point candidates')
+  }
+  const matrix = planAssetMatrix({
+    config: input.config,
+    sources: input.sources,
+    platform: input.platform,
+    ...(input.seed === undefined ? {} : { seed: input.seed }),
+  })
+  const confirmedKeys = [...new Set(input.strategy.factsUsed.map((fact) => fact.key))]
+  const requiredFacts = confirmedKeys.length > 0 ? confirmedKeys : ['image.width', 'image.height']
+  const mainSize = platformSize(input.platform, input.platform.mainRatios[0] ?? '1:1', 'high')
+  return matrix.slots.map((slot, index) => {
+    const kind: 'main' | 'detail' = slot.category === 'white-background' || slot.category === 'selling-point' ? 'main' : 'detail'
+    const whiteEdge = input.platform.whiteBackgroundSize ?? 800
+    const width = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.width : 1440
+    const height = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.height : 1920
+    const sceneVariant: SceneVariant | undefined = slot.assetRole === 'white-background'
+      ? undefined
+      : getSceneVariantForRole(slot.assetRole) ?? getSceneVariantForRole(kind === 'detail' ? 'detail-facts' : 'main-square')
+    const slotId = kind + '-' + String(slot.index).padStart(2, '0') + '-' + slot.assetRole
+    const item = plannedImageSchema.parse({
+      id: assetId(input.productId, slotId), slotId, sequence: slot.index,
+      kind, role: slot.assetRole, salesTask: slot.rationale, width, height, sourceImageId: slot.sourceImageId,
+      requiredFacts, directionId: input.identity.directionId, styleDirectionId: input.identity.styleId,
+      moduleId: slot.moduleId, layoutId: slot.layoutId, priority: index,
+      ...(sceneVariant ? { sceneVariant } : {}),
+    })
+    assertPlatformImageFits(input.platform, item)
+    return item
   })
 }
 
@@ -262,12 +320,20 @@ function baseChecks(input: {
 export interface BuildAgentDeliveryInput {
   readonly createdAt: string
   readonly groups: ReadonlyArray<{ readonly productId: string; readonly sourceImageIds: readonly string[]; readonly primaryImageId: string }>
-  readonly sourceImages: ReadonlyArray<{ readonly id: string; readonly path: string; readonly hash: string }>
+  readonly sourceImages: ReadonlyArray<{ readonly id: string; readonly path: string; readonly hash: string; readonly width?: number | undefined; readonly height?: number | undefined }>
   readonly productAnalyses: readonly ProductFacts[]
   readonly categoryProfile: CategoryProfile
   readonly selectedDirections: Readonly<Record<string, { readonly candidateId?: string | undefined }>>
   readonly skuPlans?: Readonly<Record<string, SkuPlan>> | undefined
   readonly productInputs?: readonly AgentDeliveryProductInput[]
+  /** Explicit user style choice. Wins over the selected direction's style. */
+  readonly preferredStyleId?: string | undefined
+  /** Per-product direction candidates, used to resolve direction and style identity. */
+  readonly directionCandidates?: Readonly<Record<string, readonly DirectionCandidate[]>> | undefined
+  /** When supplied, the asset matrix plans slots; otherwise `rolePlan` remains the fallback. */
+  readonly assetMatrix?: AssetMatrixConfig | undefined
+  readonly platform?: PlatformProfile | undefined
+  readonly seed?: number | undefined
 }
 
 export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): AgentDeliveryContract {
@@ -280,6 +346,13 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
     const analysis = input.productAnalyses.find((item) => item.productId === group.productId)
     const directionId = input.selectedDirections[group.productId]?.candidateId
     if (!analysis || !directionId) throw new Error('Every delivery product requires analysis and a selected direction: ' + group.productId)
+    // The selected ticket id is not a direction id: resolve the candidate to the
+    // semantic direction and to the style it draws from. An explicit user style wins.
+    const selectedCandidate = input.directionCandidates?.[group.productId]?.find((candidate) => candidate.id === directionId)
+    const identity: PlannedAssetIdentity = {
+      directionId: selectedCandidate?.directionId ?? directionId,
+      styleId: resolveStyle(input.preferredStyleId ?? selectedCandidate?.styleId, { categoryId: input.categoryProfile.categoryId }).id,
+    }
     const suppliedInput = inputs.get(group.productId)
     const productInput = suppliedInput ? { ...suppliedInput, selectedSellingPointCandidateIds: suppliedInput.selectedSellingPointCandidateIds ?? [] } : { productId: group.productId, selectedSellingPointCandidateIds: [] }
     const userFacts = productInput.userFacts ?? []
@@ -327,7 +400,21 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
     const strategy = buildSalesStrategy(mergedAnalysis, input.categoryProfile)
     const candidates = buildAttributeCandidates({ categoryProfile: input.categoryProfile, productFacts: mergedAnalysis })
     const attributes = confirmAttributes(candidates, productInput.attributeDecisions ?? [])
-    const items = rolePlan(group.productId, group.primaryImageId, input.categoryProfile, strategy, directionId)
+    let items: AssetSpec[]
+    if (input.assetMatrix) {
+      if (!input.platform) throw new Error('Asset matrix planning requires an explicit platform profile')
+      const matrixSources = groupImages.map((image) => {
+        if (!image || !image.width || !image.height) throw new Error('Asset matrix requires verified source dimensions: ' + group.productId)
+        return { id: image.id, width: image.width, height: image.height }
+      })
+      items = matrixPlan({
+        productId: group.productId, profile: input.categoryProfile, strategy, identity,
+        sources: matrixSources, config: input.assetMatrix, platform: input.platform,
+        ...(input.seed === undefined ? {} : { seed: input.seed }),
+      })
+    } else {
+      items = rolePlan(group.productId, group.primaryImageId, input.categoryProfile, strategy, identity)
+    }
     const checks = baseChecks({
       profile: input.categoryProfile, strategy, selectedTitleCandidateId: productInput.selectedTitleCandidateId,
       attributes, skus, classifications, logistics: productInput.logistics,

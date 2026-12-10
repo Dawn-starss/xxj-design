@@ -50,6 +50,15 @@ type SceneVariantContract = {
 
 type SceneAssetSpec = import('../core/types.ts').AssetSpec & { sceneVariant?: SceneVariantContract | undefined }
 
+/**
+ * Safety suffix appended to every scene prompt. The positive text may be authored
+ * locally or by AI, so this constraint must never depend on either.
+ */
+const SCENE_BACKGROUND_SAFETY_POSITIVE = [
+  'Bright high-key airy background only; keep the protected product placeholder bright.',
+  'Do not render any text, letters, numbers, logo, watermark, price, plant, branch, leaf, feather, stone, pedestal, vase, bouquet, dried flowers, decorative object or extra object.',
+].join(' ')
+
 function object(value: unknown): JsonObject | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as JsonObject
@@ -428,14 +437,17 @@ export class ComfyProvider implements ImageProvider {
         image = await this.uploadImage(sourcePath, context.signal)
       }
 
-      // The scene model must not render copy: all headline/subline pixels are added locally below.
+      // Scene mode previously rebuilt the positive prompt from the briefs, which
+      // discarded any AI-authored positivePrompt. The prompt is now the source of
+      // truth; only the background-only safety suffix is appended.
+      const scenePositive = parsed.prompt.positivePrompt
+        .replace(/；用户文案：[^。]*/g, '')
+        .replace(/；副文案：[^。]*/g, '')
+        .trim()
       const positive = sceneVariant ? [
-        parsed.prompt.sceneBrief,
-        parsed.prompt.lightingBrief,
-        parsed.prompt.compositionBrief,
-        'Bright high-key airy background only; keep the protected product placeholder bright. Do not render plants, branches, leaves, feathers, stones, pedestals, vases, bouquets, dried flowers, decorative objects or extra objects.',
-        'Do not render any text, letters, numbers, logo, watermark, price, plant, branch, leaf, feather, stone, pedestal, vase, bouquet, dried flowers, decorative object or extra object.',
-      ].join(' ') : [
+        scenePositive,
+        SCENE_BACKGROUND_SAFETY_POSITIVE,
+      ].filter(Boolean).join(' ') : [
         parsed.prompt.positivePrompt.replace(/；用户文案：[^。]*/g, '').replace(/；副文案：[^。]*/g, ''),
         ...parsed.prompt.subjectLocks,
         'Do not render any text, letters, numbers, logo, watermark or price.',

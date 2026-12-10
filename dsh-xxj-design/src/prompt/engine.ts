@@ -10,7 +10,11 @@ import type {
   PromptBuildOptions, PromptBuildResult,
 } from './types.ts'
 
-export const PROMPT_VERSION = 'prompt-v4'
+/**
+ * v5: the selected direction now participates in prompt construction and hashing,
+ * and scene prompts keep the AI-authored positive text. v4 audits stay readable.
+ */
+export const PROMPT_VERSION = 'prompt-v5'
 export const ADAPTER_FALLBACK_FLAG = 'AI 适配器未配置，使用本地规则模板，提示词表达待确认'
 const AI_REJECTED_FLAG = 'AI 输出未通过 Schema 或事实校验，已回退本地规则模板'
 

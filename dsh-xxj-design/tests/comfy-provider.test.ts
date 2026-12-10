@@ -497,6 +497,39 @@ test('ComfyProvider serializes concurrent generation for the same resolved asset
   }
 })
 
+test('ComfyProvider keeps the AI-authored positive prompt in scene mode and appends safety constraints', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-scene-ai-positive-'))
+  try {
+    const { sourcePath, sourceMask, generated } = await sceneFixture(directory)
+    const marker = 'AI_AUTHORED_SOFT_AMBER_BACKDROP'
+    let positiveText = ''
+    const base = sceneFetch(sourceMask, generated)
+    const fetchImpl = (async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/prompt') {
+        const nodes = (JSON.parse(String(init?.body)) as {
+          prompt: Record<string, { class_type?: string; inputs?: Record<string, unknown> }>
+        }).prompt
+        // The mask prompt uses node 2 for RMBG; the scene prompt uses node 2 for
+        // the positive text encoder, per the workflow bindings.
+        if (nodes['2']?.class_type !== 'RMBG') {
+          positiveText = String((nodes['2']?.inputs as { text?: unknown } | undefined)?.text ?? '')
+        }
+      }
+      return base.fetchImpl(input, init)
+    }) as typeof fetch
+    const provider = new ComfyProvider({ outputDir: directory, sceneWorkflowPath, fetchImpl, pollIntervalMs: 1 })
+    const value = sceneRequest(sourcePath)
+    value.prompt.positivePrompt = marker + ' warm amber paper backdrop, soft window light'
+    await provider.generate(value, {})
+    assert.match(positiveText, new RegExp(marker), 'the AI-authored positive prompt must reach the scene workflow')
+    assert.match(positiveText, /Bright high-key airy background only/, 'background-only safety constraint must still apply')
+    assert.match(positiveText, /Do not render any text/, 'no-text safety constraint must still apply')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('ComfyProvider keeps later same-asset work queued when a waiter aborts', { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-asset-abort-queue-'))
   let firstPromise: ReturnType<ComfyProvider['generate']> | undefined

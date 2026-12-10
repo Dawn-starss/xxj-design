@@ -42,11 +42,21 @@ test('buildPromptRequest carries role, confirmed facts and style guidance', () =
     },
     categoryProfile: { categoryId: 'accessory' },
     styleDirection: { id: 'warm-editorial', direction: '暖调编辑陈列风' },
+    direction: {
+      directionId: 'warm-editorial',
+      name: '暖调编辑陈列风',
+      composition: '非对称留白，商品完整置于稳定基座',
+      lighting: '柔和暖色侧光',
+      backgroundGuidance: '暖色渐变摄影台',
+      positiveHint: '保持商品轮廓与材质',
+    },
   })
   assert.match(request, /资产角色：main-square/)
   assert.match(request, /约 6 cm/)
   assert.match(request, /布面与金属配件/)
   assert.match(request, /warm-editorial/)
+  assert.match(request, /创作方向：warm-editorial/)
+  assert.match(request, /非对称留白/)
   assert.match(request, /只输出 JSON/)
 })
 

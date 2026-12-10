@@ -18,7 +18,7 @@ export function buildLocalPrompt(input: PromptBuildInput): { prompt: StructuredP
   const asset = { ...input.assetSpec }
   if (input.userCopy?.headline) asset.headline = input.userCopy.headline
   if (input.userCopy?.subline) asset.subline = input.userCopy.subline
-  const baseline = buildStructuredPrompt(asset, input.productFacts, input.categoryProfile)
+  const baseline = buildStructuredPrompt(asset, input.productFacts, input.categoryProfile, input.direction)
   const flags = unique([...baseline.uncertaintyFlags, ...input.productFacts.uncertainties])
   const hints = [...baseline.controlHints]
   const { capabilities } = input.provider

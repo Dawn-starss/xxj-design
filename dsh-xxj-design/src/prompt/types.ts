@@ -3,11 +3,30 @@ import type {
   PromptRunRecord, ReviewIssue, StructuredPrompt,
 } from '../core/types.ts'
 
+/** Direction context derived from the selected direction candidate. */
+export interface DirectionPromptContext {
+  readonly directionId: string
+  readonly palette: readonly string[]
+  readonly composition: string
+  readonly lighting: string
+  readonly backgroundGuidance: string
+  readonly positiveHint?: string | undefined
+  readonly negativeHint?: string | undefined
+  /** Human-readable direction name, used for AI guidance and audit. */
+  readonly name?: string | undefined
+  /** Why this direction was chosen; descriptive only, never a fact source. */
+  readonly rationale?: string | undefined
+  /** Style profile this direction draws from. */
+  readonly styleId?: string | undefined
+}
+
 /** All factual and execution inputs for section 8.1. Adapters never receive live clients. */
 export interface PromptBuildInput {
   productFacts: ProductFacts
   categoryProfile: CategoryProfile
   assetSpec: AssetSpec
+  /** Selected direction; when present it drives scene/lighting/composition briefs. */
+  direction?: DirectionPromptContext | undefined
   styleDirection?: { id: string; direction: string; positiveHint?: string } | undefined
   userCopy?: { headline?: string; subline?: string } | undefined
   experience?: { summary?: string; rules?: string[]; sampleIds?: string[] } | undefined

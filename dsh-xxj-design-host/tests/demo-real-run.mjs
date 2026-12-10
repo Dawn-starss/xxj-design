@@ -116,6 +116,7 @@ try {
 
   const requirements = {
     platform: 'taobao',
+    preferredStyleId: 'bright-commerce',
     audience: '成人通用',
     brandTone: '干净可信',
     scenes: ['商品主图', '细节展示'],
@@ -190,6 +191,18 @@ try {
     }],
   })
   revision = revisionOf(planned, revision)
+
+  // D7: the delivery must keep direction and style separate, and the explicit user
+  // style must win over the style derived from the selected direction.
+  const plannedState = await store.load(taskId)
+  const selectedCandidate = plannedState.directionCandidates[productId].find((item) => item.id === decision.candidateId)
+  assert.ok(selectedCandidate, 'selected direction candidate must exist in task state')
+  const plannedItems = plannedState.delivery.products[0].imagePlan.items
+  assert.ok(plannedItems.length > 0, 'delivery plan must contain planned assets')
+  for (const item of plannedItems) {
+    assert.equal(item.directionId, selectedCandidate.directionId, 'asset direction must match the selected direction: ' + item.id)
+    assert.equal(item.styleDirectionId, 'bright-commerce', 'explicit user style must override the direction style: ' + item.id)
+  }
 
   const started = await call('start_agent_production', { taskId, expectedRevision: revision })
   revision = revisionOf(started, revision)

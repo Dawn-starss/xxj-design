@@ -69,9 +69,9 @@ function request(sourcePath: string, spec: AssetSpec): GenerationRequest {
     assetSpec: spec,
     sourceImages: [sourcePath],
     prompt: {
-      positivePrompt: 'LEGACY_POSITIVE_SHOULD_NOT_APPEAR；保留商品',
+      positivePrompt: 'SCENE_POSITIVE_SOURCE_MARKER soft beige backdrop with window light',
       negativePrompt: '低清晰度',
-      subjectLocks: ['LEGACY_SUBJECT_LOCK_SHOULD_NOT_APPEAR'],
+      subjectLocks: ['SCENE_SUBJECT_LOCK_SHOULD_NOT_APPEAR'],
       sceneBrief: 'Bright warm beige linen tabletop and soft wall',
       lightingBrief: 'Soft window light from the left',
       compositionBrief: 'Centered with negative space',
@@ -385,7 +385,7 @@ test('compositeProductLayer restores every opaque product pixel exactly when rel
   }
 })
 
-test('ComfyProvider scene branch uploads canvas and mask, inpaints background, and recomposes the product', async () => {
+test('ComfyProvider scene branch uploads canvas and mask, keeps the supplied positive prompt, inpaints background, and recomposes the product', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-scene-provider-'))
   try {
     const sourcePath = await productFixture(directory)
@@ -440,8 +440,10 @@ test('ComfyProvider scene branch uploads canvas and mask, inpaints background, a
     assert.equal(nodes['1']!.inputs.image, 'scene/canvas.png')
     assert.equal(nodes['10']!.inputs.image, 'scene/mask.png')
     assert.equal(nodes['5']!.inputs.denoise, 0.8)
-    assert.match(String(nodes['2']!.inputs.text), /Bright warm beige linen tabletop/)
-    assert.doesNotMatch(String(nodes['2']!.inputs.text), /LEGACY_POSITIVE_SHOULD_NOT_APPEAR|LEGACY_SUBJECT_LOCK_SHOULD_NOT_APPEAR|本地标题/)
+    const positiveText = String(nodes['2']!.inputs.text)
+    assert.match(positiveText, /SCENE_POSITIVE_SOURCE_MARKER/, 'the supplied positive prompt must reach the scene workflow')
+    assert.match(positiveText, /Bright high-key airy background only/, 'background-only safety suffix must still apply')
+    assert.doesNotMatch(positiveText, /Bright warm beige linen tabletop|SCENE_SUBJECT_LOCK_SHOULD_NOT_APPEAR|本地标题/, 'brief-only text and subject locks must not replace the positive prompt')
     assert.match(String(nodes['3']!.inputs.text), /duplicate product|altered product|text/)
     assert.doesNotMatch(String(nodes['2']!.inputs.text) + ' ' + String(nodes['3']!.inputs.text), /[\u3400-\u9fff]/)
     assert.equal(result.workflowId, 'product-scene-variants-v2')

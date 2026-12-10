@@ -207,6 +207,9 @@ export const assetSpecSchema = z.object({
   subline: nonEmptyString.optional(),
   requiredFacts: stringList,
   styleDirectionId: nonEmptyString.optional(),
+  directionId: nonEmptyString.optional(),
+  moduleId: nonEmptyString.optional(),
+  layoutId: nonEmptyString.optional(),
   sceneVariant: sceneVariantSchema.optional(),
   priority: nonNegativeInt,
 }).strict()

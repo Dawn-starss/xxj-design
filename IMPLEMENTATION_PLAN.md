@@ -42,7 +42,7 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归：核心 typecheck/build 通过；核心全量 **583/583**（含新增契约、合成与标题回归）；Host 全量 **212/212**。
+- 当前回归：核心 typecheck/build 通过；核心全量 **589/589**（含新增契约、合成与标题回归）；Host 全量 **212/212**。
 
 尚未完成：
 
@@ -478,7 +478,7 @@ Facts + SKU + Platform
 
 用户已就 9 项事项作出决策，本节为可执行版本。**执行顺序：先修断裂，再 AI 化。**
 
-### 8.0 核对时发现的两个真实缺陷（必须先修）
+### 8.0 核对时发现的两个真实缺陷（必须先修，已修 2026-12-10）
 
 **缺陷 A：AI 写的 `positivePrompt` 在 scene 工作流下不生效。**
 
@@ -500,7 +500,7 @@ const positive = sceneVariant ? [
 
 `AssetSpec.styleDirectionId` 存的是方向 ID，且 `buildPrompt` 调用时未传 `direction`。选中方向只用于资产标记，不影响生成。
 
-### 8.1 D7：修复断裂（第一优先级）
+### 8.1 D7：修复断裂（第一优先级，已完成 2026-12-10）
 
 | 改动 | 位置 | 说明 |
 | --- | --- | --- |
@@ -512,6 +512,16 @@ const positive = sceneVariant ? [
 | 资产矩阵接入交付 | `src/agent/delivery.ts` | 矩阵作为槽位来源，`rolePlan` 保留为 fallback |
 
 验收：同一商品改风格或改方向后，提示词哈希必须变化；资产 evidence 能追溯到 `styleId` 与 `directionId`。
+
+**落地记录（2026-12-10）**
+
+- `PromptBuildInput` 新增可选 `direction`（方向上下文），`buildLocalPrompt` 透传给 `buildStructuredPrompt`；`hashPromptInput` 因此包含方向；`PROMPT_VERSION` 升至 `prompt-v5`
+- `assetSpecSchema` 新增可选 `directionId` / `moduleId` / `layoutId`；交付条目由 `selectedDirections` 的候选 ticket 解析出语义方向与真实风格
+- `plan_agent_delivery` 新增可选 `assetMatrix` / `platform` / `seed`；未传矩阵时 `rolePlan` 保持原行为
+- 生产链按 `spec.directionId` 从任务状态解析完整方向并传给 `buildPrompt`；风格按 `getStyle(styleDirectionId)` 解析
+- scene 分支改为使用 `positivePrompt` + 固定背景安全后缀，不再用 brief 重建正向词
+- 长图编排优先使用交付条目的 `moduleId` / `layoutId`，旧交付无字段时回退角色推导
+- 回归：`tests/delivery-wiring.test.ts` 5 项；`tests/comfy-provider.test.ts` 新增 scene AI 正向词 1 项；Host `prompt-adapter` 增加方向断言
 
 ### 8.1.5 AI 优先原则（AI-first，不可动摇）
 
@@ -1010,11 +1020,11 @@ interface RecipeObservation {
 
 ## 9. 立即下一步
 
-批次 0～5 的代码与契约已落地，真实全链已跑通（核心 583/583、Host 212/212）。
+批次 0～5 的代码与契约已落地；2026-12-09 真实全链已跑通（核心 589/589、Host 212/212）。2026-12-10 的 D7 真实冒烟因 ComfyUI 服务挂起阻塞（方向样张第 3 张轮询超时，`/interrupt` 无效），待重启后重跑，不得用 12-09 旧证据替代 D7 验收。
 
 按 2026-12-10 决策，下一步严格按以下顺序推进：
 
-**第 1 步｜修复断裂（D7）**
+**第 1 步｜修复断裂（D7，已完成 2026-12-10）**
 
 1. `userRequirementsSchema` 增加可选 `preferredStyleId`
 2. `DirectionCandidate` 增加 `styleId` / `styleVersion`
@@ -1023,6 +1033,8 @@ interface RecipeObservation {
 5. Host 生产链读取方向与风格并传给 `buildPrompt`
 6. 资产矩阵接入交付槽位
 7. 同时修复 §8.0 的两个缺陷（scene 分支丢弃 AI 正向提示词、方向从未进入提示词）
+
+**验证（2026-12-10）**：核心 589/589、Host 212/212、preset 4/4；新增 `tests/delivery-wiring.test.ts` 5 项与 scene AI 正向词 1 项。真实 ComfyUI 冒烟未完成，阻塞原因见 §9 开头。
 
 **第 1.5 步｜只写不读观测层（可与后续并行）**
 

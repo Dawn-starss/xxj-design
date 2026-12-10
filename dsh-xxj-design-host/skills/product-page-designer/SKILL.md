@@ -21,7 +21,7 @@ description: 在 DSH 中根据商品图、用户需求和已确认事实自主�
 ## 工作步骤
 
 1. **读取现场**：检查当前任务状态、源图哈希、已有产物、失败证据和未提交修改。不要依赖记忆中的旧状态。
-2. **理解需求**：提取目标平台、目标人群、品牌调性、使用场景、价格带、素材用途、明确限制与授权范围。缺失但可安全推断的项先标注假设。
+2. **理解需求**：提取目标平台、目标人群、品牌调性、使用场景、价格带、素材用途、明确限制与授权范围。缺失但可安全推断的项先标注假设。用户明确指定风格时，把风格 ID 写入 `preferredStyleId`；可用 ID 为 `sharp-clean-editorial`、`warm-editorial`、`soft-lifestyle`、`luxury-minimal`、`bright-commerce`，不得编造，未知 ID 会让交付失败关闭。用户风格优先于方向派生风格。
 3. **理解商品**：原生 Session 模式下先调用 `get_agent_source_images` 查看已验证源图，并读取返回文本中的 `sourceImageIds`；候选中的 grouping 与每条 `source:<imageId>` 证据必须使用这些真实 ID，不得替换成自定义名称。再识别商品类型、数量、颜色、材质线索、结构、配件、包装和 SKU 关系；把 observations、facts、grouping、conflicts、questions 作为 candidate 提交给 `analyze_agent_products`。dsh-llm 模式直接调用分析工具。不要伪造 `source:<imageId>` 证据，也不要自行填写 requirements、源图哈希、答案 revision 或模型字段。
 
    `analyze_agent_products` 的 `candidate` 是严格对象，不是产品数组。必须提供全部五个顶层数组：`observations`、`facts`、`grouping`、`conflicts`、`questions`。`observations` 每个商品组一项，必填 `productId`、`productType`、`quantity`、`colors`、`materialClues`、`structuralFeatures`、`accessories`、`packaging`、`skuRelations`、`observations`、`uncertainties`；其中 `observations` 是 `{text,evidenceRefs}` 对象数组，不是字符串数组。`grouping` 每项必填 `productId`、`sourceImageIds`、`primaryImageId`。不要添加 `products`、`evidence`、`source` 或其他字段。无法确认的敏感事实不要写进 `facts`，放入 `uncertainties`。`source:"user"` 的事实只能来自已提交答案，`evidenceRefs` 必须包含 `answer:<questionId>`，且 `value` 必须与答案原文完全一致；没有已提交答案时不得写用户事实。
@@ -48,9 +48,9 @@ description: 在 DSH 中根据商品图、用户需求和已确认事实自主�
    }
    ```
 4. **一次性提问**：仅对无法安全推断的阻断项提问。`analyze_agent_products` 返回 `blockingQuestions` 后，调用 `ask_agent_user_once` 并等待 `userAnswers`；不要调用通用 `ask_user_question` 代替。随后调用 `submit_agent_user_answers`，再执行一次不带 candidate 的 `analyze_agent_products` 登记重分析，最后以新 revision 提交包含答案事实的 candidate。
-5. **制定策略**：根据销售任务决定素材角色、数量、尺寸、信息优先级和叙事顺序，不机械套用固定张数。
+5. **制定策略**：根据销售任务决定素材角色、数量、尺寸、信息优先级和叙事顺序，不机械套用固定张数。用户或 AI 已确定主图/详情图构成时，在 `plan_agent_delivery` 传入 `assetMatrix`（白底/卖点/场景/其他槽位数）与 `platform`，由矩阵分配模块与版式；未指定时省略 `assetMatrix`，保留既有角色规划。
 6. **探索方向**：提出与商品和需求相匹配的方向，使用真实样张验证。固定方向卡只能作为保守起点，不能替代 AI 判断。
-7. **生成提示词**：将商品事实、用户需求和方向翻译成结构化提示词。AI 输出必须经过 Schema、事实锁、禁止声明和 Provider 能力校验。
+7. **生成提示词**：将商品事实、用户需求和方向翻译成结构化提示词。选中的方向与用户指定风格必须进入提示词；场景模式保留 AI 撰写的正向提示词，本地只追加“仅背景、无文字、无道具”的安全约束。AI 输出必须经过 Schema、事实锁、禁止声明和 Provider 能力校验。
 8. **适配工作流**：当前仅支持已登记的固定工作流；白名单参数适配、`/object_info` 校验和版本绑定尚未实现。不得直接执行任意生成节点图，也不得声称已完成自适应工作流。
 9. **生产与审查**：按计划生产，检查商品保真、需求匹配、平台可读性、文字正确性、规格一致性和视觉质量。失败时保留证据并进入受控修订。
 10. **交付与学习**：输出完整文件夹、路径、内容摘要、未决项和下一步；学习事件必须幂等、带证据，并在后续任务中实际影响规划。

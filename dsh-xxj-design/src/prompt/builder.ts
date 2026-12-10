@@ -1,6 +1,7 @@
 import { structuredPromptSchema } from '../core/schemas.ts'
 import { isConfirmedFact } from '../core/facts.ts'
 import type { AssetSpec, CategoryProfile, ProductFacts, StructuredPrompt } from '../core/types.ts'
+import type { DirectionPromptContext } from './types.ts'
 
 function unique(values: string[]): string[] {
   return [...new Set(values.filter((value) => value.trim().length > 0))]
@@ -12,16 +13,6 @@ function sceneForRole(role: string): string {
   if (role === 'detail-story') return '编辑式详情首屏，上方标题区、中部原图展示、下方仅呈现已确认事实'
   if (role === 'selling-point') return '单卖点主图，商品完整可见，仅使用用户确认的文案'
   return '干净浅色摄影台与柔和阴影，商品完整可见，上方保留标题安全区'
-}
-
-export interface DirectionPromptContext {
-  readonly directionId: string
-  readonly palette: readonly string[]
-  readonly composition: string
-  readonly lighting: string
-  readonly backgroundGuidance: string
-  readonly positiveHint?: string | undefined
-  readonly negativeHint?: string | undefined
 }
 
 export function buildStructuredPrompt(assetSpec: AssetSpec, facts: ProductFacts, profile: CategoryProfile, direction?: DirectionPromptContext): StructuredPrompt {

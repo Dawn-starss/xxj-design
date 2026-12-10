@@ -462,6 +462,8 @@ const directionCandidateSchema = z.object({
   imageGeneration: z.literal('not-performed'),
   positiveHint: z.string().optional(),
   negativeHint: z.string().optional(),
+  styleId: z.string().min(1).optional(),
+  styleVersion: z.number().int().positive().optional(),
 }).passthrough()
 
 function totalScore(scores: DirectionScores): number {
