@@ -18,6 +18,7 @@
     "index.js",
     "host.js",
     "prompt-adapter.js",
+    "polish-review.js",
     "direction-planning.js",
     "copy-planning.js",
     "module-planning.js",

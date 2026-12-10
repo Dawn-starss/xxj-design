@@ -86,7 +86,7 @@ function detectImageType(data) {
   return IMAGE_SIGNATURES.find((signature) => signature.matches(data))?.mediaType
 }
 
-async function readVerifiedImage(image) {
+export async function readVerifiedImage(image) {
   if (!image || typeof image.id !== 'string' || !image.id.trim() || typeof image.path !== 'string' || !image.path
     || typeof image.hash !== 'string' || !SHA256.test(image.hash)) {
     throw adapterError('INVALID_INPUT', 'Vision image metadata is invalid')
