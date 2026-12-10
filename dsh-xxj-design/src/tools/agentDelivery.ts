@@ -1,11 +1,15 @@
 import { z } from 'zod'
 import {
   buildAgentDeliveryContract,
+  mergeDeliveryFacts,
   planAgentDeliveryInputSchema,
   summarizeAgentDelivery,
   type AgentDeliveryContract,
   type AgentDeliverySummary,
 } from '../agent/delivery.ts'
+import { planSalesCopy, type SalesCopyPlan } from '../strategy/salesStrategy.ts'
+import { planModuleOutline, type ModuleOutlineSlot } from '../strategy/modulePlanning.ts'
+import type { ProductFacts } from '../core/types.ts'
 import {
   getNextAgentTaskAction,
   transitionAgentTask,
@@ -37,6 +41,10 @@ export interface AgentDeliveryMutationInput {
   } | undefined
   readonly platform?: { readonly platform: string; readonly region?: string | undefined; readonly language?: string | undefined } | undefined
   readonly seed?: number | undefined
+  /** Raw AI copy plans injected by the host session-model adapter, keyed by productId. */
+  readonly copyPlans?: Readonly<Record<string, unknown>> | undefined
+  /** Raw AI module outlines injected by the host session-model adapter, keyed by productId. */
+  readonly modulePlans?: Readonly<Record<string, unknown>> | undefined
 }
 
 export interface AgentDeliveryToolResult {
@@ -46,6 +54,11 @@ export interface AgentDeliveryToolResult {
   readonly nextAction: ReturnType<typeof getNextAgentTaskAction>
   readonly delivery: AgentDeliveryContract
   readonly deliverySummary: AgentDeliverySummary
+  /** Per-product copy provenance: AI plan accepted or deterministic fallback with a reason. */
+  readonly copySources: Readonly<Record<string, { readonly source: 'ai' | 'fallback'; readonly fallbackReason?: string }>>
+  /** Per-product module-outline provenance; only present when an asset matrix was planned. */
+  readonly moduleSources?: Readonly<Record<string, { readonly source: 'ai' | 'fallback'; readonly fallbackReason?: string }>>
+  readonly warnings?: readonly string[]
 }
 
 const assetMatrixSchema = z.object({
@@ -69,6 +82,10 @@ const inputSchema = planAgentDeliveryInputSchema.extend({
   assetMatrix: assetMatrixSchema.optional(),
   platform: platformQuerySchema.optional(),
   seed: z.number().int().nonnegative().optional(),
+  /** Raw AI copy plans keyed by productId; validated by planSalesCopy before delivery is built. */
+  copyPlans: z.record(z.string(), z.unknown()).optional(),
+  /** Raw AI module outlines keyed by productId; validated by planModuleOutline before delivery is built. */
+  modulePlans: z.record(z.string(), z.unknown()).optional(),
 }).strict()
 
 function deepFreeze<T>(value: T): T {
@@ -94,6 +111,55 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
       if (state.delivery) throw new Error('A signed delivery plan is immutable')
       const now = options.now?.() ?? new Date().toISOString()
       const platform = parsed.platform ? resolvePlatformProfile(parsed.platform) : undefined
+      const productIds = new Set(parsed.products.map((product) => product.productId))
+      const unknownCopyPlanKeys = Object.keys(parsed.copyPlans ?? {}).filter((productId) => !productIds.has(productId))
+      if (unknownCopyPlanKeys.length > 0) throw new Error('AI copy plans reference unknown products: ' + unknownCopyPlanKeys.join(', '))
+      const unknownModulePlanKeys = Object.keys(parsed.modulePlans ?? {}).filter((productId) => !productIds.has(productId))
+      if (unknownModulePlanKeys.length > 0) throw new Error('AI module plans reference unknown products: ' + unknownModulePlanKeys.join(', '))
+      const copyPlans: Record<string, SalesCopyPlan> = {}
+      const copySources: Record<string, { source: 'ai' | 'fallback'; fallbackReason?: string }> = {}
+      const modulePlans: Record<string, readonly ModuleOutlineSlot[]> = {}
+      const moduleSources: Record<string, { source: 'ai' | 'fallback'; fallbackReason?: string }> = {}
+      const warnings: string[] = []
+      for (const productInput of parsed.products) {
+        const analysis = state.productAnalyses.find((item) => item.productId === productInput.productId)
+        if (!analysis) continue
+        const mergedFacts: ProductFacts = { ...analysis, facts: mergeDeliveryFacts(analysis.facts, productInput.userFacts ?? []) }
+        const rawPlan = parsed.copyPlans?.[productInput.productId]
+        const plannedCopy = planSalesCopy({
+          facts: mergedFacts,
+          profile: state.categoryProfile!,
+          ...(rawPlan === undefined ? {} : { plan: rawPlan }),
+        })
+        copyPlans[productInput.productId] = {
+          titleCandidates: plannedCopy.titleCandidates,
+          sellingPointCandidates: plannedCopy.sellingPointCandidates,
+        }
+        copySources[productInput.productId] = {
+          source: plannedCopy.source,
+          ...(plannedCopy.fallbackReason ? { fallbackReason: plannedCopy.fallbackReason } : {}),
+        }
+        if (rawPlan !== undefined && plannedCopy.source === 'fallback') {
+          warnings.push('AI sales copy plan was rejected for ' + productInput.productId + '; deterministic template used: ' + (plannedCopy.fallbackReason ?? 'unknown reason'))
+        }
+        if (parsed.assetMatrix && platform) {
+          const rawModulePlan = parsed.modulePlans?.[productInput.productId]
+          const plannedModules = planModuleOutline({
+            config: parsed.assetMatrix,
+            facts: mergedFacts,
+            profile: state.categoryProfile!,
+            ...(rawModulePlan === undefined ? {} : { plan: rawModulePlan }),
+          })
+          if (plannedModules.outline) modulePlans[productInput.productId] = plannedModules.outline
+          moduleSources[productInput.productId] = {
+            source: plannedModules.source,
+            ...(plannedModules.fallbackReason ? { fallbackReason: plannedModules.fallbackReason } : {}),
+          }
+          if (rawModulePlan !== undefined && plannedModules.source === 'fallback') {
+            warnings.push('AI module plan was rejected for ' + productInput.productId + '; deterministic matrix rotation used: ' + (plannedModules.fallbackReason ?? 'unknown reason'))
+          }
+        }
+      }
       const delivery = buildAgentDeliveryContract({
         createdAt: now,
         groups: state.groups,
@@ -103,6 +169,8 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
         selectedDirections: state.selectedDirections,
         skuPlans: state.skuPlans,
         productInputs: parsed.products,
+        copyPlans,
+        ...(Object.keys(modulePlans).length > 0 ? { modulePlans } : {}),
         ...(state.requirements?.preferredStyleId ? { preferredStyleId: state.requirements.preferredStyleId } : {}),
         directionCandidates: state.directionCandidates,
         ...(parsed.assetMatrix ? { assetMatrix: parsed.assetMatrix } : {}),
@@ -118,6 +186,9 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
         nextAction: getNextAgentTaskAction(planned),
         delivery: planned.delivery!,
         deliverySummary: summarizeAgentDelivery(planned.delivery)!,
+        copySources,
+        ...(Object.keys(moduleSources).length > 0 ? { moduleSources } : {}),
+        ...(warnings.length > 0 ? { warnings } : {}),
       })
     },
   }

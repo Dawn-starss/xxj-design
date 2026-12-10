@@ -25,9 +25,10 @@ import type {
 import { buildAttributeCandidates, confirmAttributes } from '../publish/attributes.ts'
 import { buildSkuClassifications, getSkuClassificationIssues } from '../publish/skuClassification.ts'
 import { skuMatrixSchema, validateSkuPlan, type SkuPlan } from '../publish/skuContract.ts'
-import { buildSalesStrategy, type SalesStrategy } from '../strategy/salesStrategy.ts'
+import { buildSalesStrategy, type SalesCopyPlan, type SalesStrategy } from '../strategy/salesStrategy.ts'
 import { getSceneVariantForRole } from '../strategy/scenePlan.ts'
 import { planAssetMatrix, type AssetMatrixConfig } from '../strategy/assetMatrix.ts'
+import type { ModuleOutlineSlot } from '../strategy/modulePlanning.ts'
 import { assertPlatformImageFits, platformSize, type PlatformProfile } from '../strategy/platformProfile.ts'
 import { resolveStyle } from '../strategy/styles.ts'
 import type { DirectionCandidate } from '../strategy/directionCandidates.ts'
@@ -235,6 +236,7 @@ function matrixPlan(input: {
   config: AssetMatrixConfig
   platform: PlatformProfile
   seed?: number | undefined
+  moduleOutline?: readonly ModuleOutlineSlot[] | undefined
 }): AssetSpec[] {
   if (input.config.sellingPoint > input.strategy.sellingPointCandidates.length) {
     throw new Error('Selling-point slots exceed the generated selling-point candidates')
@@ -244,6 +246,7 @@ function matrixPlan(input: {
     sources: input.sources,
     platform: input.platform,
     ...(input.seed === undefined ? {} : { seed: input.seed }),
+    ...(input.moduleOutline ? { moduleOutline: input.moduleOutline } : {}),
   })
   const confirmedKeys = [...new Set(input.strategy.factsUsed.map((fact) => fact.key))]
   const requiredFacts = confirmedKeys.length > 0 ? confirmedKeys : ['image.width', 'image.height']
@@ -269,7 +272,7 @@ function matrixPlan(input: {
   })
 }
 
-function mergeFacts(observed: readonly ProductFacts['facts'][number][], supplied: readonly ProductFacts['facts'][number][]): ProductFacts['facts'] {
+export function mergeDeliveryFacts(observed: readonly ProductFacts['facts'][number][], supplied: readonly ProductFacts['facts'][number][]): ProductFacts['facts'] {
   const values = new Map<string, ProductFacts['facts'][number]>()
   for (const fact of [...observed, ...supplied]) {
     const previous = values.get(fact.key)
@@ -334,6 +337,10 @@ export interface BuildAgentDeliveryInput {
   readonly assetMatrix?: AssetMatrixConfig | undefined
   readonly platform?: PlatformProfile | undefined
   readonly seed?: number | undefined
+  /** Per-product validated copy plans produced by `planSalesCopy`; absent products use the deterministic template. */
+  readonly copyPlans?: Readonly<Record<string, SalesCopyPlan>> | undefined
+  /** Per-product validated AI module outlines; absent products use the deterministic matrix rotation. */
+  readonly modulePlans?: Readonly<Record<string, readonly ModuleOutlineSlot[]>> | undefined
 }
 
 export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): AgentDeliveryContract {
@@ -356,7 +363,7 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
     const suppliedInput = inputs.get(group.productId)
     const productInput = suppliedInput ? { ...suppliedInput, selectedSellingPointCandidateIds: suppliedInput.selectedSellingPointCandidateIds ?? [] } : { productId: group.productId, selectedSellingPointCandidateIds: [] }
     const userFacts = productInput.userFacts ?? []
-    const facts = mergeFacts(analysis.facts, userFacts)
+    const facts = mergeDeliveryFacts(analysis.facts, userFacts)
     const groupImages = group.sourceImageIds.map((id) => input.sourceImages.find((image) => image.id === id))
     if (groupImages.some((image) => !image)) throw new Error('Delivery source image does not belong to product group: ' + group.productId)
     const skuPlan = input.skuPlans?.[group.productId]
@@ -397,7 +404,7 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
       })
     }
     const mergedAnalysis: ProductFacts = { ...analysis, facts, skuMetadata: skus }
-    const strategy = buildSalesStrategy(mergedAnalysis, input.categoryProfile)
+    const strategy = buildSalesStrategy(mergedAnalysis, input.categoryProfile, input.copyPlans?.[group.productId])
     const candidates = buildAttributeCandidates({ categoryProfile: input.categoryProfile, productFacts: mergedAnalysis })
     const attributes = confirmAttributes(candidates, productInput.attributeDecisions ?? [])
     let items: AssetSpec[]
@@ -411,6 +418,7 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
         productId: group.productId, profile: input.categoryProfile, strategy, identity,
         sources: matrixSources, config: input.assetMatrix, platform: input.platform,
         ...(input.seed === undefined ? {} : { seed: input.seed }),
+        ...(input.modulePlans?.[group.productId] ? { moduleOutline: input.modulePlans[group.productId] } : {}),
       })
     } else {
       items = rolePlan(group.productId, group.primaryImageId, input.categoryProfile, strategy, identity)

@@ -42,15 +42,13 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归：核心 typecheck/build 通过；核心全量 **593/593**（含新增契约、合成与标题回归）；Host 全量 **212/212**。
+- 当前回归（2026-12-10，D1 第 1 批）：核心 typecheck/build 通过；核心全量 **613/613**；Host 全量 **226/226**；preset 4/4；均 0 fail / 0 skip。
 
 尚未完成：
 
-- AI 动态方向接入生产链。
-- AI 自适应生图提示词（当前仍为固定规则拼装）。
+- AI 策划链（方向/文案/模块）的 DSH Desktop 真实模型实跑验证。
+- AI 直出完整 `PromptContract`（当前为 AI 描述字段 patch + 本地硬锁，硬约束不外推）。
 - 受控自适应 ComfyUI 工作流（当前 `workflowMode=adaptive` 只是配置项）。
-- 详情模块与资产矩阵规划。
-- 详情页长图合成器。
 - 正式本地预处理流水线。
 - cloud-only、互补型 mixed。
 - 最终全链 E2E、独立复审与后端冻结。
@@ -1071,6 +1069,15 @@ interface RecipeObservation {
 两种模式：`user-directed`（有商品图 + 满足 3 项以上）/ `ai-autonomous`（只有商品图或描述模糊）。两种都保留提问与全部门禁。
 
 **验收**：不同模糊描述必须产出不同的需求/风格/方向/文案；AI 不可用时可见 fallback 标记与原因。
+
+**第 2 步第 1 批（已完成 2026-12-10）**
+
+- 方向：`src/agent/directionPlanning.ts` 接收 AI 三候选，按风格注册表、禁用宣称、未确认事实与视觉差异校验；失败显式回退六卡池并带 `source` / `fallbackReason`。Host `direction-planning.js` 用当前会话模型注入 `directionPlan`。
+- 文案：`planSalesCopy` 接收 AI 4 标题 + 1–8 卖点，校验标题意图/平台字数、factKeys、事实 grounding、禁用与未确认值；`plan_agent_delivery` 逐商品返回 `copySources`。Host `copy-planning.js` 注入。
+- 模块：`planModuleOutline` 让 AI 决定 other 槽位模块与顺序，固定槽位、模块注册表与事实就绪度仍本地校验；`planAssetMatrix` 按已验 outline 落槽。Host `module-planning.js` 注入，工具返回 `moduleSources`。
+- 规则兜底：三个 planner 均返回 `source: 'fallback'` + `fallbackReason`；无适配器、非法输出或事实冲突不阻断交付。方向工具边界改为接收 `unknown` 注入计划，非法计划进入 planner 回退而不是提前抛错；交付工具超时提高到 600s，容纳文案与模块两次会话模型调用。
+- 边界说明：需求补全与风格选择继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，核心只做 schema 与事实门禁；提示词继续采用「AI 直出描述字段 + 本地硬锁」的 patch 机制，硬约束不外推给模型。
+- 验证：核心新增 `tests/direction-planning.test.ts` 7 项、`tests/copy-planning.test.ts` 6 项、`tests/module-planning.test.ts` 5 项，`tests/delivery-wiring.test.ts` +2；Host 新增三个适配器测试各 5 项；`tests/agent-e2e.test.ts` 覆盖 AI 文案全链。核心全量 **613/613**、Host 全量 **226/226**、preset **4/4**。
 
 **第 3 步｜事实锁分层（D2）**
 

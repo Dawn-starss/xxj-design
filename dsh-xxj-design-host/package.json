@@ -17,6 +17,10 @@
   "files": [
     "index.js",
     "host.js",
+    "prompt-adapter.js",
+    "direction-planning.js",
+    "copy-planning.js",
+    "module-planning.js",
     "vision-understanding.js",
     "native-attachment-intake.js",
     "native-session-tools.js",

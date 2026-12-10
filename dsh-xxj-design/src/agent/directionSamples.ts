@@ -56,6 +56,8 @@ export interface ProduceAgentDirectionSamplesOptions {
   readonly execution?: AgentDirectionExecutionSettings | (() => Promise<AgentDirectionExecutionSettings> | AgentDirectionExecutionSettings) | undefined
   readonly reviewer: AgentDirectionSampleReviewer
   readonly learningContext?: ReturnType<LearningStore['getAgentLearningContext']> | undefined
+  /** AI-planned candidates; the deterministic pool is used when absent. */
+  readonly candidates?: readonly DirectionCandidate[] | undefined
   readonly healthcheckTimeoutMs?: number | undefined
   readonly signal?: AbortSignal | undefined
   readonly now?: (() => string) | undefined
@@ -157,7 +159,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
   const analysis = state.productAnalyses.find((item) => item.productId === productId)
   const profile = state.categoryProfile
   if (!analysis || !profile) throw new Error('Direction sampling requires bound product analysis and category profile')
-  const baseCandidates = state.directionCandidates[productId] ?? buildDirectionCandidates(analysis, profile).candidates
+  const baseCandidates = [...(state.directionCandidates[productId] ?? options.candidates ?? buildDirectionCandidates(analysis, profile).candidates)]
   const preferredStyleDirectionId = options.learningContext?.preferredStyleDirectionId
   const learningSourceEventIds = options.learningContext?.sourceEventIds ?? []
   const candidates = state.directionCandidates[productId]

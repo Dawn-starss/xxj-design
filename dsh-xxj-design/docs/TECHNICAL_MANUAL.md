@@ -57,8 +57,8 @@
 
 | 维度 | 状态 | 当前证据 | 未覆盖边界 |
 | --- | --- | --- | --- |
-| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线与阶段 2 理解契约代码/离线完成 | 核心全量 593/593/0/0（含详情契约、长图合成、交付接线与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 直出提示词与自适应工作流 |
-| DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付与 schema 14 迁移 | 宿主全量 212/212/0/0（含会话模型提示词适配器、方向/风格接线与用户风格优先级）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；模型生成停止路径与真实 ComfyUI E2E |
+| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线、D1 AI 方向/文案/模块大纲与阶段 2 理解契约代码/离线完成 | 核心全量 613/613/0/0（含 D1 三个 planner、交付接线、详情契约、长图合成与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 策划链桌面实跑与自适应工作流 |
+| DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付、schema 14 迁移与三个会话模型策划适配器 | 宿主全量 226/226/0/0（含方向/文案/模块适配器、提示词适配器、方向/风格接线与用户风格优先级）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；AI 策划链桌面实跑、模型生成停止路径与真实 ComfyUI E2E |
 | 方向采样 | 已实现 | 健康检查、ProviderContext、超时 abort、发布锁与失败路径回归通过 | 当前版本真实 ComfyUI 全链 |
 | 生产与交付 | local 与现有 mixed 代码/离线已完成；互补型 mixed 与 cloud-only 待实现 | taskId/attempt 隔离、失败关闭、package 恢复、completed 幂等、publish-ready 门禁；完整目录含资产/来源/预览/证据 | 本地预处理流水线、cloud-only、互补型 mixed、真实 ComfyUI/云端 E2E |
 | Agent 自我学习 | 代码/离线已实现，真实宿主未验 | 新 Agent Outbox、applied 回执、weak/strong 分流、类目/商品隔离、包事件对账、恢复与 legacy v8 迁移回归通过 | 真实 ComfyUI/DSH 会话与生产验收 |
@@ -366,7 +366,7 @@ cloud-only 只表示**最终成品图由云端生成**，不代表整个流程�
 - 动态主图/详情图角色、数量、尺寸与比例；
 - 每个资产的语义方向 `directionId` 与真实风格 `styleDirectionId`（二者语义分离，候选 ticket id 不等于方向 id）；
 - 可选资产矩阵槽位：`moduleId` / `layoutId` / 源图与分配理由（传入 `assetMatrix` + `platform` 时）；
-- 标题候选与卖点；
+- 标题候选与卖点，以及 `copySource` / `copyFallbackReason`（AI 直出或规则兜底，便于证据复核）；
 - 已确认属性与拒绝决策；
 - SKU 分类与规格；
 - 物流与发布检查；
@@ -535,7 +535,7 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 | 3C 第一轮独立复审 | NO-GO：P0=4、P1=1、P2=3 |
 | 3C 第二轮独立复审 | P0=0；原 P1 已关闭；剩余 production warnings 持久化 P2 与少量 adopt 组合覆盖缺口 |
 | 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见 `docs/archive/2026-12-10-superseded/dsh-xxj-design-HANDOFF.md` 与历史 manifest |
-| 当前基线（2026-12-10） | 核心全量 593/593、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过；D7 真实冒烟通过（`.e2e/demo-2026-12-10-d7c`）。D7 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
+| 当前基线（2026-12-10，D1 第 1 批） | 核心全量 613/613、Host 226/226、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过；D7 真实冒烟通过（`.e2e/demo-2026-12-10-d7c`）。D1 方向/文案/模块策划链为代码与离线测试验证，DSH Desktop 真实模型实跑未验。D1 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
 
 历史 5 个 Windows 符号链接 skip 已改用 junction fallback 实际执行对应链接拒绝边界；当前核心与宿主全量均为 0 skip，不再把历史 skip 当作当前未覆盖状态。
 

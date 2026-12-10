@@ -17,6 +17,26 @@ const factDecisionSchema = z.object({
   reason: z.enum(['confirmed', 'low-confidence', 'inferred', 'requires-confirmation', 'forbidden-claim']),
 })
 
+const aiTitleSchema = z.object({
+  kind: z.enum(['search', 'conversion', 'differentiation', 'conservative']),
+  text: z.string().trim().min(1),
+}).strict()
+
+const aiSellingPointSchema = z.object({
+  kind: z.enum(['fact', 'detail', 'specification']),
+  headline: z.string().trim().min(1),
+  body: z.string().trim().min(1),
+  factKeys: z.array(z.string().trim().min(1)).min(1).max(4),
+}).strict()
+
+/** AI copy plan: four titles with the fixed intent kinds and one to eight fact-locked selling points. */
+export const aiSalesCopyPlanSchema = z.object({
+  titles: z.array(aiTitleSchema).length(4),
+  sellingPoints: z.array(aiSellingPointSchema).min(1).max(8),
+}).strict()
+
+export type AiSalesCopyPlan = z.infer<typeof aiSalesCopyPlanSchema>
+
 const titleCandidateSchema = z.object({
   id: z.string(),
   kind: z.enum(['search', 'conversion', 'differentiation', 'conservative']),
@@ -54,6 +74,9 @@ export const salesStrategySchema = z.object({
   sellingPointCandidates: z.array(sellingPointSchema),
   selectionRequired: z.literal(true),
   localOnly: z.literal(true),
+  /** Copy provenance; absent for strategies built directly from the deterministic template. */
+  copySource: z.enum(['ai', 'fallback']).optional(),
+  copyFallbackReason: z.string().optional(),
 })
 
 export type SalesStrategy = z.infer<typeof salesStrategySchema>
@@ -145,12 +168,22 @@ function joinTitle(parts: Array<string | undefined>, limit: number): string {
   return title
 }
 
-/**
- * Deterministic, local-only sales copy. Category dictionaries are vocabulary,
- * never product facts; inferred, low-confidence, pending and forbidden claims
- * are excluded from every candidate and surfaced as uncertainties.
- */
-export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile): SalesStrategy {
+export interface SalesCopyPlan {
+  readonly titleCandidates: TitleCandidate[]
+  readonly sellingPointCandidates: SellingPointCandidate[]
+  readonly source?: 'ai' | 'fallback'
+  readonly fallbackReason?: string
+}
+
+interface SalesFactsContext {
+  readonly confirmed: ProductFact[]
+  readonly decisions: Array<z.infer<typeof factDecisionSchema>>
+  readonly uncertainties: string[]
+  readonly productType: string
+  readonly limit: number
+}
+
+function resolveSalesFactsContext(facts: ProductFacts, profile: CategoryProfile): SalesFactsContext {
   const candidateFacts = canonicalFacts(facts.facts).filter((fact) => !isInternalFact(fact))
   const decisions = candidateFacts.map((fact) => decisionFor(fact, facts, profile))
   const confirmed = candidateFacts.filter((_, index) => decisions[index]?.accepted === true)
@@ -158,11 +191,16 @@ export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile
     ...facts.uncertainties,
     ...decisions.filter((decision) => !decision.accepted).map((decision) => decision.key + '：' + decision.value + '（' + decision.reason + '，未用于文案）'),
   ])
+  const productType = pickFact(confirmed, ['product_type', 'product_type_name', 'type', 'product_name', 'name', 'title', 'category'])?.value ?? categoryName(profile)
   if (!pickFact(confirmed, ['category', 'product_type', 'product_type_name', 'type', 'product_name', 'name', 'title'])) {
     uncertainties.push('商品类型未确认；标题使用中性占位名称，需人工确认后再发布。')
   }
+  return { confirmed, decisions, uncertainties, productType, limit: titleLimit(profile) }
+}
 
-  const productType = pickFact(confirmed, ['product_type', 'product_type_name', 'type', 'product_name', 'name', 'title', 'category'])?.value ?? categoryName(profile)
+/** Deterministic fallback copy; the only source when no AI plan is supplied or the plan is rejected. */
+export function buildDeterministicCopy(context: SalesFactsContext, productId: string): SalesCopyPlan {
+  const { confirmed, productType, limit } = context
   const brand = pickFact(confirmed, ['brand'])?.value
   const material = pickFact(confirmed, ['material'])?.value
   const color = pickFact(confirmed, ['color', 'colour'])?.value
@@ -170,7 +208,6 @@ export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile
   const size = pickFact(confirmed, ['size', 'dimensions'])?.value
   const craft = pickFact(confirmed, ['craft'])?.value
   const feature = pickFact(confirmed, ['feature', 'function'])?.value
-  const limit = titleLimit(profile)
 
   const titleSpecs: Array<{ kind: TitleCandidate['kind']; parts: Array<string | undefined>; factKeys: string[] }> = [
     { kind: 'search', parts: [productType, brand, material, color], factKeys: ['product_type', 'brand', 'material', 'color'] },
@@ -181,7 +218,7 @@ export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile
   const titleCandidates = titleSpecs.map((spec) => {
     const text = joinTitle(spec.parts, limit)
     return titleCandidateSchema.parse({
-      id: stableId('title', { productId: facts.productId, kind: spec.kind, text }),
+      id: stableId('title', { productId, kind: spec.kind, text }),
       kind: spec.kind,
       text,
       characterCount: [...text].length,
@@ -196,14 +233,120 @@ export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile
     .sort((a, b) => (pointOrder.get(a.key.toLowerCase()) ?? 99) - (pointOrder.get(b.key.toLowerCase()) ?? 99) || a.key.localeCompare(b.key))
     .slice(0, 8)
   const sellingPointCandidates = pointFacts.map((fact, index) => sellingPointSchema.parse({
-    id: stableId('selling_point', { productId: facts.productId, factKey: fact.key, value: fact.value }),
+    id: stableId('selling_point', { productId, factKey: fact.key, value: fact.value }),
     kind: ['size', 'dimensions', 'weight', 'length', 'width', 'height', 'included', 'accessories'].includes(fact.key.toLowerCase()) ? 'specification' : index === 0 ? 'fact' : 'detail',
     headline: factLabel(fact),
     body: factLabel(fact) + '：' + fact.value,
     factKeys: [fact.key],
     requiresUserSelection: true,
   }))
+  return { titleCandidates, sellingPointCandidates }
+}
 
+function titleFactKeys(text: string, confirmed: ProductFact[]): string[] {
+  return unique(confirmed.filter((fact) => text.includes(fact.value)).map((fact) => fact.key))
+}
+
+function validateAiCopy(plan: AiSalesCopyPlan, context: SalesFactsContext, facts: ProductFacts, profile: CategoryProfile): void {
+  const kinds = plan.titles.map((title) => title.kind)
+  if (new Set(kinds).size !== plan.titles.length) throw new Error('AI copy must use each title intent kind exactly once')
+  const titles = plan.titles.map((title) => title.text)
+  if (new Set(titles).size !== titles.length) throw new Error('AI copy titles must be distinct, not relabelled duplicates')
+  for (const title of plan.titles) {
+    const length = [...title.text].length
+    if (length > context.limit) throw new Error('AI copy title exceeds the platform limit of ' + context.limit + ' characters')
+  }
+  const confirmedByKey = new Map(context.confirmed.map((fact) => [fact.key, fact]))
+  const prohibited = unique([...facts.forbiddenClaims, ...profile.prohibitedClaims]).filter((claim) => claim.length > 0)
+  const unconfirmedValues = unique(
+    facts.facts
+      .filter((fact) => fact.confidence === 'low' || fact.source === 'inferred' || fact.requiresUserConfirmation)
+      .map((fact) => fact.value)
+      .filter((value) => value.length >= 2),
+  )
+  const text = [
+    ...titles,
+    ...plan.sellingPoints.flatMap((point) => [point.headline, point.body]),
+  ].join(' ')
+  const lowered = text.toLowerCase()
+  for (const claim of prohibited) {
+    if (lowered.includes(claim.toLowerCase())) throw new Error('AI copy contains a prohibited claim: ' + claim)
+  }
+  for (const value of unconfirmedValues) {
+    if (lowered.includes(value.toLowerCase())) throw new Error('AI copy uses an unconfirmed fact value: ' + value)
+  }
+  const headlines = plan.sellingPoints.map((point) => point.headline)
+  if (new Set(headlines).size !== headlines.length) throw new Error('AI copy selling-point headlines must be distinct')
+  for (const point of plan.sellingPoints) {
+    const unknown = point.factKeys.filter((key) => !confirmedByKey.has(key))
+    if (unknown.length > 0) throw new Error('AI copy references unconfirmed fact keys: ' + unknown.join(', '))
+    const grounded = point.factKeys.some((key) => (point.headline + ' ' + point.body).includes(confirmedByKey.get(key)!.value))
+    if (!grounded) throw new Error('AI copy selling point does not ground any referenced confirmed fact')
+  }
+}
+
+function toAiCopy(plan: AiSalesCopyPlan, context: SalesFactsContext, productId: string): SalesCopyPlan {
+  const titleCandidates = plan.titles.map((title) => titleCandidateSchema.parse({
+    id: stableId('title', { productId, kind: title.kind, text: title.text }),
+    kind: title.kind,
+    text: title.text,
+    characterCount: [...title.text].length,
+    factKeys: titleFactKeys(title.text, context.confirmed),
+    requiresUserSelection: true,
+  }))
+  const sellingPointCandidates = plan.sellingPoints.map((point) => sellingPointSchema.parse({
+    id: stableId('selling_point', { productId, headline: point.headline, body: point.body }),
+    kind: point.kind,
+    headline: point.headline,
+    body: point.body,
+    factKeys: unique(point.factKeys),
+    requiresUserSelection: true,
+  }))
+  return { titleCandidates, sellingPointCandidates }
+}
+
+export interface SalesCopyPlanningInput {
+  readonly facts: ProductFacts
+  readonly profile: CategoryProfile
+  /** Raw AI copy plan; unknown because it crosses the model boundary. */
+  readonly plan?: unknown
+}
+
+export interface SalesCopyPlanningResult extends SalesCopyPlan {
+  readonly source: 'ai' | 'fallback'
+  readonly fallbackReason?: string
+}
+
+/** Plans titles and selling points. Missing/invalid AI plans fall back to the deterministic template with a visible reason. */
+export function planSalesCopy(input: SalesCopyPlanningInput): SalesCopyPlanningResult {
+  const context = resolveSalesFactsContext(input.facts, input.profile)
+  const fallback = (reason: string): SalesCopyPlanningResult => ({
+    ...buildDeterministicCopy(context, input.facts.productId),
+    source: 'fallback',
+    fallbackReason: reason,
+  })
+  if (input.plan === undefined) return fallback('AI sales copy plan was not supplied')
+  try {
+    const plan = aiSalesCopyPlanSchema.parse(input.plan)
+    validateAiCopy(plan, context, input.facts, input.profile)
+    return { ...toAiCopy(plan, context, input.facts.productId), source: 'ai' }
+  } catch (error) {
+    return fallback(error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * Deterministic, local-only sales copy. Category dictionaries are vocabulary,
+ * never product facts; inferred, low-confidence, pending and forbidden claims
+ * are excluded from every candidate and surfaced as uncertainties.
+ *
+ * When `plannedCopy` is supplied it must come from `planSalesCopy`; the strategy
+ * schema re-validates it, so an unvalidated payload still fails closed.
+ */
+export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile, plannedCopy?: SalesCopyPlan): SalesStrategy {
+  const context = resolveSalesFactsContext(facts, profile)
+  const copy = plannedCopy ?? buildDeterministicCopy(context, facts.productId)
+  const { confirmed, decisions, uncertainties } = context
   const factsUsed = confirmed.map((fact) => ({ key: fact.key, value: fact.value, evidenceRefs: fact.evidenceRefs }))
   const strategy = salesStrategySchema.parse({
     schemaVersion: SALES_STRATEGY_SCHEMA_VERSION,
@@ -220,10 +363,12 @@ export function buildSalesStrategy(facts: ProductFacts, profile: CategoryProfile
     factDecisions: decisions,
     uncertainties,
     prohibitedClaims: unique([...facts.forbiddenClaims, ...profile.prohibitedClaims]),
-    titleCandidates,
-    sellingPointCandidates,
+    titleCandidates: copy.titleCandidates,
+    sellingPointCandidates: copy.sellingPointCandidates,
     selectionRequired: true,
     localOnly: true,
+    ...(copy.source ? { copySource: copy.source } : {}),
+    ...(copy.fallbackReason ? { copyFallbackReason: copy.fallbackReason } : {}),
   })
   return strategy
 }

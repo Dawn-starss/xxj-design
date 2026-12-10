@@ -5,9 +5,10 @@
 ## 当前状态（2026-12-10）
 
 - **工具**：Host 注册 16 个（15 个业务工具 + 1 个全局技能加载工具）。
-- **基线**：核心 593/593、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。
+- **基线**：核心 613/613、Host 226/226、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。
 - **D7 已接线**：用户指定风格优先、方向/风格进入交付与提示词、资产矩阵接管槽位、scene 分支保留 AI 正向提示词。
-- **真实全链**：2026-12-09 最小完整交付层已跑通并交付 `complete-v1`；2026-12-10 的 D7 冒烟因 ComfyUI 服务挂起阻塞，待用户重启后重跑。
+- **D1 第 1 批已接线**：AI 方向候选（3 个、视觉差异校验）、AI 文案（4 标题 + 卖点、事实锁）、AI other 槽位模块与顺序；Host 新增 `direction-planning.js` / `copy-planning.js` / `module-planning.js`，无适配器或非法输出时显式回退并返回原因。
+- **真实全链**：2026-12-09 最小完整交付层已跑通并交付 `complete-v1`；2026-12-10 D7 冒烟通过 `.e2e/demo-2026-12-10-d7c`（phase `completed`，review `passed`，终态 2 条 `recipe_observations`）。
 - **权威文档**：根目录 `IMPLEMENTATION_PLAN.md`（计划）、`NEXT_SESSION_HANDOFF.md`（交接/基线）、`dsh-xxj-design/docs/TECHNICAL_MANUAL.md`（技术契约）。
 
 > 本文后面的“历史切片 / 上一阶段 / 当时”段落保留为开发记录；其中的测试数字与“未完成”结论只代表当时，不是当前基线，也不得用来判断现在是否完成。

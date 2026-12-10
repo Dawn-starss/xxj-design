@@ -4,6 +4,9 @@ import { invokeDisposer, invokeRegistration, resolveDisposer } from './lifecycle
 import { createDshProductGroupingAdapter, createDshProductUnderstandingAdapter } from './vision-understanding.js'
 import { createNativeSessionSourceImageTools } from './native-session-tools.js'
 import { createSessionPromptAdapter } from './prompt-adapter.js'
+import { createSessionDirectionPlanningAdapter } from './direction-planning.js'
+import { createSessionCopyPlanningAdapter } from './copy-planning.js'
+import { createSessionModulePlanningAdapter } from './module-planning.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -1564,7 +1567,32 @@ export function createAgentHostTools(ctx, config = {}) {
     }, 120_000, sku.confirmAgentSkus),
     wrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性五维评分并自动选优；仅调用本机ComfyUI。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' } }, required: ['taskId', 'expectedRevision', 'productId'],
-    }, 1_800_000, directions.sampleAgentDirections),
+    }, 1_800_000, directions.sampleAgentDirections, {
+      beforeExecute: async (args, exec) => {
+        if (typeof args?.taskId !== 'string' || typeof args?.productId !== 'string') return { args }
+        let state
+        try {
+          state = await loadTaskForTool(args.taskId)
+        } catch {
+          return { args }
+        }
+        const facts = state.productAnalyses?.find((item) => item.productId === args.productId)
+        const profile = state.categoryProfile
+        const adapter = createSessionDirectionPlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal })
+        if (!facts || !profile || !adapter) return { args }
+        try {
+          const plan = await adapter.build({
+            facts,
+            profile,
+            requirements: state.requirements,
+          }, { signal: exec.signal })
+          return { args: { ...args, directionPlan: plan } }
+        } catch {
+          // The core tool falls back to the deterministic pool and marks source=fallback.
+          return { args }
+        }
+      },
+    }),
     wrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。可选传入资产矩阵槽位数与平台，由矩阵决定槽位。', {
       type: 'object', additionalProperties: false,
       properties: {
@@ -1605,7 +1633,67 @@ export function createAgentHostTools(ctx, config = {}) {
         },
       },
       required: ['taskId', 'expectedRevision', 'products'],
-    }, 120_000, delivery),
+    }, 600_000, delivery, {
+      beforeExecute: async (args, exec) => {
+        if (typeof args?.taskId !== 'string' || !Array.isArray(args?.products) || args.products.length === 0) return { args }
+        let state
+        try {
+          state = await loadTaskForTool(args.taskId)
+        } catch {
+          return { args }
+        }
+        const profile = state.categoryProfile
+        if (!profile) return { args }
+        const copyAdapter = createSessionCopyPlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal })
+        const moduleAdapter = args.assetMatrix ? createSessionModulePlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal }) : undefined
+        if (!copyAdapter && !moduleAdapter) return { args }
+        const copyPlans = { ...(args.copyPlans ?? {}) }
+        const modulePlans = { ...(args.modulePlans ?? {}) }
+        for (const product of args.products) {
+          if (typeof product?.productId !== 'string') continue
+          const analysis = state.productAnalyses?.find((item) => item.productId === product.productId)
+          if (!analysis) continue
+          const merged = new Map(analysis.facts.map((fact) => [fact.key, fact]))
+          for (const fact of Array.isArray(product.userFacts) ? product.userFacts : []) {
+            const existing = merged.get(fact.key)
+            if (!existing || existing.value === fact.value) merged.set(fact.key, fact)
+          }
+          const candidateId = state.selectedDirections?.[product.productId]?.candidateId
+          const candidate = state.directionCandidates?.[product.productId]?.find((item) => item.id === candidateId)
+          const facts = { ...analysis, facts: [...merged.values()] }
+          const direction = candidate ? { name: candidate.name, narrative: candidate.structureDraft ?? candidate.rationale } : undefined
+          if (copyAdapter) {
+            try {
+              copyPlans[product.productId] = await copyAdapter.build({
+                facts,
+                profile,
+                requirements: state.requirements,
+                ...(direction ? { direction } : {}),
+              }, { signal: exec.signal })
+            } catch {
+              // The core tool falls back per product and reports source=fallback with a reason.
+            }
+          }
+          if (moduleAdapter && args.assetMatrix) {
+            try {
+              modulePlans[product.productId] = await moduleAdapter.build({
+                config: args.assetMatrix,
+                facts,
+                requirements: state.requirements,
+                ...(direction ? { direction } : {}),
+              }, { signal: exec.signal })
+            } catch {
+              // The core tool falls back per product and reports source=fallback with a reason.
+            }
+          }
+        }
+        const injected = {
+          ...(Object.keys(copyPlans).length > 0 ? { copyPlans } : {}),
+          ...(Object.keys(modulePlans).length > 0 ? { modulePlans } : {}),
+        }
+        return { args: Object.keys(injected).length > 0 ? { ...args, ...injected } : args }
+      },
+    }),
     wrapTool('ask_agent_user_once', '把当前阻塞问题一次性提交给用户；必须使用此工具而非通用ask_user_question。返回的userAnswers必须原样传给submit_agent_user_answers。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, questions: { type: 'array', items: questionInputSchema } }, required: ['taskId', 'expectedRevision', 'questions'],
     }, 1_800_000, questions.askAgentUserOnce, {

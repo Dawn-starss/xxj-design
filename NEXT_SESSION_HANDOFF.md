@@ -1,12 +1,12 @@
 # 交接文档：从这里继续
 
-更新：2026-12-09
+更新：2026-12-10
 
 ## 1. 先读这段
 
-项目已迁移到 `D:/xxj-design`。**不要修改 `D:/dsh工作区`**，不要提交 Git，不要开始前端，不要自动启动/安装 ComfyUI 或模型节点。
+项目已迁移到 `D:/xxj-design`。**不要修改 `D:/dsh工作区`**，Git 按 D8 决策提交检查点，不要开始前端，不要自动启动/安装 ComfyUI 或模型节点。
 
-当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；评分器 version 3 已修复。下一步是**专项 debug + 补齐批次 2/3/4 的剩余接线**。
+当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；D7 与 D1 第 1 批（方向/文案/模块）已接线。下一步是 **D1 真实桌面实跑 + 专项 debug + 补齐剩余接线**。
 
 用户明确要求：**先跑通整条产线，再做专项 debug**；每个切片只做定向测试 + 类型/构建 + 一条真实冒烟，全量回归留到阶段 8。
 
@@ -42,9 +42,18 @@
 - **scene 分支 AI 正向提示词**：ComfyProvider 不再用 brief 重建正向词，AI `positivePrompt` 直达工作流，本地仅追加背景安全约束
 - **只写不读观测层（第 1.5 步）**：`recipe_observations` 表 + `recordRecipeObservation`；终态后写入，无读取 API，写失败不阻断交付
 
+### 已实现并接线（2026-12-10，D1 第 1 批）
+
+- **AI 方向候选**：三候选经风格/事实/禁用/视觉差异校验后进入采样；非法或缺省回退六卡池，结果带 `directionSource` 与原因
+- **AI 文案**：4 标题 + 卖点经事实键、grounding、字数与禁用校验后写入交付；`SalesStrategy.copySource` 持久化来源与回退原因
+- **AI 模块大纲**：other 槽位的模块与顺序由 AI 决定，固定槽位与事实就绪度本地校验；交付按 outline 落槽并返回 `moduleSources`
+- **Host 适配器**：`direction-planning.js` / `copy-planning.js` / `module-planning.js` 均绑定当前会话模型，带 64 KiB 上限与 finish-stop 校验
+
 ### 仍未接线
 
-- **AI 方向候选**：方向仍由内置六卡池参数化生成，未接 AI（第 2 步 D1）
+- **需求补全/风格派生**：继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，未新建任务级 StyleProfile 注册表
+- **完整 PromptContract 直出**：当前为 AI 描述字段 patch + 本地硬锁，硬约束不外推
+- **D1 真实桌面实跑**：离线测试已验证，DSH Desktop + 真实模型尚未实跑
 
 ### 尚未实现
 
@@ -95,17 +104,17 @@ provider.capabilities.maxBatch === 1
 
 > 这是本项目第一原则，详见 `IMPLEMENTATION_PLAN.md` §8.1.5。
 
-### 4.4 三个方向来自内置卡池，不是 AI 生成
+### 4.4 方向默认由 AI 产出，卡池是兜底
 
-`buildDirectionCandidates(facts, profile)`（`src/strategy/directionCandidates.ts`）：代码内六张方向卡 → 按事实/类目参数化 → 提升三张。每张卡现在携带 `styleId` / `styleVersion`，交付时把语义 `directionId` 与真实风格 ID 分开写入资产。
+`planDirectionCandidates`（`src/agent/directionPlanning.ts`）接收当前会话模型给出的 3 个候选，校验风格注册表、禁用宣称、未确认事实与视觉差异；通过则标记 `source: 'ai'`，缺省或非法输出回退 `buildDirectionCandidates` 的六卡池并带 `fallbackReason`。Host `direction-planning.js` 在 `sample_agent_directions` 执行前注入 `directionPlan`。
 
-AI 目前只参与：商品理解候选、需求提取、答案、提示词撰写。方向候选本身仍是卡池参数化，AI 生成要到第 2 步。
+AI 现在参与：商品理解候选、需求提取、答案、方向候选、文案、模块大纲与提示词描述字段。
 
-### 4.5 资产是真生成，不是数据库拼图；但"自主策划"有限
+### 4.5 资产是真生成，不是数据库拼图；AI 自主性已进入策划层
 
 - 图像内容来自 ComfyUI 扩散生成 + 商品层本地回贴
-- 但资产角色、文案、版式、模块仍由规则引擎决定
-- 要提升 AI 自主性，需完成批次 2 剩余部分
+- 方向、标题/卖点、other 槽位模块与顺序默认由 AI 产出，规则模板兜底
+- 平台合规、事实锁、固定槽位、发布门禁仍由本地确定性规则执行
 
 ## 5. 本轮新增文件
 
@@ -115,12 +124,20 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 | `src/strategy/detailModules.ts` | 6 类已实现 + 10 类已登记未实现的模块注册表 |
 | `src/strategy/styles.ts` | StyleProfile 注册表与确定性换一批 |
 | `src/strategy/layouts.ts` | 6 套版式模板，坐标按画布比例 |
-| `src/strategy/assetMatrix.ts` | 四类槽位规划 + 源图证据 + 平台上限 |
+| `src/strategy/assetMatrix.ts` | 四类槽位规划 + 源图证据 + 平台上限；可接受已验 AI outline |
+| `src/agent/directionPlanning.ts` | AI 三方向候选校验、转换与确定性回退 |
+| `src/strategy/modulePlanning.ts` | AI other 槽位模块/顺序校验与确定性回退 |
 | `src/image-runtime/operations/detailPageComposer.ts` | Sharp 长图合成（子进程） |
 | `src/render/detailPage.ts` | 长图合成包装 |
 | `src/agent/detailPageComposer.ts` | 长图编排、资产哈希校验、证据 |
 | `dsh-xxj-design-host/prompt-adapter.js` | 会话模型提示词适配器 |
-| `tests/delivery-wiring.test.ts` | 交付方向/风格分离、用户风格优先、资产矩阵与方向提示词哈希 5 项 |
+| `dsh-xxj-design-host/direction-planning.js` | 会话模型方向候选适配器 |
+| `dsh-xxj-design-host/copy-planning.js` | 会话模型文案规划适配器 |
+| `dsh-xxj-design-host/module-planning.js` | 会话模型模块大纲适配器 |
+| `tests/delivery-wiring.test.ts` | 交付方向/风格分离、用户风格优先、资产矩阵、AI 文案与模块 outline 7 项 |
+| `tests/direction-planning.test.ts` | AI 方向规划与回退 6 项 |
+| `tests/copy-planning.test.ts` | AI 文案规划与回退 5 项 |
+| `tests/module-planning.test.ts` | AI 模块大纲与矩阵落槽 5 项 |
 | `tests/detail-contracts.test.ts` | 平台/模块/风格/版式/矩阵 8 项 |
 | `tests/detail-page-composer.test.ts` | 长图合成 2 项 |
 | `tests/prompt-adapter.test.mjs` | 适配器 6 项 |
@@ -129,8 +146,9 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 
 ## 6. 当前基线
 
-- 核心全量：**593/593**，0 skip（D7 +6，归档核心 `SKILL.md` −1，第 1.5 步观测层 +5）
-- Host 全量：**212/212**，0 fail（新 dist + 用户风格优先级修正后复跑）
+- 核心全量：**613/613**，0 skip（D7 +6，归档核心 `SKILL.md` −1，第 1.5 步观测层 +5，D1 方向/文案/模块 +20）
+- Host 全量：**226/226**，0 fail（D1 三个适配器各 5 项；超时调整后注册测试复跑 28/28）
+- preset：**4/4**，0 fail
 - 核心 typecheck / build：通过
 - 真实全链（D7 前）：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
 - D7 真实冒烟：**通过**。`.e2e/demo-2026-12-10-d7c`，`ok: true`，phase `completed`，review `passed`；`preferredStyleId=bright-commerce` 生效且方向/风格分离断言通过；终态写入 2 条 `recipe_observations`（hero / usage-scene，`source: fallback`，`reliability: verified`）。
@@ -237,6 +255,21 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 6. 提示词：改为 AI 直出完整 `PromptContract`
 
 每个产物记录模型、seed、输入哈希；AI 不可用标记 `source: 'fallback'` 与原因。
+
+### 第 2 步第 1 批｜方向 / 文案 / 模块大纲——已完成 2026-12-10
+
+- `planDirectionCandidates`：AI 三候选 → 风格、事实、禁用宣称与视觉差异校验 → `source: 'ai'`；否则六卡池 fallback + 原因。
+- `planSalesCopy`：AI 4 标题 + 1–8 卖点 → 标题意图/平台字数、factKeys、事实 grounding、禁用与未确认值校验；来源写入 `SalesStrategy.copySource` / `copyFallbackReason`。
+- `planModuleOutline`：AI 选择 other 槽位模块与顺序 → 固定槽位、模块注册表与事实就绪度校验；交付按 outline 落槽，工具返回 `moduleSources`。
+- Host 适配器：`direction-planning.js` / `copy-planning.js` / `module-planning.js`，均绑定当前会话模型，带 64 KiB 上限与 finish-stop 校验；无适配器或非法输出时显式回退。
+- 边界：需求补全与风格选择继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，核心只做 schema 与事实门禁；提示词维持「AI 直出描述字段 + 本地硬锁」的 patch 机制。
+
+**D1 剩余项的落地口径（2026-12-10 复核）**
+
+- **需求补全**：DSH 会话模型通过 `update_agent_requirements` 直接产出完整结构化需求；核心负责 `userRequirementsSchema`、授权/隐私、答案证据与 revision 门禁。等价于「AI 直出 + 规则兜底」，不再另建需求 adapter。
+- **风格**：AI 方向候选携带 `styleId` 与完整 `styleDirection`（palette/typography/composition/lighting/backgroundGuidance），风格表达已由 AI 在每个方向上直出；内置 5 个 `StyleProfile` 仅作种子与 fallback。未新建任务级 StyleProfile 注册表；若后续需要独立于方向的用户风格选择，再单独立项。
+- **提示词**：`prompt-adapter.js` 已直出 `positivePrompt` / `negativePrompt` / 场景、光线、构图、色彩 briefs 与 `controlHints`；`buildPrompt` 只保留事实锁、硬约束和 schema 校验。未把硬约束交给模型。
+- 以上三项为代码/离线口径；真实 DSH Desktop 会话实跑仍是下一项验收，不得以本口径替代。
 
 ### 第 3 步｜事实锁分层（D2，C 方案）
 

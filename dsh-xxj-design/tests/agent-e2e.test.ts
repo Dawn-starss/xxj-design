@@ -21,6 +21,7 @@ import { createAgentDirectionSampleTools } from '../src/tools/agentDirectionSamp
 import { createAgentProductionTools } from '../src/tools/agentProduction.ts'
 import { createAgentDeliveryTool } from '../src/tools/agentDelivery.ts'
 import { agentDeliveryHash, buildAgentDeliveryContract, type AgentDeliveryImagePlanItem, type AgentDeliveryProductInput } from '../src/agent/delivery.ts'
+import { planSalesCopy } from '../src/strategy/salesStrategy.ts'
 import { completeAnalysisForTest, evaluateReadinessForTest, localProductionOutputForTest, passedAssetReportsForTest, planPublishReadyDeliveryForTest, saveAnalysisForTest, saveReadinessForTest } from './agentSkuFixture.ts'
 
 const now = '2026-12-03T00:00:00.000Z'
@@ -198,7 +199,20 @@ test('delivery plan gates production and packages copy, specifications, SKU sour
     ],
     logistics: { dispatchTime: '48小时内', dispatchLocation: '杭州', deliveryMethod: '快递', returnService: '七天无理由' },
   }]
-  const draftDelivery = buildAgentDeliveryContract({ createdAt: now, groups: [group], sourceImages: [source], productAnalyses: analyzed.productAnalyses, categoryProfile: analyzed.categoryProfile!, selectedDirections: (await store.load(analyzed.taskId)).selectedDirections, skuPlans: analyzed.skuPlans, productInputs: products })
+  const aiCopyPlan = {
+    titles: [
+      { kind: 'search', text: '发夹 日常发饰' },
+      { kind: 'conversion', text: '发夹 百搭发饰' },
+      { kind: 'differentiation', text: '发夹 细节清晰' },
+      { kind: 'conservative', text: '发夹' },
+    ],
+    sellingPoints: [
+      { kind: 'fact', headline: '商品类型', body: '发夹', factKeys: ['product_type'] },
+    ],
+  }
+  const plannedCopy = planSalesCopy({ facts: analyzed.productAnalyses[0]!, profile: analyzed.categoryProfile!, plan: aiCopyPlan })
+  assert.equal(plannedCopy.source, 'ai')
+  const draftDelivery = buildAgentDeliveryContract({ createdAt: now, groups: [group], sourceImages: [source], productAnalyses: analyzed.productAnalyses, categoryProfile: analyzed.categoryProfile!, selectedDirections: (await store.load(analyzed.taskId)).selectedDirections, skuPlans: analyzed.skuPlans, productInputs: products, copyPlans: { 'product-1': plannedCopy } })
   products[0]!.selectedTitleCandidateId = draftDelivery.products[0]!.copy.strategy.titleCandidates[0]!.id
   const gated = createAgentProductionTools({ stateDirectory, storageKey, anchor, producer: async () => [], reviewer: async () => ({ status: 'passed' }), packageDirectory: join(fixtureDir, 'gated-packages'), requireDelivery: true, now: () => now })
   await assert.rejects(gated.startAgentProduction.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision }), /signed delivery plan is required/)
@@ -207,8 +221,10 @@ test('delivery plan gates production and packages copy, specifications, SKU sour
   await assert.rejects(defaultGated.completeAgentProduction.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision }), /signed delivery plan is required/)
   await assert.rejects(deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision + 1, products }), /revision|changed/i)
   await assert.rejects(deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products: [{ productId: 'product-1', userFacts: [{ key: 'material', value: '合金', source: 'inferred', confidence: 'high', evidenceRefs: [], requiresUserConfirmation: false }] }] }))
-  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products })
+  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products, copyPlans: { 'product-1': aiCopyPlan } })
   assert.equal(planned.phase, 'direction-selection')
+  assert.equal(planned.copySources['product-1']?.source, 'ai')
+  assert.deepEqual(planned.delivery!.products[0]!.copy.strategy.titleCandidates.map((item) => item.text), aiCopyPlan.titles.map((item) => item.text))
   assert.equal(planned.nextAction, 'start-production')
   assert.equal(planned.deliverySummary?.productCount, 1)
   assert.equal(planned.deliverySummary?.skuCount, 1)

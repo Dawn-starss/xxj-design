@@ -7,6 +7,7 @@
  */
 
 import { resolveDetailModule, type DetailModuleId } from './detailModules.ts'
+import type { ModuleOutlineSlot } from './modulePlanning.ts'
 import type { PlatformProfile } from './platformProfile.ts'
 
 export type AssetCategory = 'white-background' | 'selling-point' | 'scene' | 'other'
@@ -53,6 +54,8 @@ export interface AssetMatrixInput {
   readonly preferredModuleIds?: readonly DetailModuleId[] | undefined
   readonly confirmedFactKeys?: readonly string[] | undefined
   readonly seed?: number | undefined
+  /** Validated AI outline; when present it replaces the deterministic slot assignment. */
+  readonly moduleOutline?: readonly ModuleOutlineSlot[] | undefined
 }
 
 const DEFAULT_CONFIG: AssetMatrixConfig = {
@@ -150,24 +153,50 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
     })
   }
 
-  for (let index = 0; index < config.whiteBackground; index += 1) {
-    push('white-background', CATEGORY_MODULE['white-background'], CATEGORY_ROLE['white-background'], '平台白底图槽位，用于主图合规')
-  }
-  for (let index = 0; index < config.sellingPoint; index += 1) {
-    push('selling-point', CATEGORY_MODULE['selling-point'], CATEGORY_ROLE['selling-point'], '单点卖点主图，第 ' + (index + 1) + ' 个卖点')
-  }
-  for (let index = 0; index < config.scene; index += 1) {
-    push('scene', CATEGORY_MODULE.scene, CATEGORY_ROLE.scene, '使用场景详情槽位，第 ' + (index + 1) + ' 个场景')
-  }
+  if (input.moduleOutline) {
+    const expected: Record<AssetCategory, number> = {
+      'white-background': config.whiteBackground,
+      'selling-point': config.sellingPoint,
+      scene: config.scene,
+      other: config.other,
+    }
+    const actual: Record<AssetCategory, number> = { 'white-background': 0, 'selling-point': 0, scene: 0, other: 0 }
+    for (const slot of input.moduleOutline) actual[slot.category] += 1
+    if (input.moduleOutline.length !== total) throw new Error('Module outline must contain exactly ' + total + ' slots')
+    for (const category of Object.keys(expected) as AssetCategory[]) {
+      if (actual[category] !== expected[category]) throw new Error('Module outline ' + category + ' count does not match the matrix config')
+    }
+    for (const slot of input.moduleOutline) {
+      if (slot.category !== 'other' && slot.moduleId !== CATEGORY_MODULE[slot.category]) {
+        throw new Error('Module outline must use ' + CATEGORY_MODULE[slot.category] + ' for ' + slot.category + ' slots')
+      }
+      if (slot.category === 'other' && ['hero', 'selling-points', 'usage-scene'].includes(slot.moduleId)) {
+        throw new Error('Module outline cannot use a fixed category module for an other slot: ' + slot.moduleId)
+      }
+      const module = resolveDetailModule(slot.moduleId)
+      if (slot.layoutId !== module.defaultLayoutId) throw new Error('Module outline layout does not match module ' + module.id)
+      push(slot.category, module.id, module.assetRole, slot.rationale)
+    }
+  } else {
+    for (let index = 0; index < config.whiteBackground; index += 1) {
+      push('white-background', CATEGORY_MODULE['white-background'], CATEGORY_ROLE['white-background'], '平台白底图槽位，用于主图合规')
+    }
+    for (let index = 0; index < config.sellingPoint; index += 1) {
+      push('selling-point', CATEGORY_MODULE['selling-point'], CATEGORY_ROLE['selling-point'], '单点卖点主图，第 ' + (index + 1) + ' 个卖点')
+    }
+    for (let index = 0; index < config.scene; index += 1) {
+      push('scene', CATEGORY_MODULE.scene, CATEGORY_ROLE.scene, '使用场景详情槽位，第 ' + (index + 1) + ' 个场景')
+    }
 
-  const rotation = input.preferredModuleIds && input.preferredModuleIds.length > 0
-    ? input.preferredModuleIds
-    : OTHER_MODULE_ROTATION
-  const seed = Number.isSafeInteger(input.seed) ? (input.seed as number) : 0
-  for (let index = 0; index < config.other; index += 1) {
-    const moduleId = rotation[((seed + index) % rotation.length + rotation.length) % rotation.length]!
-    const module = resolveDetailModule(moduleId)
-    push('other', module.id, module.assetRole, 'AI 智能匹配：' + module.marketingGoal)
+    const rotation = input.preferredModuleIds && input.preferredModuleIds.length > 0
+      ? input.preferredModuleIds
+      : OTHER_MODULE_ROTATION
+    const seed = Number.isSafeInteger(input.seed) ? (input.seed as number) : 0
+    for (let index = 0; index < config.other; index += 1) {
+      const moduleId = rotation[((seed + index) % rotation.length + rotation.length) % rotation.length]!
+      const module = resolveDetailModule(moduleId)
+      push('other', module.id, module.assetRole, 'AI 智能匹配：' + module.marketingGoal)
+    }
   }
 
   const usedSources = new Set(slots.map((slot) => slot.sourceImageId))

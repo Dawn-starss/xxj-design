@@ -3,6 +3,7 @@ import test from 'node:test'
 import { getCategoryProfile } from '../src/category/profile.ts'
 import { buildAgentDeliveryContract, type BuildAgentDeliveryInput } from '../src/agent/delivery.ts'
 import { buildDirectionCandidates } from '../src/strategy/directionCandidates.ts'
+import { planSalesCopy } from '../src/strategy/salesStrategy.ts'
 import { resolvePlatformProfile } from '../src/strategy/platformProfile.ts'
 import { buildPrompt, hashPromptInput } from '../src/prompt/index.ts'
 import type { AssetSpec, ProductFacts } from '../src/core/types.ts'
@@ -94,6 +95,51 @@ test('the asset matrix refuses to plan without an explicit platform', () => {
     })),
     /requires an explicit platform profile/,
   )
+})
+
+test('an AI copy plan replaces the deterministic titles and selling points in the signed delivery', () => {
+  const planned = planSalesCopy({
+    facts,
+    profile,
+    plan: {
+      titles: [
+        { kind: 'search', text: '发夹 布面与金属配件' },
+        { kind: 'conversion', text: '布面发夹 日常百搭' },
+        { kind: 'differentiation', text: '布面与金属配件 发夹细节' },
+        { kind: 'conservative', text: '发夹 日常发饰' },
+      ],
+      sellingPoints: [
+        { kind: 'fact', headline: '材质', body: '布面与金属配件', factKeys: ['material'] },
+        { kind: 'detail', headline: '商品类型', body: '发夹，日常佩戴', factKeys: ['product_type'] },
+      ],
+    },
+  })
+  assert.equal(planned.source, 'ai')
+  const delivery = buildAgentDeliveryContract(deliveryInput({ copyPlans: { 'product-1': planned } }))
+  const strategy = delivery.products[0]!.copy.strategy
+  assert.equal(strategy.copySource, 'ai')
+  assert.deepEqual(strategy.titleCandidates.map((item) => item.text), planned.titleCandidates.map((item) => item.text))
+  assert.deepEqual(strategy.sellingPointCandidates.map((item) => item.body), planned.sellingPointCandidates.map((item) => item.body))
+})
+
+test('an AI module outline controls slot order, modules and layouts in the matrix delivery', () => {
+  const platform = resolvePlatformProfile({ platform: 'taobao' })
+  const outline = [
+    { category: 'white-background' as const, moduleId: 'hero' as const, layoutId: 'hero-centered', assetRole: 'main-square', rationale: '白底合规主图' },
+    { category: 'scene' as const, moduleId: 'usage-scene' as const, layoutId: 'scene-full-bleed', assetRole: 'detail-story', rationale: '日常佩戴场景' },
+    { category: 'other' as const, moduleId: 'spec-table' as const, layoutId: 'spec-table-two-column', assetRole: 'detail-facts', rationale: '参数核对' },
+    { category: 'other' as const, moduleId: 'product-detail' as const, layoutId: 'detail-callout', assetRole: 'detail-facts', rationale: '细节放大' },
+  ]
+  const delivery = buildAgentDeliveryContract(deliveryInput({
+    assetMatrix: { whiteBackground: 1, sellingPoint: 0, scene: 1, other: 2, generateListingCopy: true },
+    platform,
+    modulePlans: { 'product-1': outline },
+  }))
+  const items = delivery.products[0]!.imagePlan.items
+  assert.deepEqual(items.map((item) => item.role), ['main-square', 'detail-story', 'detail-facts', 'detail-facts'])
+  assert.deepEqual(items.map((item) => item.moduleId), ['hero', 'usage-scene', 'spec-table', 'product-detail'])
+  assert.deepEqual(items.map((item) => item.layoutId), ['hero-centered', 'scene-full-bleed', 'spec-table-two-column', 'detail-callout'])
+  assert.deepEqual(items.map((item) => item.salesTask), ['白底合规主图', '日常佩戴场景', '参数核对', '细节放大'])
 })
 
 test('the selected direction reaches the prompt and changes the prompt input hash', async () => {

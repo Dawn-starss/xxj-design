@@ -26,7 +26,7 @@ const styleDirectionSchema = z.object({
   backgroundGuidance: z.string().min(1),
 })
 
-const directionCandidateSchema = z.object({
+export const directionCandidateSchema = z.object({
   id: z.string(),
   directionId: z.string(),
   name: z.string(),
@@ -58,6 +58,8 @@ const directionCandidateSchema = z.object({
   negativeHint: z.string().optional(),
   structureDraft: z.string().optional(),
   sampleState: directionSampleStateSchema.optional(),
+  // Who produced this candidate: the session model or the deterministic fallback pool.
+  source: z.enum(['ai', 'fallback']).optional(),
 })
 
 const directionCandidatesBaseSchema = z.object({
@@ -108,7 +110,7 @@ function unique(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))]
 }
 
-function confirmedFactKeys(facts: ProductFacts, profile: CategoryProfile): string[] {
+export function confirmedDirectionFactKeys(facts: ProductFacts, profile: CategoryProfile): string[] {
   const prohibited = unique([...facts.forbiddenClaims, ...profile.prohibitedClaims])
   return facts.facts
     .filter(isConfirmedFact)
@@ -146,7 +148,7 @@ const DIRECTION_STYLE_ID: Readonly<Record<string, string>> = {
  * Category terms remain references only and never become product facts or claims.
  */
 export function buildDirectionCandidates(facts: ProductFacts, profile: CategoryProfile): DirectionCandidates {
-  const factKeys = [...new Set(confirmedFactKeys(facts, profile))]
+  const factKeys = [...new Set(confirmedDirectionFactKeys(facts, profile))]
   const uncertainties = unique([
     ...facts.uncertainties,
     ...facts.facts
@@ -267,6 +269,7 @@ export function buildDirectionCandidates(facts: ProductFacts, profile: CategoryP
       requiresUserSelection: true,
       localOnly: true,
       imageGeneration: 'not-performed',
+      source: 'fallback',
       explorationStage: complete ? 'complete' : 'pool',
       sampleState: NOT_GENERATED_SAMPLE,
       ...(complete ? {

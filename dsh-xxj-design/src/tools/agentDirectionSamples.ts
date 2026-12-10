@@ -28,6 +28,7 @@ import {
   type AgentDirectoryCleanupToken,
 } from '../agent/packageDirectory.ts'
 import { applyAgentLearningProjection } from '../agent/learningProjection.ts'
+import { planDirectionCandidates } from '../agent/directionPlanning.ts'
 import { openEphemeralLearningStore, type LearningStore } from '../learning/store.ts'
 import type { ToolDefinition } from './index.ts'
 
@@ -68,6 +69,8 @@ export interface SampleAgentDirectionsToolResult {
   }[]
   readonly selectedDirection: unknown
   readonly learningContext: ReturnType<LearningStore['getAgentLearningContext']>
+  readonly directionSource?: 'ai' | 'fallback'
+  readonly directionFallbackReason?: string
   readonly warnings?: readonly string[]
 }
 
@@ -75,6 +78,8 @@ export const sampleAgentDirectionsInputSchema = z.object({
   taskId: z.string().regex(/^agent_task_[a-f0-9]{24}$/),
   expectedRevision: z.number().int().nonnegative(),
   productId: z.string().min(1),
+  /** Optional AI direction plan injected by the host session-model adapter; validated by the planner. */
+  directionPlan: z.unknown().optional(),
 }).strict()
 
 function deepFreeze<T>(value: T): T {
@@ -454,6 +459,14 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
           state.categoryProfile?.categoryId,
           state.groups.map((group) => group.productId),
         )
+        const analysis = state.productAnalyses.find((item) => item.productId === parsed.productId)
+        const profile = state.categoryProfile
+        if (!analysis || !profile) throw new Error('Direction sampling requires bound product analysis and category profile')
+        const planned = planDirectionCandidates({
+          facts: analysis,
+          profile,
+          ...(parsed.directionPlan === undefined ? {} : { plan: parsed.directionPlan }),
+        })
         const at = options.now?.() ?? new Date().toISOString()
         const productDirectoryId = sha256(parsed.productId)
         const finalDirectory = join(outputRoot, parsed.taskId, productDirectoryId)
@@ -486,6 +499,9 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
         let result: SampleAgentDirectionsToolResult | undefined
         const recoveryErrors: unknown[] = []
         const warnings: string[] = []
+        if (parsed.directionPlan !== undefined && planned.source === 'fallback') {
+          warnings.push('AI direction plan was rejected; deterministic pool used: ' + (planned.fallbackReason ?? 'unknown reason'))
+        }
         try {
           stagingToken = await createAgentDirectoryCleanupToken(
             stagingDirectory,
@@ -499,6 +515,7 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
             execution: options.execution,
             reviewer: verifiedReviewer,
             learningContext,
+            candidates: planned.candidates,
             healthcheckTimeoutMs: options.healthcheckTimeoutMs,
             signal: context?.signal,
             now: () => at,
@@ -596,6 +613,8 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
               reviews: publishedReviews.map((review) => ({ candidateId: review.candidateId, scores: review.scores, issues: review.issues })),
               selectedDirection: reviewed.selectedDirections[parsed.productId] ?? null,
               learningContext,
+              directionSource: planned.source,
+              ...(planned.fallbackReason ? { directionFallbackReason: planned.fallbackReason } : {}),
             })
             try {
               if (!publicationToken) throw new Error('Direction publication cleanup token is unavailable')

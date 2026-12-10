@@ -130,9 +130,10 @@ test('host exports the persistent anchor and registers fifteen strict tools', ()
     assert.equal(byName.get('sample_agent_directions').timeoutMs, 1_800_000)
     assert.equal(byName.get('ask_agent_user_once').timeoutMs, 1_800_000)
     assert.equal(byName.get('complete_agent_production').timeoutMs, 3_600_000)
+    assert.equal(byName.get('plan_agent_delivery').timeoutMs, 600_000)
     assert.match(byName.get('complete_agent_production').description, /mixed/)
     assert.doesNotMatch(byName.get('complete_agent_production').description, /禁云/)
-    for (const name of expectedNames.filter((name) => !['sample_agent_directions', 'complete_agent_production', 'ask_agent_user_once', 'analyze_agent_products', 'group_agent_images'].includes(name))) {
+    for (const name of expectedNames.filter((name) => !['sample_agent_directions', 'complete_agent_production', 'ask_agent_user_once', 'plan_agent_delivery', 'analyze_agent_products', 'group_agent_images'].includes(name))) {
       assert.equal(byName.get(name).timeoutMs, 120_000)
     }
     const candidateSchema = byName.get('analyze_agent_products').parameters.properties.candidate
