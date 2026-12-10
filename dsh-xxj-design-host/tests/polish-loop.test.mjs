@@ -81,6 +81,22 @@ test('white-background-only production and failed reviewers do not invent polish
   assert.equal(failed.polish, undefined)
 })
 
+test('a failed second review after findings stays unaccepted instead of dropping evidence', async () => {
+  let reviews = 0
+  const result = await runPolishLoop({
+    assets: [asset],
+    review: async () => {
+      reviews += 1
+      if (reviews === 1) return { findings: [{ assetId: 'a1', issue: '边缘被吃掉', instruction: 'keep the product edge sharp' }] }
+      throw new Error('vision unavailable on the second round')
+    },
+    regenerate: async () => ({ assets: [], routes: [] }),
+  })
+  assert.equal(result.polish.polishRounds, 1)
+  assert.equal(result.polish.polishAccepted, false)
+  assert.equal(result.polish.polishFindings.length, 1)
+})
+
 test('each round is capped at the three most damaging findings', async () => {
   const result = await runPolishLoop({
     assets: [asset],

@@ -53,7 +53,15 @@ export async function runPolishLoop({ assets, routes = [], review, regenerate, m
       }
       if (roundFindings.length >= MAX_FINDINGS_PER_ROUND) break
     }
-    if (reviewed === 0) return { assets: currentAssets, routes: currentRoutes, polish: undefined }
+    if (reviewed === 0) {
+      return {
+        assets: currentAssets,
+        routes: currentRoutes,
+        polish: findings.length > 0
+          ? { polishRounds, polishFindings: findings, polishAccepted: false }
+          : undefined,
+      }
+    }
     findings.push(...roundFindings)
     polishRounds = round
     if (roundFindings.length === 0) {
