@@ -3,20 +3,29 @@ import { assetSpecSchema, categoryProfileSchema, productFactsSchema } from '../c
 import type { StructuredPrompt } from '../core/types.ts'
 import { isConfirmedFact } from '../core/facts.ts'
 import { aiStructuredPromptPatchSchema, promptBuildInputSchema } from './schemas.ts'
-import { applyAIPatch, buildLocalPrompt, unique } from './local.ts'
-import { validatePromptFacts } from './validation.ts'
+import { buildLocalPrompt, unique } from './local.ts'
+import { classifyPromptLocks } from './locks.ts'
+import { validatePromptFacts, validatePromptField } from './validation.ts'
 import type {
   AIStructuredPromptPatch, PromptAuditRecord, PromptBuildInput,
   PromptBuildOptions, PromptBuildResult,
 } from './types.ts'
 
 /**
- * v5: the selected direction now participates in prompt construction and hashing,
- * and scene prompts keep the AI-authored positive text. v4 audits stay readable.
+ * v6: D2 four-layer locks, field-level rollback and hard locks moved out of the
+ * positive prompt. v5/v4 audits stay readable.
  */
-export const PROMPT_VERSION = 'prompt-v5'
+export const PROMPT_VERSION = 'prompt-v6'
 export const ADAPTER_FALLBACK_FLAG = 'AI 适配器未配置，使用本地规则模板，提示词表达待确认'
 const AI_REJECTED_FLAG = 'AI 输出未通过 Schema 或事实校验，已回退本地规则模板'
+const AI_PARTIAL_FALLBACK_FLAG = 'AI 部分字段未通过校验，已局部回退本地规则'
+const AI_FIELDS: Array<keyof AIStructuredPromptPatch> = [
+  'positivePrompt', 'negativePrompt', 'sceneBrief', 'lightingBrief',
+  'compositionBrief', 'colorBrief', 'controlHints', 'reasoningSummary',
+]
+const VISUAL_AI_FIELDS: ReadonlySet<keyof AIStructuredPromptPatch> = new Set([
+  'positivePrompt', 'sceneBrief', 'lightingBrief', 'compositionBrief', 'colorBrief',
+])
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical)
@@ -47,6 +56,36 @@ function adapterSafeInput(input: PromptBuildInput): PromptBuildInput {
   })
 }
 
+/** Scene positive = local scene/lighting/composition briefs + AI supplement. */
+function mergeScenePositive(base: StructuredPrompt, supplement: string): string {
+  if (base.workflowRoute !== 'comfyui-inpaint') return supplement
+  const briefs = [base.sceneBrief, base.lightingBrief, base.compositionBrief].filter((brief) => brief.trim().length > 0)
+  const missing = briefs.filter((brief) => !supplement.includes(brief))
+  return missing.length > 0 ? [...missing, supplement].join(' ') : supplement
+}
+
+/** Negative = local hard constraints + AI negative supplement; local hard text is never dropped. */
+function mergeNegativePrompt(localNegative: string, supplement: string): string {
+  const candidate = supplement.trim()
+  if (!candidate) return localNegative
+  if (localNegative.includes(candidate)) return localNegative
+  if (candidate.includes(localNegative)) return candidate
+  return localNegative + ' ' + candidate
+}
+
+function applyAIField(base: StructuredPrompt, patch: AIStructuredPromptPatch, field: keyof AIStructuredPromptPatch): StructuredPrompt {
+  switch (field) {
+    case 'positivePrompt': return { ...base, positivePrompt: mergeScenePositive(base, patch.positivePrompt) }
+    case 'negativePrompt': return { ...base, negativePrompt: mergeNegativePrompt(base.negativePrompt, patch.negativePrompt) }
+    case 'sceneBrief': return { ...base, sceneBrief: patch.sceneBrief }
+    case 'lightingBrief': return { ...base, lightingBrief: patch.lightingBrief }
+    case 'compositionBrief': return { ...base, compositionBrief: patch.compositionBrief }
+    case 'colorBrief': return { ...base, colorBrief: patch.colorBrief }
+    case 'controlHints': return { ...base, controlHints: unique([...base.controlHints, ...patch.controlHints]) }
+    case 'reasoningSummary': return { ...base, reasoningSummary: patch.reasoningSummary }
+  }
+}
+
 /** Local-first entry point. No default adapter exists, so no external API can be called. */
 export async function buildPrompt(
   rawInput: PromptBuildInput, options: PromptBuildOptions = {},
@@ -65,6 +104,7 @@ export async function buildPrompt(
   let mode: 'local-rules' | 'ai' = 'local-rules'
   let fallbackReason: string | undefined
   let adapterId: string | undefined
+  let rejectedFields: Array<{ field: string; reason: string }> = []
   const adapter = options.adapter
   if (!adapter) {
     fallbackReason = 'AI 适配器未配置'
@@ -75,15 +115,46 @@ export async function buildPrompt(
       const response = await adapter.build(adapterSafeInput(input), { now, signal: options.signal })
       const parsedPatch = aiStructuredPromptPatchSchema.safeParse(response)
       if (!parsedPatch.success) throw validationError(parsedPatch.error.issues.map((issue) => issue.path.join('.') + ': ' + issue.message))
-      const candidate = applyAIPatch(local.prompt, parsedPatch.data as AIStructuredPromptPatch)
+      const patch = parsedPatch.data as AIStructuredPromptPatch
+      rejectedFields = []
+      let candidate = local.prompt
+      let acceptedVisual = 0
+      for (const field of AI_FIELDS) {
+        const next = applyAIField(candidate, patch, field)
+        if (field === 'reasoningSummary') {
+          candidate = next
+          continue
+        }
+        const issues = validatePromptField(input, next, field, now())
+        if (issues.length > 0) {
+          rejectedFields.push({ field, reason: issues.map((issue) => issue.code + ': ' + issue.message).join('; ') })
+          continue
+        }
+        candidate = next
+        if (VISUAL_AI_FIELDS.has(field)) acceptedVisual += 1
+      }
+      if (acceptedVisual === 0) {
+        throw validationError(rejectedFields.length > 0
+          ? rejectedFields.map((item) => item.field + ': ' + item.reason)
+          : ['AI 输出没有可用的视觉字段'])
+      }
       const candidateValidation = validatePromptFacts(input, candidate, now())
       if (!candidateValidation.valid) throw validationError(candidateValidation.issues.map((issue) => issue.message))
       prompt = candidate
       mode = 'ai'
+      if (rejectedFields.length > 0) {
+        fallbackReason = 'AI 部分字段未通过校验，已局部回退：' + rejectedFields.map((item) => item.field).join(', ')
+        prompt = { ...prompt, uncertaintyFlags: unique([...prompt.uncertaintyFlags, AI_PARTIAL_FALLBACK_FLAG]) }
+        warnings.push(fallbackReason + '；' + rejectedFields.map((item) => item.field + '：' + item.reason).join(' | '))
+      }
     } catch (error) {
-      fallbackReason = error instanceof Error ? error.message : String(error)
+      const detail = error instanceof Error ? error.message : String(error)
+      fallbackReason = rejectedFields.length > 0
+        ? 'AI 输出字段未通过校验，已回退本地规则：' + detail
+        : 'AI 适配器失败，已回退本地规则：' + detail
       prompt = { ...local.prompt, uncertaintyFlags: unique([...local.prompt.uncertaintyFlags, AI_REJECTED_FLAG]) }
-      warnings.push('AI 适配器失败，已回退本地规则：' + fallbackReason)
+      warnings.push(fallbackReason)
+      if (rejectedFields.length === 0) rejectedFields = [{ field: 'patch', reason: detail }]
     }
   }
   const validation = validatePromptFacts(input, prompt, now())
@@ -98,10 +169,16 @@ export async function buildPrompt(
     revision, source: mode, fallbackReason, inputHash, prompt, model: options.model ?? adapterId,
     version: PROMPT_VERSION, createdAt, updatedAt: createdAt, seed: options.seed,
     workflowVersion: input.workflowVersion, validation,
+    ...(rejectedFields.length > 0 ? { rejectedFields } : {}),
+    lockLayers: classifyPromptLocks(prompt, input.productFacts),
   }
   return {
     prompt, audit, validation,
-    generation: { mode, adapterId, fallbackReason, uncertaintyFlags: prompt.uncertaintyFlags },
+    generation: {
+      mode, adapterId, fallbackReason,
+      ...(rejectedFields.length > 0 ? { rejectedFields } : {}),
+      uncertaintyFlags: prompt.uncertaintyFlags,
+    },
     warnings,
   }
 }

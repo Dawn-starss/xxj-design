@@ -117,7 +117,7 @@ test('sceneVariant schema is strict and validates enums and numeric ranges', () 
   assert.equal(sceneVariantSchema.safeParse({ ...variant, sceneDirection: '' }).success, false)
 })
 
-test('structured prompt without a variant preserves legacy text exactly', () => {
+test('structured prompt without a variant keeps deterministic positive text and D2 control hints', () => {
   const asset = planAssets(facts, profile, legacyOptions)[0]
   assert.ok(asset)
   const prompt = buildStructuredPrompt(asset, facts, profile)
@@ -127,7 +127,7 @@ test('structured prompt without a variant preserves legacy text exactly', () => 
   assert.equal(prompt.compositionBrief, '商品完整可见，安全边距至少 5%，文字不遮挡商品；输出尺寸 1440×1440')
   assert.equal(prompt.colorBrief, '画面使用中性浅色，不覆盖商品本身颜色')
   assert.equal(prompt.workflowRoute, 'sharp-layout')
-  assert.deepEqual(prompt.controlHints, ['原图优先', 'local-only', 'no-cutout', 'fact-lock', 'text-safe-area'])
+  assert.deepEqual(prompt.controlHints, ['原图优先', 'local-only', 'no-cutout', 'preserve-product-pixels', 'fact-lock', 'text-safe-area'])
 })
 
 test('structured prompt with a variant routes to scene-only inpaint', () => {

@@ -1,5 +1,5 @@
 import { buildStructuredPrompt } from './builder.ts'
-import type { PromptBuildInput, AIStructuredPromptPatch } from './types.ts'
+import type { PromptBuildInput } from './types.ts'
 import type { StructuredPrompt } from '../core/types.ts'
 
 export function unique(values: string[]): string[] {
@@ -62,18 +62,4 @@ export function buildLocalPrompt(input: PromptBuildInput): { prompt: StructuredP
   baseline.controlHints = unique(hints)
   baseline.uncertaintyFlags = unique(flags)
   return { prompt: baseline, warnings }
-}
-
-export function applyAIPatch(baseline: StructuredPrompt, patch: AIStructuredPromptPatch): StructuredPrompt {
-  return {
-    ...baseline,
-    positivePrompt: patch.positivePrompt,
-    negativePrompt: patch.negativePrompt,
-    sceneBrief: patch.sceneBrief,
-    lightingBrief: patch.lightingBrief,
-    compositionBrief: patch.compositionBrief,
-    colorBrief: patch.colorBrief,
-    controlHints: unique([...baseline.controlHints, ...patch.controlHints]),
-    reasoningSummary: patch.reasoningSummary,
-  }
 }

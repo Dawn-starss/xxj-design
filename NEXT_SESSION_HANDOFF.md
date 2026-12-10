@@ -6,7 +6,7 @@
 
 项目已迁移到 `D:/xxj-design`。**不要修改 `D:/dsh工作区`**，Git 按 D8 决策提交检查点，不要开始前端，不要自动启动/安装 ComfyUI 或模型节点。
 
-当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；D7 与 D1 第 1 批（方向/文案/模块）已接线。下一步是 **D1 真实桌面实跑 + 专项 debug + 补齐剩余接线**。
+当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；D7、D1 第 1 批（方向/文案/模块）与 D2（事实锁分层）已接线。下一步是 **D4 看图打磨环**；真实桌面验收按用户要求等项目整体完成后统一执行。
 
 用户明确要求：**先跑通整条产线，再做专项 debug**；每个切片只做定向测试 + 类型/构建 + 一条真实冒烟，全量回归留到阶段 8。
 
@@ -38,7 +38,7 @@
 
 - **资产矩阵**：`plan_agent_delivery` 可传 `assetMatrix` + `platform`，由矩阵生成槽位（模块/版式/源图/理由）；不传时回退 `rolePlan`
 - **用户指定风格 `preferredStyleId`**：已进 `userRequirementsSchema` 与 Host 工具 Schema，用户选择优先于方向派生风格，未知 ID 失败关闭
-- **方向与风格进入提示词**：交付条目写入 `directionId` 与真实 `styleDirectionId`；生产链解析完整方向并传给 `buildPrompt`（prompt-v5）
+- **方向与风格进入提示词**：交付条目写入 `directionId` 与真实 `styleDirectionId`；生产链解析完整方向并传给 `buildPrompt`（当前 prompt-v6）
 - **scene 分支 AI 正向提示词**：ComfyProvider 不再用 brief 重建正向词，AI `positivePrompt` 直达工作流，本地仅追加背景安全约束
 - **只写不读观测层（第 1.5 步）**：`recipe_observations` 表 + `recordRecipeObservation`；终态后写入，无读取 API，写失败不阻断交付
 
@@ -49,11 +49,20 @@
 - **AI 模块大纲**：other 槽位的模块与顺序由 AI 决定，固定槽位与事实就绪度本地校验；交付按 outline 落槽并返回 `moduleSources`
 - **Host 适配器**：`direction-planning.js` / `copy-planning.js` / `module-planning.js` 均绑定当前会话模型，带 64 KiB 上限与 finish-stop 校验
 
+### 已实现并接线（2026-12-11，D2 事实锁分层）
+
+- **四层锁**：`src/prompt/locks.ts` 定义 L1 商品 / L2 事实 / L3 场景 / L4 风格；审计写入 `PromptAuditRecord.lockLayers`
+- **硬锁移出正向**：Comfy 组装不再把 `subjectLocks` 拼进 positive，改为 negative 否定句与 `preserve-product-pixels` controlHint
+- **敏感词分级**：颜色仅断言拦截、描述性放行；材质/工艺/功效/认证/医疗/绝对化仍拦截；否定、负向与软视觉语境放行；繁简与 NFKC 归一
+- **字段级回退**：AI patch 逐字段校验，只回退被拒字段并记录 `rejectedFields`；全部描述字段被拒才整份回退；prompt 版本升至 `prompt-v6`
+- **场景/负向组装**：scene positive = 本地 scene/lighting/composition + AI supplement；negative = 本地硬约束 + AI 负向片段
+- **事实来源分级**：仅 `user` / `image` 高置信可断言；`reference`、中置信、`inferred`、低置信不可进入生产提示词与文案
+
 ### 仍未接线
 
 - **需求补全/风格派生**：继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，未新建任务级 StyleProfile 注册表
 - **完整 PromptContract 直出**：当前为 AI 描述字段 patch + 本地硬锁，硬约束不外推
-- **D1 真实桌面实跑**：离线测试已验证，DSH Desktop + 真实模型尚未实跑
+- **D1/D2 真实桌面实跑**：离线测试已验证；按用户要求，真实 DSH Desktop + 真实模型验证等项目整体完成后统一执行
 
 ### 尚未实现
 
@@ -85,24 +94,19 @@ provider.capabilities.maxBatch === 1
 
 不使用 Seedream 或云端。生产默认本机 ComfyUI，只有 mixed 模式才可能走云端。
 
-### 4.3 提示词当前是"规则 baseline + AI 覆盖"，但目标是 AI 直出
+### 4.3 提示词是“AI 直出描述字段 + 本地硬锁 + 字段级回退”
 
-**当前实现（D7 后，仍待第 2 步 AI 直出）**：
+**当前实现（D2 后，prompt-v6）**：
 
-- `buildLocalPrompt` 先算规则 baseline，`applyAIPatch` 再覆盖描述字段
-- AI 可用时由 `createSessionPromptAdapter`（`dsh-xxj-design-host/prompt-adapter.js`）产出 patch；请求中已包含选中方向、风格与用户指定风格
-- scene 分支不再丢弃 AI `positivePrompt`，ComfyProvider 只追加“仅背景、无文字、无道具”的安全后缀
-- 方向与风格已进入 `PromptBuildInput` 与 `hashPromptInput`，改方向或改风格会改变提示词哈希（prompt-v5）
-- AI 输出经 `AIStructuredPromptPatch` 收窄 + `validatePromptFacts` 校验
-- 失败回退规则模板，并在 `uncertaintyFlags` 标记
+- `buildLocalPrompt` 提供本地契约骨架与 fallback；AI patch 负责 positive/negative/briefs/controlHints 等全部描述字段
+- AI 可用时由 `createSessionPromptAdapter`（`dsh-xxj-design-host/prompt-adapter.js`）产出 patch；请求中包含选中方向、风格、用户指定风格与已确认事实
+- 字段级校验：`validatePromptField` 逐字段检查，只回退被拒字段并记录 `rejectedFields`；全部描述字段被拒才整体回退
+- L1 商品 / L2 事实硬锁只出现在 negative 与 `controlHints`；L3 场景 / L4 风格软约束作为 AI 输入，不做事后过滤
+- scene positive = 本地 scene/lighting/composition + AI supplement；negative = 本地硬约束 + AI 负向片段
+- 审计记录 `lockLayers` 与 `rejectedFields`；改方向或改风格会改变提示词哈希（prompt-v6）
+- 事实来源分级：仅 `user` / `image` 高置信可断言；`reference`、中置信、`inferred`、低置信不可进入生产提示词
 
-**目标实现（AI-first）**：
-
-- AI 直接产出完整 `PromptContract`，规则只在 AI 不可用/校验失败时接替
-- 回退只针对被拒字段，不整份丢弃
-- 禁止「先算模板再覆盖」这种以规则为基线的写法
-
-> 这是本项目第一原则，详见 `IMPLEMENTATION_PLAN.md` §8.1.5。
+**仍未完全达到的目标**：AI 尚未单次产出完整 `PromptContract`；本地仍保留硬约束与契约骨架。硬约束不外推，这是有意的本地门禁，不是遗漏。
 
 ### 4.4 方向默认由 AI 产出，卡池是兜底
 
@@ -146,7 +150,7 @@ AI 现在参与：商品理解候选、需求提取、答案、方向候选、�
 
 ## 6. 当前基线
 
-- 核心全量：**613/613**，0 skip（D7 +6，归档核心 `SKILL.md` −1，第 1.5 步观测层 +5，D1 方向/文案/模块 +20）
+- 核心全量：**622/623**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正；修正后关键回归 108/108），0 skip（D7 +6，归档核心 `SKILL.md` −1，第 1.5 步观测层 +5，D1 方向/文案/模块 +20，D2 锁分层 +10）
 - Host 全量：**226/226**，0 fail（D1 三个适配器各 5 项；超时调整后注册测试复跑 28/28）
 - preset：**4/4**，0 fail
 - 核心 typecheck / build：通过
@@ -271,15 +275,19 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 - **提示词**：`prompt-adapter.js` 已直出 `positivePrompt` / `negativePrompt` / 场景、光线、构图、色彩 briefs 与 `controlHints`；`buildPrompt` 只保留事实锁、硬约束和 schema 校验。未把硬约束交给模型。
 - 以上三项为代码/离线口径；真实 DSH Desktop 会话实跑仍是下一项验收，不得以本口径替代。
 
-### 第 3 步｜事实锁分层（D2，C 方案）
+### 第 3 步｜事实锁分层（D2，C 方案）——已完成 2026-12-11
 
 四层锁：L1 商品硬锁 / L2 事实硬锁 / L3 场景软约束 / L4 风格软约束。
 
-- 硬锁移出正向提示词，改走负向通道与 `controlHints`
-- 敏感词只拦断言性用法；氛围/光线/构图词白名单
-- 只回退被拒字段，避免整体退化
+- 硬锁移出正向提示词：`subjectLocks` 不再拼进 positive，改为 negative 否定句与 `preserve-product-pixels` controlHint
+- 敏感词只拦断言性用法：颜色描述性放行，材质/工艺/功效/认证/医疗/绝对化仍按类拦截；否定与负向语境放行；繁简/NFKC 归一
+- 只回退被拒字段：engine 逐字段应用 AI patch，记录 `rejectedFields`；全部描述字段被拒才整份回退
+- scene positive = 本地 scene/lighting/composition + AI supplement；negative = 本地硬约束 + AI 负向片段
+- 事实来源分级：仅 `user` / `image` 高置信可断言；`reference` / 中置信 / `inferred` / 低置信不可进入生产提示词与文案
+- 负向分档：硬约束 + “风格建议（可弱化）”标记；未引入 provider 权重字段
+- 边界：§8.3.4 输出侧检测（OCR / 主色直方图 / 禁用元素检测）尚未实现，仍是后续硬化项；本轮只完成提示词侧四层锁
 
-必须避免三种退化：提示词被锁「写窄」、回退过多、负面提示词过强。
+验证：核心全量 **622/623**（唯一失败为旧 controlHints 断言，已修正；修正后关键回归 108/108）、Host **226/226**、preset **4/4**；新增 `prompt-locks` 5、`prompt-rollback` 5；`prompt-loop`、`sales-strategy`、scene、Comfy 回归通过。真实桌面验收按用户要求延后到整体完成后统一执行。
 
 ### 第 4 步｜看图打磨环（D4，A 方案）
 

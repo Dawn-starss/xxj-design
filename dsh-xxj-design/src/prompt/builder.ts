@@ -1,6 +1,7 @@
 import { structuredPromptSchema } from '../core/schemas.ts'
 import { isConfirmedFact } from '../core/facts.ts'
 import type { AssetSpec, CategoryProfile, ProductFacts, StructuredPrompt } from '../core/types.ts'
+import { PRODUCT_PIXEL_LOCK } from './locks.ts'
 import type { DirectionPromptContext } from './types.ts'
 
 function unique(values: string[]): string[] {
@@ -18,7 +19,7 @@ function sceneForRole(role: string): string {
 export function buildStructuredPrompt(assetSpec: AssetSpec, facts: ProductFacts, profile: CategoryProfile, direction?: DirectionPromptContext): StructuredPrompt {
   const confirmedFacts = facts.facts.filter(isConfirmedFact)
   const subjectLocks = unique([
-    '商品像素必须来自上传原图，不抠图、不重绘、不改变商品形态与颜色',
+    PRODUCT_PIXEL_LOCK,
     ...confirmedFacts.map((item) => item.key + ': ' + item.value),
   ])
   const colorFact = confirmedFacts.find((item) => item.key === 'image.dominant_colors')
@@ -68,21 +69,23 @@ export function buildStructuredPrompt(assetSpec: AssetSpec, facts: ProductFacts,
       directionPrompt,
       '仅添加已确认事实与用户提供文案' + headline + subline + '。',
     ].join('')
+  const sceneNegative = [
+    'Do not alter product shape, color, material or details.',
+    'Do not add unconfirmed logos, text, certifications, price, sales, functions or promotions.',
+    'Do not invent materials, craftsmanship, dimensions or usage effects.',
+    'Do not generate extra products, low-resolution blur, or text covering the product.',
+    'No vases, bouquets, dried flowers, plants, decorative objects or extra props.',
+    'No dark, gloomy, murky, depressing, underexposed or crushed-black background.',
+  ]
+  const negativeStyle = direction?.negativeHint ? ['风格建议（可弱化）：' + direction.negativeHint] : []
   const negativePrompt = sceneVariant
-    ? [
-      'Do not alter product shape, color, material or details.',
-      'Do not add unconfirmed logos, text, certifications, price, sales, functions or promotions.',
-      'Do not invent materials, craftsmanship, dimensions or usage effects.',
-      'Do not generate extra products, low-resolution blur, or text covering the product.',
-      'No vases, bouquets, dried flowers, plants, decorative objects or extra props.',
-      'No dark, gloomy, murky, depressing, underexposed or crushed-black background.',
-    ].join(' ')
+    ? [...sceneNegative, ...negativeStyle].join(' ')
     : [
       '不要改变商品形态、颜色、材质与细节。',
       '不要添加未确认的 logo、文字、认证、价格、销量、功能或促销。',
       '不要虚构材质、工艺、尺寸或使用效果。',
       '不要生成额外商品，不要低分辨率模糊，不要让文字遮挡商品。',
-      ...(direction?.negativeHint ? [direction.negativeHint] : []),
+      ...negativeStyle,
     ].join('')
 
   return structuredPromptSchema.parse({
@@ -96,8 +99,8 @@ export function buildStructuredPrompt(assetSpec: AssetSpec, facts: ProductFacts,
     controlHints: sceneVariant
       ? ['mask-inpaint', 'product-layer-restore', 'scene-only', 'text-safe-area']
       : direction
-        ? ['原图优先', 'local-only', 'no-cutout', 'fact-lock', 'text-safe-area', 'direction-sample']
-        : ['原图优先', 'local-only', 'no-cutout', 'fact-lock', 'text-safe-area'],
+        ? ['原图优先', 'local-only', 'no-cutout', 'preserve-product-pixels', 'fact-lock', 'text-safe-area', 'direction-sample']
+        : ['原图优先', 'local-only', 'no-cutout', 'preserve-product-pixels', 'fact-lock', 'text-safe-area'],
     textExclusion,
     uncertaintyFlags: facts.uncertainties,
     workflowRoute: sceneVariant ? 'comfyui-inpaint' : direction ? 'comfyui-img2img' : 'sharp-layout',

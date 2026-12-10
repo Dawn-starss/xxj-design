@@ -108,8 +108,10 @@ test('AI adapter cannot copy unconfirmed observations or invent sensitive claims
       compositionBrief: 'x', colorBrief: '水晶紫', controlHints: [], reasoningSummary: 'bad',
     }) }
     const result = await buildPrompt(value, { adapter, now: fixedNow })
-    assert.equal(result.generation.mode, 'local-rules')
-    assert.match(result.generation.fallbackReason!, /未确认视觉观察|未确认事实|未确认敏感宣称/)
+    assert.equal(result.generation.mode, 'ai')
+    const rejected = result.generation.rejectedFields ?? []
+    assert.ok(rejected.some((item) => item.field === 'positivePrompt'))
+    assert.match(rejected.map((item) => item.reason).join(' '), /未确认视觉观察|未确认事实|未确认敏感宣称/)
     assert.equal(result.validation.valid, true)
   }
 })
@@ -138,8 +140,10 @@ test('general profile rejects English sensitive claims from an AI adapter', asyn
       compositionBrief: 'x', colorBrief: 'warm neutral', controlHints: [], reasoningSummary: 'bad',
     }) }
     const result = await buildPrompt(value, { adapter, now: fixedNow })
-    assert.equal(result.generation.mode, 'local-rules')
-    assert.match(result.generation.fallbackReason!, /未确认敏感宣称/)
+    assert.equal(result.generation.mode, 'ai')
+    const rejected = result.generation.rejectedFields ?? []
+    assert.ok(rejected.some((item) => item.field === 'positivePrompt'))
+    assert.match(rejected.map((item) => item.reason).join(' '), /未确认敏感宣称/)
     assert.equal(result.validation.valid, true)
   }
 })
@@ -170,9 +174,9 @@ test('AI forbidden claims are rejected and fallback is explicitly uncertain', as
     compositionBrief: 'x', colorBrief: 'x', controlHints: [], reasoningSummary: 'bad',
   }) }
   const result = await buildPrompt(input(), { adapter, now: fixedNow })
-  assert.equal(result.generation.mode, 'local-rules')
-  assert.match(result.generation.fallbackReason!, /禁用宣称/)
-  assert.ok(result.prompt.uncertaintyFlags.some((flag) => flag.includes('已回退')))
+  assert.equal(result.generation.mode, 'ai')
+  assert.ok(result.generation.rejectedFields?.some((item) => item.field === 'positivePrompt' && /禁用宣称/.test(item.reason)))
+  assert.ok(result.prompt.uncertaintyFlags.some((flag) => flag.includes('回退')))
   assert.equal(result.validation.valid, true)
 })
 
@@ -183,8 +187,9 @@ test('AI cannot invent category materials or numeric dimensions', async () => {
       compositionBrief: 'x', colorBrief: 'x', controlHints: [], reasoningSummary: 'bad',
     }) }
     const result = await buildPrompt(input(), { adapter, now: fixedNow })
-    assert.equal(result.generation.mode, 'local-rules')
-    assert.match(result.generation.fallbackReason!, /未确认类目术语|无依据数值/)
+    assert.equal(result.generation.mode, 'ai')
+    assert.ok(result.generation.rejectedFields?.some((item) => item.field === 'positivePrompt'))
+    assert.match((result.generation.rejectedFields ?? []).map((item) => item.reason).join(' '), /未确认类目术语|无依据数值/)
   }
 })
 

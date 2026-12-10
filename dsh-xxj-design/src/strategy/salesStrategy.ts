@@ -14,7 +14,7 @@ const factDecisionSchema = z.object({
   key: z.string(),
   value: z.string(),
   accepted: z.boolean(),
-  reason: z.enum(['confirmed', 'low-confidence', 'inferred', 'requires-confirmation', 'forbidden-claim']),
+  reason: z.enum(['confirmed', 'low-confidence', 'medium-confidence', 'inferred', 'reference-source', 'requires-confirmation', 'forbidden-claim']),
 })
 
 const aiTitleSchema = z.object({
@@ -117,6 +117,8 @@ function decisionFor(fact: ProductFact, facts: ProductFacts, profile: CategoryPr
   }
   if (fact.confidence === 'low') return { ...base, accepted: false, reason: 'low-confidence' }
   if (fact.source === 'inferred') return { ...base, accepted: false, reason: 'inferred' }
+  if (fact.source === 'reference') return { ...base, accepted: false, reason: 'reference-source' }
+  if (fact.confidence === 'medium') return { ...base, accepted: false, reason: 'medium-confidence' }
   if (fact.requiresUserConfirmation) return { ...base, accepted: false, reason: 'requires-confirmation' }
   return { ...base, accepted: true, reason: 'confirmed' }
 }

@@ -42,11 +42,11 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归（2026-12-10，D1 第 1 批）：核心 typecheck/build 通过；核心全量 **613/613**；Host 全量 **226/226**；preset 4/4；均 0 fail / 0 skip。
+- 当前回归（2026-12-11，D2 已完成）：核心 typecheck/build 通过；核心全量 623 项中 **622 通过**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正；修正后关键回归 **108/108**）；Host 全量 **226/226**；preset 4/4；无产品代码失败。
 
 尚未完成：
 
-- AI 策划链（方向/文案/模块）的 DSH Desktop 真实模型实跑验证。
+- D1 策划链（方向/文案/模块）与 D2 事实锁分层的 DSH Desktop 真实模型实跑验证；按用户要求，等项目整体完成后统一执行。
 - AI 直出完整 `PromptContract`（当前为 AI 描述字段 patch + 本地硬锁，硬约束不外推）。
 - 受控自适应 ComfyUI 工作流（当前 `workflowMode=adaptive` 只是配置项）。
 - 正式本地预处理流水线。
@@ -1079,11 +1079,17 @@ interface RecipeObservation {
 - 边界说明：需求补全与风格选择继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，核心只做 schema 与事实门禁；提示词继续采用「AI 直出描述字段 + 本地硬锁」的 patch 机制，硬约束不外推给模型。
 - 验证：核心新增 `tests/direction-planning.test.ts` 7 项、`tests/copy-planning.test.ts` 6 项、`tests/module-planning.test.ts` 5 项，`tests/delivery-wiring.test.ts` +2；Host 新增三个适配器测试各 5 项；`tests/agent-e2e.test.ts` 覆盖 AI 文案全链。核心全量 **613/613**、Host 全量 **226/226**、preset **4/4**。
 
-**第 3 步｜事实锁分层（D2）**
+**第 3 步｜事实锁分层（D2，已完成 2026-12-11）**
 
-- 四层锁模型；硬锁移出正向提示词
-- 敏感词只拦断言性用法；低风险白名单
-- 只回退被拒字段，避免整体退化
+- 四层锁：`src/prompt/locks.ts` 定义 L1 product / L2 fact / L3 scene / L4 style；审计写入 `PromptAuditRecord.lockLayers`。
+- 硬锁移出正向：`comfyPromptAssembly.ts` 不再把 `subjectLocks` 拼进 positive；改为 negative 否定句与 `preserve-product-pixels` controlHint。
+- 敏感词分级：`ASSERTIVE_TERM_PATTERNS` + 材质/工艺/颜色/功效/认证/医疗/绝对化分类；颜色仅断言拦截，描述性放行；否定、负向与软视觉语境放行；繁简与 NFKC 归一。
+- 字段级回退：`validatePromptField` + engine 逐字段应用 AI patch；只回退被拒字段并记录 `rejectedFields`，部分回退有显式标记；仅当全部描述字段被拒才整体回退。
+- 场景与负向组装：scene positive = 本地 scene/lighting/composition + AI supplement；negative = 本地硬约束 + AI 负向片段。
+- 事实来源分级：`isConfirmedFact` 仅允许 `user` / `image` 高置信；`reference`、中置信、`inferred`、低置信均不可断言；文案 decision 记录 `reference-source` / `medium-confidence`。
+- 负向分档：builder 以“硬约束 + 风格建议（可弱化）”标记分档；未引入 provider 权重字段。
+- 边界：§8.3.4 输出侧检测（OCR / 主色直方图 / 禁用元素检测）仍是后续硬化项；本轮完成的是提示词侧四层锁。
+- 验证：新增 `tests/prompt-locks.test.ts` 5 项、`tests/prompt-rollback.test.ts` 5 项；`prompt-loop`、`sales-strategy`、scene、Comfy 回归通过；核心全量 **622/623**（唯一失败为旧断言，修正后关键回归 108/108）、Host **226/226**、preset **4/4**。
 
 **第 4 步｜看图打磨环（D4）**
 

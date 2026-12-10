@@ -2,6 +2,7 @@ import type {
   AssetSpec, CategoryProfile, GenerationBudget, ProductFacts, ProviderCapabilities,
   PromptRunRecord, ReviewIssue, StructuredPrompt,
 } from '../core/types.ts'
+import type { PromptLockLayers } from './locks.ts'
 
 /** Direction context derived from the selected direction candidate. */
 export interface DirectionPromptContext {
@@ -92,6 +93,10 @@ export interface PromptAuditRecord extends PromptRunRecord {
   revision: number
   source: 'local-rules' | 'ai'
   fallbackReason?: string | undefined
+  /** D2 field-level rollback evidence. */
+  rejectedFields?: Array<{ field: string; reason: string }> | undefined
+  /** D2 four-layer lock audit: L1 product / L2 fact / L3 scene / L4 style. */
+  lockLayers?: PromptLockLayers | undefined
   seed?: number | undefined
   workflowVersion?: string | undefined
   validation: PromptValidationResult
@@ -109,6 +114,7 @@ export interface PromptBuildResult {
     mode: 'local-rules' | 'ai'
     adapterId?: string | undefined
     fallbackReason?: string | undefined
+    rejectedFields?: Array<{ field: string; reason: string }> | undefined
     uncertaintyFlags: string[]
   }
   warnings: string[]

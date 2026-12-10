@@ -7,13 +7,8 @@ import { generationRequestSchema } from '../core/schemas.ts'
 import { buildTextOverlay } from '../render/textLayers.ts'
 import { postProcessComfyOutput } from '../image-runtime/index.ts'
 import { compositeProductLayer, createSceneCanvas, gradeSceneBackground, type SceneCanvasResult } from '../render/sceneCanvas.ts'
-import {
-  buildComfyPrompt,
-  generationSize,
-  loadComfyWorkflow,
-  type ComfyWorkflowDefinition,
-  type ComfyWorkflowInput,
-} from './comfyWorkflow.ts'
+import { buildComfyPrompt, generationSize, loadComfyWorkflow, type ComfyWorkflowDefinition, type ComfyWorkflowInput } from './comfyWorkflow.ts'
+import { assembleComfyPrompts } from './comfyPromptAssembly.ts'
 import type {
   GenerationRequest,
   GenerationResult,
@@ -52,12 +47,9 @@ type SceneAssetSpec = import('../core/types.ts').AssetSpec & { sceneVariant?: Sc
 
 /**
  * Safety suffix appended to every scene prompt. The positive text may be authored
- * locally or by AI, so this constraint must never depend on either.
+ * locally or by AI, so this constraint must never depend on either. It now lives in
+ * `comfyPromptAssembly.ts` together with the D2 hard-lock negative conversion.
  */
-const SCENE_BACKGROUND_SAFETY_POSITIVE = [
-  'Bright high-key airy background only; keep the protected product placeholder bright.',
-  'Do not render any text, letters, numbers, logo, watermark, price, plant, branch, leaf, feather, stone, pedestal, vase, bouquet, dried flowers, decorative object or extra object.',
-].join(' ')
 
 function object(value: unknown): JsonObject | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -439,31 +431,10 @@ export class ComfyProvider implements ImageProvider {
 
       // Scene mode previously rebuilt the positive prompt from the briefs, which
       // discarded any AI-authored positivePrompt. The prompt is now the source of
-      // truth; only the background-only safety suffix is appended.
-      const scenePositive = parsed.prompt.positivePrompt
-        .replace(/；用户文案：[^。]*/g, '')
-        .replace(/；副文案：[^。]*/g, '')
-        .trim()
-      const positive = sceneVariant ? [
-        scenePositive,
-        SCENE_BACKGROUND_SAFETY_POSITIVE,
-      ].filter(Boolean).join(' ') : [
-        parsed.prompt.positivePrompt.replace(/；用户文案：[^。]*/g, '').replace(/；副文案：[^。]*/g, ''),
-        ...parsed.prompt.subjectLocks,
-        'Do not render any text, letters, numbers, logo, watermark or price.',
-      ].join('；')
-      const sceneNegative = /[\u3400-\u9fff]/.test(parsed.prompt.negativePrompt)
-        ? 'low quality, blurry, underexposed'
-        : parsed.prompt.negativePrompt
-      const negative = sceneVariant
-        ? [
-          sceneNegative,
-          'text', 'letters', 'logo', 'watermark',
-          'extra product', 'duplicate product', 'altered product', 'changed pattern', 'distorted pattern',
-          'plant', 'branch', 'leaf', 'feather', 'stone', 'pedestal', 'vase', 'bouquet', 'dried flowers', 'decorative object', 'extra object',
-          'dark', 'gloomy', 'murky', 'depressing', 'underexposed',
-        ].join(', ')
-        : [parsed.prompt.negativePrompt, ...parsed.prompt.textExclusion, 'text', 'letters', 'logo', 'watermark'].join('，')
+      // truth; only the background-only safety suffix is appended. D2 also keeps
+      // L1/L2 hard locks out of the positive prompt; assembly converts them into
+      // negative phrasing instead.
+      const { positive, negative } = assembleComfyPrompts(parsed.prompt, Boolean(sceneVariant))
       const input: ComfyWorkflowInput = {
         image,
         positive,

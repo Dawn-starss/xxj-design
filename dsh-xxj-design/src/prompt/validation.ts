@@ -3,6 +3,7 @@ import { isConfirmedFact } from '../core/facts.ts'
 import type { PromptBuildInput, PromptValidationIssue, PromptValidationResult } from './types.ts'
 import type { StructuredPrompt } from '../core/types.ts'
 import { unique } from './local.ts'
+import { includesTerm, isUnconfirmedSensitiveUse } from './locks.ts'
 
 // Category profiles are intentionally extensible and may leave these lists empty.
 // Keep an independent conservative floor for factual material, craft and colour claims.
@@ -27,25 +28,6 @@ const SENSITIVE_PROMPT_TERMS = [
   'plated', 'gold plated', 'gold-plated', 'electroplated', 'brushed', 'polished', 'hammered', 'die-cast',
   '水晶紫', '紫色', '蓝色', '绿色', '红色', '粉色', '黑色', '白色', '灰色', '棕色', '黄色', '橙色',
 ]
-
-function normalizePromptTerm(text: string): string {
-  return text.toLocaleLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
-}
-
-function includesTerm(text: string, term: string): boolean {
-  const normalizedText = normalizePromptTerm(text)
-  const needle = normalizePromptTerm(term)
-  if (!needle) return false
-  if (/^[a-z0-9]+$/.test(needle)) {
-    const escaped = needle.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')
-    return new RegExp('(^|[^a-z0-9])' + escaped + '(?=$|[^a-z0-9])').test(normalizedText)
-  }
-  if (/^[a-z0-9 ]+$/.test(needle)) {
-    const escaped = needle.split(' ').map((part) => part.replace(/[.*+?^$(){}|[\]\\]/g, '\\$&')).join('\\s+')
-    return new RegExp('(^|[^a-z0-9])' + escaped + '(?=$|[^a-z0-9])').test(normalizedText)
-  }
-  return normalizedText.replace(/\s+/g, '').includes(needle.replace(/\s+/g, ''))
-}
 
 export function validatePromptFacts(
   input: PromptBuildInput, prompt: StructuredPrompt, now: Date = new Date(),
@@ -95,15 +77,14 @@ export function validatePromptFacts(
     ['sceneBrief', prompt.sceneBrief], ['lightingBrief', prompt.lightingBrief],
     ['compositionBrief', prompt.compositionBrief], ['colorBrief', prompt.colorBrief],
   ]
-  const approvedText = normalizePromptTerm(unique([
+  const approvedText = unique([
     ...usable.map((fact) => fact.value), '5%',
-  ]).join('\n'))
+  ]).join('\n')
   const categoryTerms = unique([...input.categoryProfile.materialTerms, ...input.categoryProfile.craftTerms])
   const unconfirmedFactValues = unique(facts.filter((fact) => !isConfirmedFact(fact)).map((fact) => fact.value))
   const unconfirmedObservedVisuals = unique(input.productFacts.observedVisuals)
   for (const [field, text] of proseFields) {
     if (field === 'negativePrompt') continue
-    const normalized = text.toLocaleLowerCase()
     for (const value of unconfirmedObservedVisuals) {
       if (includesTerm(text, value) && !includesTerm(approvedText, value)) {
         issues.push({ severity: 'error', code: 'UNCONFIRMED_OBSERVED_VISUAL', message: '提示词含未确认视觉观察：' + value, field })
@@ -115,7 +96,7 @@ export function validatePromptFacts(
       }
     }
     for (const term of SENSITIVE_PROMPT_TERMS) {
-      if (includesTerm(text, term) && !includesTerm(approvedText, term)) {
+      if (includesTerm(text, term) && !includesTerm(approvedText, term) && isUnconfirmedSensitiveUse(text, term)) {
         issues.push({ severity: 'error', code: 'UNCONFIRMED_SENSITIVE_TERM', message: '提示词含未确认敏感宣称：' + term, field })
       }
     }
@@ -143,4 +124,11 @@ export function validatePromptFacts(
     }
   }
   return { valid: issues.length === 0, issues, checkedFactKeys: usable.map((fact) => fact.key), checkedAt: now.toISOString() }
+}
+
+/** Field-level view used by D2 partial rollback; only issues owned by `field` are returned. */
+export function validatePromptField(
+  input: PromptBuildInput, prompt: StructuredPrompt, field: string, now: Date = new Date(),
+): PromptValidationIssue[] {
+  return validatePromptFacts(input, prompt, now).issues.filter((issue) => issue.field === field)
 }

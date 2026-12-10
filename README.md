@@ -71,13 +71,14 @@ node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/<file>.
 ## 当前进度（2026-12-10）
 
 - 阶段 0～2 已完成；最小完整商品页 Demo 已用本机 ComfyUI 与自编场景工作流真实跑通全链：三方向样张 → 自动选向 → 本机生产 → 审稿 `passed` → 发布就绪 → `complete-v1` 完整目录交付（任务 `agent_task_f7867430a493b1ac47b64698`，revision 12）。证据：`dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`。
-- 2026-12-10：D7 断裂接线完成——用户指定风格 `preferredStyleId` 优先于方向派生风格；交付条目写入语义 `directionId` 与真实 `styleDirectionId`；生产链把方向/风格传入 `buildPrompt`（prompt-v5）；资产矩阵可经 `assetMatrix` + `platform` 接管交付槽位；scene 分支保留 AI 正向提示词，仅追加背景安全后缀。
+- 2026-12-10：D7 断裂接线完成——用户指定风格 `preferredStyleId` 优先于方向派生风格；交付条目写入语义 `directionId` 与真实 `styleDirectionId`；生产链把方向/风格传入 `buildPrompt`（当时 prompt-v5）；资产矩阵可经 `assetMatrix` + `platform` 接管交付槽位；scene 分支保留 AI 正向提示词，仅追加背景安全后缀。
 - 2026-12-10：第 1.5 步只写不读观测层落地——`agent-learning.sqlite` 新增 `recipe_observations`，只在终态写入，无读取 API，写失败不阻断交付；provenance 字段由生产路由补齐。
 - 2026-12-10：D7 真实全链冒烟通过——`.e2e/demo-2026-12-10-d7c`，phase `completed`，review `passed`，`preferredStyleId=bright-commerce` 生效，方向/风格分离断言通过，终态写入 2 条 `recipe_observations`（hero / usage-scene）。
 - 2026-12-10：D1 第 1 批落地——AI 方向三候选、AI 标题/卖点、AI other 槽位模块大纲；三者均有严格事实/格式校验与显式 fallback；Host 新增 `direction-planning.js` / `copy-planning.js` / `module-planning.js` 三个会话模型适配器。
+- 2026-12-11：D2 事实锁分层落地——L1 商品 / L2 事实 / L3 场景 / L4 风格四层锁；硬锁移出正向提示词；敏感词只拦断言性用法；AI patch 字段级回退；仅 `user` / `image` 高置信事实可断言；prompt 升至 v6。
 - 方向评分器已升级 version 3：修正 `edgeDensity` 量纲与展示指标钳制，70/80 阈值未降，version 2 历史证据仍可复核。证据：`.e2e/DIRECTION_SCORER_V3_20261208.md`。
-- 当前测试基线：核心全量 **613/613**、Host 全量 **226/226**、preset 4/4，均 0 fail；核心 typecheck/build 通过。
-- 当前执行计划：`IMPLEMENTATION_PLAN.md` §8 决策落地（D1–D8）与批次 1～4；D7 与 D1 第 1 批已落地，下一步是 DSH Desktop 真实模型实跑与剩余策划项评估。`WORK_PLAN.md` 仍为阶段级路线与质量门槛。
+- 当前测试基线：核心全量 623 项中 **622 通过**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正；修正后关键回归 **108/108**）、Host 全量 **226/226**、preset 4/4；核心 typecheck/build 通过。
+- 当前执行计划：`IMPLEMENTATION_PLAN.md` §8 决策落地（D1–D8）与批次 1～4；D7、D1 第 1 批与 D2 已落地，下一步是 D4 看图打磨环；真实 DSH Desktop + 真实模型验收按用户要求整体完成后统一执行。`WORK_PLAN.md` 仍为阶段级路线与质量门槛。
 - 商品套图/详情模块的外部产品结构对标（仅取后端契约缺口，不复制界面）：`.e2e/DESIGNKIT_BENCHMARK_20261209.md`。
 
 后续阶段 2 验收直接使用 DSH Desktop 与真实模型，不再以 Web/mock 验收替代。当前冻结基线为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`。插件管理器真实桌面恢复已验证：preset 与 Host 的停用/启用均返回 `applied`，其他插件安装与探针安装/移除正常；全模式技能加载与 local-only 商品理解仍待桌面复验。
