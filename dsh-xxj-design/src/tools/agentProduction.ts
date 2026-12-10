@@ -14,6 +14,7 @@ import {
   type AgentTaskState,
 } from '../agent/interaction.ts'
 import type { AgentDirectoryCleanupToken } from '../agent/packageDirectory.ts'
+import type { AgentPolishRecord } from '../agent/polish.ts'
 import { cleanupAgentCompletePackage, createAgentCompletePackage } from '../agent/packageDelivery.ts'
 import type { AgentPackageArtifacts } from '../agent/packageArchive.ts'
 import { summarizeAgentDelivery, type AgentDeliveryContract, type AgentDeliverySummary } from '../agent/delivery.ts'
@@ -91,6 +92,7 @@ export interface AgentProductionToolResult {
   readonly packageContentsHash?: string
   readonly deliverySummary?: AgentDeliverySummary
   readonly delivery?: AgentDeliveryContract
+  readonly polish?: AgentPolishRecord
   readonly warnings?: readonly string[]
 }
 
@@ -128,6 +130,7 @@ function summarize(state: AgentTaskState): AgentProductionToolResult {
     ...(state.packageManifest?.contentsHash ? { packageContentsHash: state.packageManifest.contentsHash } : {}),
     ...(state.packageManifest?.warnings?.length ? { warnings: state.packageManifest.warnings } : {}),
     ...(summarizeAgentDelivery(state.delivery) ? { deliverySummary: summarizeAgentDelivery(state.delivery)! } : {}),
+    ...(state.polish ? { polish: state.polish } : {}),
   })
 }
 

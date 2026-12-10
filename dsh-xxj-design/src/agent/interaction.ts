@@ -12,6 +12,11 @@ import { buildDirectionCandidates, type DirectionCandidate } from '../strategy/d
 import { normalizeAgentProductAnalyses } from './productAnalysisValidation.ts'
 import { blockingQuestionsFromUnderstanding, productFactsFromUnderstanding, productUnderstandingHash, productUnderstandingSchema, userRequirementsSchema, type ProductUnderstanding, type UserRequirements } from './understanding.ts'
 import {
+  agentPolishRecordSchema,
+  requiresHumanAfterPolish,
+  type AgentPolishRecord,
+} from './polish.ts'
+import {
   agentDirectionSampleEvidenceSchema,
   assertVerifiedAgentDirectionSampleEvidence,
   verifyAgentDirectionSampleEvidence,
@@ -395,6 +400,7 @@ const agentProductionRunEvidenceSchema = z.object({
   categoryProfile: categoryProfileSchema,
   assets: z.array(agentAssetReferenceSchema).min(1),
   execution: agentProductionExecutionSchema.optional(),
+  polish: agentPolishRecordSchema.optional(),
 }).strict()
 
 export const agentReviewIssueSchema = z.object({
@@ -621,6 +627,7 @@ export const agentTaskStateSchema = z.object({
   attempts: z.array(agentProductionAttemptSchema),
   delivery: agentDeliveryContractSchema.optional(),
   productionRun: agentProductionRunEvidenceSchema.optional(),
+  polish: agentPolishRecordSchema.optional(),
   stateSignature: sha256Hex.optional(),
   review: agentReviewStateSchema,
   publishReadiness: AgentPublishReadinessSchema.optional(),
@@ -1023,6 +1030,7 @@ export type VerifiedAgentProductionRun = Readonly<{
   categoryProfile: CategoryProfile
   assets: VerifiedAgentAssetReferences
   execution?: AgentProductionExecution
+  polish?: AgentPolishRecord
   [verifiedProductionRunBrand]: true
 }>
 
@@ -1040,6 +1048,7 @@ export interface AgentProductionContext {
 export interface AgentProductionOutput {
   readonly assets: readonly AgentAssetReference[]
   readonly execution?: AgentProductionExecution | undefined
+  readonly polish?: AgentPolishRecord | undefined
 }
 
 export type AgentAssetProducer = (context: AgentProductionContext) => Promise<AgentAssetReference[] | AgentProductionOutput> | AgentAssetReference[] | AgentProductionOutput
@@ -1337,6 +1346,9 @@ export async function runAgentProduction(state: AgentTaskState, producer: AgentA
   })
   const produced = await producer(context)
   const assets = await verifyAgentAssetReferences(Array.isArray(produced) ? produced : produced.assets)
+  const polish = Array.isArray(produced) || produced.polish === undefined
+    ? undefined
+    : agentPolishRecordSchema.parse(produced.polish)
   const productionExecution = Array.isArray(produced) ? execution : produced.execution ?? execution
   const verifiedExecution = productionExecution ? verifyAgentProductionExecution(productionExecution, assets) : undefined
   assertAgentAssetsMatchDelivery(current.delivery, assets)
@@ -1355,6 +1367,7 @@ export async function runAgentProduction(state: AgentTaskState, producer: AgentA
     categoryProfile: current.categoryProfile!,
     assets,
     ...(verifiedExecution ? { execution: verifiedExecution } : {}),
+    ...(polish ? { polish } : {}),
   }
   const run = deepFreeze(evidence) as unknown as VerifiedAgentProductionRun
   verifiedProductionRuns.add(run)
@@ -1890,13 +1903,18 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
         categoryProfile: next.categoryProfile!,
         assets,
         ...(run.execution ? { execution: run.execution } : {}),
+        ...(run.polish ? { polish: run.polish } : {}),
       }
+      if (run.polish) next.polish = run.polish
       next.review = { status: 'not-started', assetIds: assets.map((asset) => asset.assetId) }
       if (next.delivery) next.delivery = bindAgentDeliveryAssets(next.delivery, assets, 'not-started')
       break
     }
     case 'review-completed':
       if (next.assets.length === 0) throw new Error('Review requires produced assets')
+      if (event.status === 'passed' && requiresHumanAfterPolish(next.polish)) {
+        throw new Error('Review cannot pass while visual polish findings remain; mark the task needs-human')
+      }
       if (event.status === 'passed') {
         next.phase = 'packaging'
         next.review = {
