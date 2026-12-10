@@ -336,6 +336,15 @@ export const agentProductionExecutionSchema = z.object({
     fallbackUsed: z.boolean(),
     cloudCalls: z.number().int().nonnegative(),
     model: nonEmptyString.optional(),
+    // Optional provenance for the write-only recipe observation layer. Old states
+    // and providers that cannot report it remain valid; the observation layer skips
+    // assets whose provenance is incomplete instead of inventing values.
+    workflowId: nonEmptyString.optional(),
+    workflowHash: sha256Hex.optional(),
+    promptHash: sha256Hex.optional(),
+    promptVersion: nonEmptyString.optional(),
+    promptSource: z.enum(['ai', 'fallback']).optional(),
+    seed: nonNegativeInt.optional(),
   }).strict()).min(1),
 }).strict()
 

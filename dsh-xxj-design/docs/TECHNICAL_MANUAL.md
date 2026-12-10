@@ -30,6 +30,7 @@
 - 不可变的完整交付计划：动态主图/详情图、标题候选、卖点、属性、SKU、物流、发布检查与 SKU 源图映射。
 - local 生产、配置级云授权、逐资产路由证据；现有 mixed 仍为“云端失败后暂停或回退本地”，正在按用户新决策重构为本地预处理→云端最终生成→本地后处理的互补流水线。
 - 资产审查、交付文件夹、目录成员与字节复验、已完成任务冷恢复。
+- 只写不读的 recipe 观测：`recipe_observations` 表、终态写入、无读取 API；写库失败只告警，不阻断交付。
 - 文件状态签名、单调 revision 锚点、跨进程 SQLite 租约、CAS 提交与发布回执恢复。
 
 ### 2.2 尚未实现或尚未验收
@@ -56,7 +57,7 @@
 
 | 维度 | 状态 | 当前证据 | 未覆盖边界 |
 | --- | --- | --- | --- |
-| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线与阶段 2 理解契约代码/离线完成 | 核心全量 588/588/0/0（含详情契约、长图合成、交付接线与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 直出提示词与自适应工作流 |
+| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线与阶段 2 理解契约代码/离线完成 | 核心全量 593/593/0/0（含详情契约、长图合成、交付接线与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 直出提示词与自适应工作流 |
 | DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付与 schema 14 迁移 | 宿主全量 212/212/0/0（含会话模型提示词适配器、方向/风格接线与用户风格优先级）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；模型生成停止路径与真实 ComfyUI E2E |
 | 方向采样 | 已实现 | 健康检查、ProviderContext、超时 abort、发布锁与失败路径回归通过 | 当前版本真实 ComfyUI 全链 |
 | 生产与交付 | local 与现有 mixed 代码/离线已完成；互补型 mixed 与 cloud-only 待实现 | taskId/attempt 隔离、失败关闭、package 恢复、completed 幂等、publish-ready 门禁；完整目录含资产/来源/预览/证据 | 本地预处理流水线、cloud-only、互补型 mixed、真实 ComfyUI/云端 E2E |
@@ -534,7 +535,7 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 | 3C 第一轮独立复审 | NO-GO：P0=4、P1=1、P2=3 |
 | 3C 第二轮独立复审 | P0=0；原 P1 已关闭；剩余 production warnings 持久化 P2 与少量 adopt 组合覆盖缺口 |
 | 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见 `docs/archive/2026-12-10-superseded/dsh-xxj-design-HANDOFF.md` 与历史 manifest |
-| 当前基线（2026-12-10） | 核心全量 588/588、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。D7 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
+| 当前基线（2026-12-10） | 核心全量 593/593、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。D7 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
 
 历史 5 个 Windows 符号链接 skip 已改用 junction fallback 实际执行对应链接拒绝边界；当前核心与宿主全量均为 0 skip，不再把历史 skip 当作当前未覆盖状态。
 

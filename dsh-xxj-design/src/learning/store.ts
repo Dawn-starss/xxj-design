@@ -26,6 +26,7 @@ import {
 } from './agentLearning.js'
 import { applyLearningSchema } from './schema.js'
 import type { PromptAuditRecord } from '../prompt/types.js'
+import type { RecipeObservationInput } from './recipeObservation.js'
 
 export interface LearningStore {
   readonly databasePath: string
@@ -46,6 +47,8 @@ export interface LearningStore {
   hasDirectionChoice(id: string): boolean
   recordStyleFeedback(input: RecordStyleFeedbackInput): StyleFeedback
   recordLearningEvent(input: RecordLearningEventInput): LearningEvent
+  /** Write-only recipe observation; no read accessor exists by design. */
+  recordRecipeObservation(input: RecipeObservationInput): void
   prepareAgentLearningEvent(input: AgentLearningEventInput): AgentLearningEventRecord
   applyAgentLearningEvent(id: string): AgentLearningEventRecord
   listAgentLearningEvents(taskId?: string): AgentLearningEventRecord[]
@@ -484,6 +487,45 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
     })
   }
 
+  /**
+   * Write-only observation. There is deliberately no getter/list method for this
+   * table; any read path waits for the full recipe library (D6) and an independent
+   * review. `INSERT OR IGNORE` keeps terminal retries idempotent.
+   */
+  function recordRecipeObservation(input: RecipeObservationInput): void {
+    database.prepare(`INSERT OR IGNORE INTO recipe_observations (
+      observation_id, task_id, recorded_at, category_id, module_ids,
+      style_id, style_version, direction_id, provider_id, workflow_id, workflow_hash,
+      source, model, seed, prompt_hash, prompt_version, copy_hash,
+      outcome, review_status, scores, failure_code, failure_dimension, asset_hashes, reliability
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      input.observationId,
+      input.taskId,
+      input.recordedAt,
+      input.categoryId,
+      JSON.stringify(input.moduleIds),
+      input.styleId,
+      input.styleVersion,
+      input.directionId ?? null,
+      input.providerId,
+      input.workflowId,
+      input.workflowHash,
+      input.source,
+      input.model ?? null,
+      input.seed ?? null,
+      input.promptHash,
+      input.promptVersion ?? null,
+      input.copyHash ?? null,
+      input.outcome,
+      input.reviewStatus,
+      input.scores ? JSON.stringify(input.scores) : null,
+      input.failureCode ?? null,
+      input.failureDimension ?? null,
+      input.assetHashes ? JSON.stringify(input.assetHashes) : null,
+      input.reliability,
+    )
+  }
+
   function getStylePlanningContext(categoryId?: string): StylePlanningContext {
     const scopes = categoryId === undefined ? ['global'] : [`category:${categoryId}`, 'global']
     for (const scope of scopes) {
@@ -741,6 +783,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
       })
     },
     recordLearningEvent,
+    recordRecipeObservation,
     prepareAgentLearningEvent,
     applyAgentLearningEvent,
     listAgentLearningEvents(taskId) {

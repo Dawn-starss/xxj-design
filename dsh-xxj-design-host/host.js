@@ -22,6 +22,8 @@ import {
   safelyRemoveAgentDirectory,
   safelyRemoveEmptyAgentDirectory,
   buildPrompt,
+  PROMPT_VERSION,
+  stableJson,
   composeAgentDetailPage,
   defaultDetailPagePath,
   getStyle,
@@ -1128,6 +1130,8 @@ export function createAgentHostTools(ctx, config = {}) {
           // Adaptive prompt: the session model may author descriptive fields only; core
           // re-validates the patch and falls back to local rules when it does not pass.
           let structuredPrompt = buildStructuredPrompt(spec, facts, context.categoryProfile, directionContext)
+          let promptSource = 'fallback'
+          let promptVersion = PROMPT_VERSION
           const promptAdapter = createSessionPromptAdapter({ ctx, agent: sessionAgent })
           if (promptAdapter) {
             // The signed delivery item already carries the effective style (user
@@ -1146,10 +1150,14 @@ export function createAgentHostTools(ctx, config = {}) {
                 ...(executionSettings?.workflowId ? { workflowVersion: executionSettings.workflowId } : {}),
               }, { adapter: promptAdapter, signal })
               structuredPrompt = built.prompt
+              promptSource = built.generation.mode === 'ai' ? 'ai' : 'fallback'
+              promptVersion = built.audit.version
             } catch {
               // buildPrompt already stamped an explicit fallback flag into uncertaintyFlags.
             }
           }
+          // Hash only; the observation layer never stores prompt text.
+          const promptHash = sha256(stableJson(structuredPrompt))
           const request = {
             idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + ':' + spec.id,
             assetSpec: spec,
@@ -1206,6 +1214,12 @@ export function createAgentHostTools(ctx, config = {}) {
             fallbackUsed: attempts.length > 1,
             cloudCalls: failedCloudCalls + (result.providerId === 'openai-compat' ? Math.max(1, Number(result.usage?.cloudCalls) || 0) : Number(result.usage?.cloudCalls) || 0),
             ...(result.model ? { model: result.model } : {}),
+            workflowId: result.workflowId || request.workflowId,
+            ...(result.provenance?.workflowHash ? { workflowHash: result.provenance.workflowHash } : {}),
+            promptHash,
+            promptVersion,
+            promptSource,
+            ...(result.seed === undefined ? {} : { seed: result.seed }),
           })
         }
       }

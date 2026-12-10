@@ -10,6 +10,7 @@ import { AGENT_DELIVERY_PACKAGE_STATE_SCHEMA_VERSION, AGENT_LEARNING_RECEIPT_SCH
 import { signCanonicalPayload, verifyCanonicalPayloadSignature } from './stateSigning.ts'
 import type { LearningStore } from '../learning/store.ts'
 import { assertCompletedAgentLearningProjection, recoverAgentLearningProjection } from './learningProjection.ts'
+import { recordTaskRecipeObservations } from '../learning/recipeObservationTask.ts'
 
 const nonEmptyString = z.string().trim().min(1)
 const taskIdPattern = /^agent_task_[a-f0-9]{24}$/
@@ -392,8 +393,25 @@ export class FileAgentTaskStateStore {
     this.queues.set(state.taskId, next)
     try {
       await next
+      this.recordTerminalRecipeObservations(state)
     } finally {
       if (this.queues.get(state.taskId) === next) this.queues.delete(state.taskId)
+    }
+  }
+
+  /**
+   * Recipe observations are a write-only side channel. They are recorded only
+   * after a terminal state is fully persisted; a failure here must never
+   * invalidate the saved task or the delivered package.
+   */
+  private recordTerminalRecipeObservations(state: AgentTaskState): void {
+    if (!this.learningStore) return
+    if (state.phase !== 'completed' && state.phase !== 'failed') return
+    try {
+      recordTaskRecipeObservations(this.learningStore, state)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      console.warn('[xxj-design] recipe observation skipped for ' + state.taskId + ': ' + detail)
     }
   }
 

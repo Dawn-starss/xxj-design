@@ -304,6 +304,41 @@ export const learningMigrations: readonly LearningMigration[] = [
       `)
     },
   },
+  {
+    version: 9,
+    name: 'recipe-observations-write-only',
+    up(database) {
+      database.exec(`
+        CREATE TABLE recipe_observations (
+          observation_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          recorded_at TEXT NOT NULL,
+          category_id TEXT NOT NULL,
+          module_ids TEXT NOT NULL,
+          style_id TEXT NOT NULL,
+          style_version INTEGER,
+          direction_id TEXT,
+          provider_id TEXT NOT NULL,
+          workflow_id TEXT NOT NULL,
+          workflow_hash TEXT NOT NULL,
+          source TEXT NOT NULL CHECK (source IN ('ai', 'fallback')),
+          model TEXT,
+          seed INTEGER,
+          prompt_hash TEXT NOT NULL,
+          prompt_version TEXT,
+          copy_hash TEXT,
+          outcome TEXT NOT NULL CHECK (outcome IN ('passed', 'failed')),
+          review_status TEXT NOT NULL CHECK (review_status IN ('passed', 'needs-human', 'failed')),
+          scores TEXT,
+          failure_code TEXT,
+          failure_dimension TEXT,
+          asset_hashes TEXT,
+          reliability TEXT NOT NULL CHECK (reliability IN ('verified', 'unverified'))
+        );
+        CREATE INDEX recipe_observations_category_idx ON recipe_observations(category_id);
+      `)
+    },
+  },
 ]
 
 export function applyLearningSchema(database: DatabaseSync): void {

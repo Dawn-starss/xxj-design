@@ -336,7 +336,7 @@ test('v7 to v8 migration preserves outbox and generic learning rows and enables 
     const check = new DatabaseSync(databasePath)
     try {
       const migrations = check.prepare('SELECT version FROM schema_migrations ORDER BY version').all() as { version: number }[]
-      assert.equal(migrations.at(-1)?.version, 8)
+      assert.equal(migrations.at(-1)?.version, 9)
       assert.equal((check.prepare('SELECT COUNT(*) AS count FROM agent_learning_outbox').get() as { count: number }).count, 2)
       assert.equal((check.prepare('SELECT COUNT(*) AS count FROM learning_events').get() as { count: number }).count, 2)
       assert.equal((check.prepare('SELECT event_type FROM learning_events WHERE id = ?').get('legacy-learning') as { event_type: string }).event_type, 'generation')

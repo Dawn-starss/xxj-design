@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readFileSync as read, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { apply } from '../index.js'
 import { createSkillContext } from './test-skill-context.mjs'
@@ -236,6 +237,14 @@ try {
   assert.ok(finalState.packagePath && existsSync(finalState.packagePath), 'package was not written')
   assert.equal(lstatSync(finalState.packagePath).isDirectory(), true, 'delivery must be an openable folder')
   assert.equal(finalState.packageManifest.packageFormat, 'complete-v1')
+  // Step 1.5: a terminal task must write at least one write-only recipe observation.
+  const learningDb = new DatabaseSync(join(stateDirectory, 'agent-learning.sqlite'))
+  try {
+    const recipeRow = learningDb.prepare('SELECT COUNT(*) AS count FROM recipe_observations').get()
+    assert.ok(Number(recipeRow.count) >= 1, 'completed task must record at least one recipe observation')
+  } finally {
+    learningDb.close()
+  }
   // The manifest binds contents to the revision/state hash that existed at packaging
   // time; verification must use that same binding, not the post-package state.
   const packageBinding = {

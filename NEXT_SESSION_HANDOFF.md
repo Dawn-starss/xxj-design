@@ -40,6 +40,7 @@
 - **用户指定风格 `preferredStyleId`**：已进 `userRequirementsSchema` 与 Host 工具 Schema，用户选择优先于方向派生风格，未知 ID 失败关闭
 - **方向与风格进入提示词**：交付条目写入 `directionId` 与真实 `styleDirectionId`；生产链解析完整方向并传给 `buildPrompt`（prompt-v5）
 - **scene 分支 AI 正向提示词**：ComfyProvider 不再用 brief 重建正向词，AI `positivePrompt` 直达工作流，本地仅追加背景安全约束
+- **只写不读观测层（第 1.5 步）**：`recipe_observations` 表 + `recordRecipeObservation`；终态后写入，无读取 API，写失败不阻断交付
 
 ### 仍未接线
 
@@ -128,7 +129,7 @@ AI 目前只参与：商品理解候选、需求提取、答案、提示词撰�
 
 ## 6. 当前基线
 
-- 核心全量：**588/588**，0 skip（D7 新增 6 项：交付接线 5 + scene AI 正向词 1；归档核心 `SKILL.md` 时移除其 1 项契约测试）
+- 核心全量：**593/593**，0 skip（D7 +6，归档核心 `SKILL.md` −1，第 1.5 步观测层 +5）
 - Host 全量：**212/212**，0 fail（新 dist + 用户风格优先级修正后复跑）
 - 核心 typecheck / build：通过
 - 真实全链（D7 前）：`.e2e/demo-2026-12-09-pipeline`，phase `completed`，含完整目录与长图
@@ -212,7 +213,7 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 ### 第 1 步｜修复断裂（D7，全部做）——已完成 2026-12-10
 
-已落地并回归：`preferredStyleId`、方向 `styleId/styleVersion`、`AssetSpec.directionId/moduleId/layoutId`、交付写入方向与风格、生产读取并传入 `buildPrompt`、资产矩阵接入、两个 P0。核心 588/588、Host 212/212。真实 ComfyUI 冒烟因服务挂起阻塞，待重启后重跑；下一步从第 2 步开始。
+已落地并回归：`preferredStyleId`、方向 `styleId/styleVersion`、`AssetSpec.directionId/moduleId/layoutId`、交付写入方向与风格、生产读取并传入 `buildPrompt`、资产矩阵接入、两个 P0。核心 593/593、Host 212/212。真实 ComfyUI 冒烟因服务挂起阻塞，待重启后重跑；下一步从第 2 步开始。
 
 1. `userRequirementsSchema` 增加可选 `preferredStyleId`
 2. `DirectionCandidate` 增加 `styleId` / `styleVersion`

@@ -5,7 +5,7 @@
 ## 当前状态（2026-12-10）
 
 - **工具**：Host 注册 16 个（15 个业务工具 + 1 个全局技能加载工具）。
-- **基线**：核心 588/588、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。
+- **基线**：核心 593/593、Host 212/212、preset 4/4，均 0 fail / 0 skip；核心 typecheck/build 通过。
 - **D7 已接线**：用户指定风格优先、方向/风格进入交付与提示词、资产矩阵接管槽位、scene 分支保留 AI 正向提示词。
 - **真实全链**：2026-12-09 最小完整交付层已跑通并交付 `complete-v1`；2026-12-10 的 D7 冒烟因 ComfyUI 服务挂起阻塞，待用户重启后重跑。
 - **权威文档**：根目录 `IMPLEMENTATION_PLAN.md`（计划）、`NEXT_SESSION_HANDOFF.md`（交接/基线）、`dsh-xxj-design/docs/TECHNICAL_MANUAL.md`（技术契约）。

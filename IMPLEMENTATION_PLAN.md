@@ -42,7 +42,7 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归：核心 typecheck/build 通过；核心全量 **588/588**（含新增契约、合成与标题回归）；Host 全量 **212/212**。
+- 当前回归：核心 typecheck/build 通过；核心全量 **593/593**（含新增契约、合成与标题回归）；Host 全量 **212/212**。
 
 尚未完成：
 
@@ -1018,9 +1018,18 @@ interface RecipeObservation {
 | 影响当前生成 | 只写不读，无读取路径 |
 | 重放产生重复 | `observationId` 主键 + `INSERT OR IGNORE` |
 
+**落地记录（2026-12-10）**
+
+- 迁移 v9：`src/learning/schema.ts` 新建 `recipe_observations`，`source` / `outcome` / `review_status` / `reliability` 均带 CHECK。
+- 公共写入：`src/learning/recipeObservation.ts` 只导出 `recordRecipeObservation`；`src/learning/recipeObservationTask.ts` 为内部终态适配器，不导出到包入口。
+- 存储：`LearningStore.recordRecipeObservation` 只做 `INSERT OR IGNORE`，无任何读取方法。
+- 触发：`FileAgentTaskStateStore.save` 仅在 `completed` / `failed` 成功落盘后调用；写库失败只告警，不影响任务与交付。
+- Provenance：`agentProductionExecutionSchema` 路由新增可选 `workflowId` / `workflowHash` / `promptHash` / `promptVersion` / `promptSource` / `seed`；Host 生产链填充，ComfyProvider 结果补充 checkpoint 模型名。
+- 测试：`tests/recipe-observation.test.ts` 5 项；`tests/agent-e2e`、`tests/agent-production-execution` 复跑通过；真实冒烟脚本新增 `recipe_observations` 行数断言。
+
 ## 9. 立即下一步
 
-批次 0～5 的代码与契约已落地；2026-12-09 真实全链已跑通（核心 588/588、Host 212/212）。2026-12-10 的 D7 真实冒烟因 ComfyUI 服务挂起阻塞（方向样张第 3 张轮询超时，`/interrupt` 无效），待重启后重跑，不得用 12-09 旧证据替代 D7 验收。
+批次 0～5 的代码与契约已落地；2026-12-09 真实全链已跑通（核心 593/593、Host 212/212）。2026-12-10 的 D7 真实冒烟因 ComfyUI 服务挂起阻塞（方向样张第 3 张轮询超时，`/interrupt` 无效），待重启后重跑，不得用 12-09 旧证据替代 D7 验收。
 
 按 2026-12-10 决策，下一步严格按以下顺序推进：
 
@@ -1034,9 +1043,9 @@ interface RecipeObservation {
 6. 资产矩阵接入交付槽位
 7. 同时修复 §8.0 的两个缺陷（scene 分支丢弃 AI 正向提示词、方向从未进入提示词）
 
-**验证（2026-12-10）**：核心 588/588、Host 212/212、preset 4/4；新增 `tests/delivery-wiring.test.ts` 5 项与 scene AI 正向词 1 项。真实 ComfyUI 冒烟未完成，阻塞原因见 §9 开头。
+**验证（2026-12-10）**：核心 593/593、Host 212/212、preset 4/4；新增 `tests/delivery-wiring.test.ts` 5 项与 scene AI 正向词 1 项。真实 ComfyUI 冒烟未完成，阻塞原因见 §9 开头。
 
-**第 1.5 步｜只写不读观测层（可与后续并行）**
+**第 1.5 步｜只写不读观测层（已完成 2026-12-10）**
 
 - 新建 `src/learning/recipeObservation.ts`，只导出 `recordRecipeObservation`
 - 在现有 `agent-learning.sqlite` 增加 `recipe_observations` 表，不新建第二套存储
@@ -1044,6 +1053,8 @@ interface RecipeObservation {
 - **禁止自由文本**：不存商品事实、用户答案、文案全文、提示词全文、绝对路径
 - 只写不读：不导出任何查询 API，`LearningStore` 不增加读取方法，测试断言导出集合无读取函数
 - 按 `observation_id` 主键 + `INSERT OR IGNORE` 幂等；写库失败只记警告，不阻断交付
+
+验证：核心全量 593/593；新增 `tests/recipe-observation.test.ts` 5/5；`agent-e2e` 与 `agent-production-execution` 复跑通过；真实冒烟结果见 §6 交接文档。
 
 **第 2 步｜AI 主导策划全链（D1）**
 

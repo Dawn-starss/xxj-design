@@ -39,7 +39,7 @@ test('migrations apply once across repeated opens', () => withStore((store, data
     const db = new DatabaseSync(path)
     try {
       const migrations = db.prepare('SELECT version, COUNT(*) AS count FROM schema_migrations GROUP BY version').all()
-      assert.deepEqual(migrations.map(row => ({ ...row })), [{ version: 1, count: 1 }, { version: 2, count: 1 }, { version: 3, count: 1 }, { version: 4, count: 1 }, { version: 5, count: 1 }, { version: 6, count: 1 }, { version: 7, count: 1 }, { version: 8, count: 1 }])
+      assert.deepEqual(migrations.map(row => ({ ...row })), [{ version: 1, count: 1 }, { version: 2, count: 1 }, { version: 3, count: 1 }, { version: 4, count: 1 }, { version: 5, count: 1 }, { version: 6, count: 1 }, { version: 7, count: 1 }, { version: 8, count: 1 }, { version: 9, count: 1 }])
       assert.equal(reopened.getLearningSummary().promptRuns, 0)
     } finally { db.close() }
   } finally { reopened.close() }

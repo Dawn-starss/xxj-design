@@ -574,10 +574,14 @@ export class ComfyProvider implements ImageProvider {
       throw new AggregateError(cleanupErrors, 'ComfyProvider post-publication cleanup failed; published asset retained at ' + outputPath + (backupDirectory ? '; backup retained at ' + backupDirectory : ''))
     }
 
+    const checkpointNode = Object.values(workflow.prompt).find((node) => node.class_type === 'CheckpointLoaderSimple')
+    const checkpointName = typeof checkpointNode?.inputs?.ckpt_name === 'string' ? checkpointNode.inputs.ckpt_name : undefined
+
     return {
       assetId,
       providerId: this.id,
       workflowId: workflow.meta.id,
+      ...(checkpointName ? { model: checkpointName } : {}),
       seed: parsed.seed ?? 1,
       outputPaths: [outputPath],
       editableLayers: ['headline', 'subline'],
