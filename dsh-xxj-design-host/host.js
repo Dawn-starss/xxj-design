@@ -7,6 +7,8 @@ import { createSessionPromptAdapter } from './prompt-adapter.js'
 import { createSessionDirectionPlanningAdapter } from './direction-planning.js'
 import { createSessionCopyPlanningAdapter } from './copy-planning.js'
 import { createSessionModulePlanningAdapter } from './module-planning.js'
+import { createSessionPolishReviewAdapter } from './polish-review.js'
+import { runPolishLoop } from './polish-loop.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -1036,7 +1038,8 @@ export function createAgentHostTools(ctx, config = {}) {
     }
     return analyses
   }
-  const producer = async (context) => {
+  let polishRun = { revisions: new Map(), only: undefined, variant: 'base', stagingDirectory: undefined }
+  const produce = async (context) => {
     const persisted = await loadTaskForTool(context.taskId)
     const productionAttempt = assertHostProductionAttempt(context, persisted)
     const signal = executionContext.getStore()?.signal
@@ -1044,13 +1047,16 @@ export function createAgentHostTools(ctx, config = {}) {
     const guiService = resolved.getGuiService ? resolved.getGuiService() : undefined
     const executionSettings = guiService ? await guiService.getExecutionSettings() : undefined
     assertOutputRootUnchanged()
-    const stagingDirectory = mkdtempSync(join(resolved.outputDirectory, '.agent-production-staging-'))
+    const stagingDirectory = polishRun.stagingDirectory ?? mkdtempSync(join(resolved.outputDirectory, '.agent-production-staging-'))
+    if (!polishRun.stagingDirectory) polishRun.stagingDirectory = stagingDirectory
     const assets = []
     const routes = []
-    let stagingToken
+    let stagingToken = stagingCleanupTokens.get(stagingDirectory)
     try {
-      stagingToken = await resolved.createAgentDirectoryCleanupToken(stagingDirectory, outputCanonicalDirectory, 'Production staging directory')
-      stagingCleanupTokens.set(stagingDirectory, stagingToken)
+      if (!stagingToken) {
+        stagingToken = await resolved.createAgentDirectoryCleanupToken(stagingDirectory, outputCanonicalDirectory, 'Production staging directory')
+        stagingCleanupTokens.set(stagingDirectory, stagingToken)
+      }
       const productionProvider = createProductionProvider(stagingDirectory, executionSettings)
       let cloudProvider
       let cloudConstructionFailure = false
@@ -1072,6 +1078,7 @@ export function createAgentHostTools(ctx, config = {}) {
         const plannedItems = planned?.imagePlan.items.map(({ slotId: _slotId, sequence: _sequence, ...spec }) => spec)
           ?? plannedSpecs(facts, context.categoryProfile, direction.candidateId)
         for (const spec of plannedItems) {
+          if (polishRun.only && !polishRun.only.has(spec.id)) continue
           let source = facts.sourceImages.find((image) => image.id === spec.sourceImageId)
           if (!planned && !source) source = facts.sourceImages[0]
           if (!source) throw new Error('Product facts have no source image: ' + facts.productId)
@@ -1097,7 +1104,7 @@ export function createAgentHostTools(ctx, config = {}) {
           if (spec.role === 'white-background') {
             const sharpProvider = new SharpProvider({ outputDir: stagingDirectory })
             const sharpRequest = {
-              idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + ':' + spec.id,
+              idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + (polishRun.variant === 'base' ? '' : ':' + polishRun.variant) + ':' + spec.id,
               assetSpec: spec,
               sourceImages: [source.path],
               prompt: buildStructuredPrompt(spec, facts, context.categoryProfile, directionContext),
@@ -1150,6 +1157,7 @@ export function createAgentHostTools(ctx, config = {}) {
                 ...(styleProfile ? { styleDirection: { id: styleProfile.id, direction: styleProfile.description } } : {}),
                 provider: { id: 'comfyui', capabilities: { referenceImages: true, imageToImage: true, maskInpaint: true, textRendering: false, maxBatch: 1, supportedRatios: ['1:1', '4:5', '3:4', '16:9', '9:16'], localOnly: true } },
                 budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
+                revisionInstructions: polishRun.revisions.get(spec.id) ?? [],
                 ...(executionSettings?.workflowId ? { workflowVersion: executionSettings.workflowId } : {}),
               }, { adapter: promptAdapter, signal })
               structuredPrompt = built.prompt
@@ -1162,7 +1170,7 @@ export function createAgentHostTools(ctx, config = {}) {
           // Hash only; the observation layer never stores prompt text.
           const promptHash = sha256(stableJson(structuredPrompt))
           const request = {
-            idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + ':' + spec.id,
+            idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + (polishRun.variant === 'base' ? '' : ':' + polishRun.variant) + ':' + spec.id,
             assetSpec: spec,
             sourceImages: [source.path],
             prompt: structuredPrompt,
@@ -1252,6 +1260,63 @@ export function createAgentHostTools(ctx, config = {}) {
       throw error
     }
   }
+  const specForAsset = (context, assetId) => {
+    const planned = context.delivery?.products
+      .flatMap((product) => product.imagePlan.items)
+      .find((item) => item.id === assetId)
+    if (planned) return planned
+    for (const facts of context.productAnalyses) {
+      const direction = context.selectedDirections[facts.productId]
+      if (!direction?.candidateId) continue
+      const found = plannedSpecs(facts, context.categoryProfile, direction.candidateId)
+        .find((spec) => spec.id === assetId)
+      if (found) return found
+    }
+    return undefined
+  }
+
+  const producer = async (context) => {
+    polishRun = { revisions: new Map(), only: undefined, variant: 'base', stagingDirectory: undefined }
+    const base = await produce(context)
+    const reviewAdapter = createSessionPolishReviewAdapter({
+      ctx,
+      agent: executionContext.getStore()?.agent,
+      signal: executionContext.getStore()?.signal,
+    })
+    if (!reviewAdapter) return base
+    const persisted = await loadTaskForTool(context.taskId)
+    const result = await runPolishLoop({
+      assets: base.assets,
+      routes: base.execution?.routes ?? [],
+      review: async (asset) => {
+        const facts = context.productAnalyses.find((item) => item.productId === asset.productId)
+        const spec = specForAsset(context, asset.assetId)
+        if (!facts || !spec) return { findings: [] }
+        const candidateId = context.selectedDirections[asset.productId]?.candidateId
+        const candidate = persisted.directionCandidates?.[asset.productId]?.find((item) => item.id === candidateId)
+        const direction = candidate ? { name: candidate.name, narrative: candidate.structureDraft ?? candidate.rationale } : undefined
+        return reviewAdapter.build({
+          asset,
+          assetSpec: spec,
+          facts,
+          ...(direction ? { direction } : {}),
+        }, { signal: executionContext.getStore()?.signal })
+      },
+      regenerate: async ({ assetIds, revisions, round }) => {
+        polishRun = { revisions, only: new Set(assetIds), variant: 'polish-' + round, stagingDirectory: polishRun.stagingDirectory }
+        const revised = await produce(context)
+        return { assets: revised.assets, routes: revised.execution?.routes ?? [] }
+      },
+    })
+    if (!result.polish) return base
+    return {
+      ...base,
+      assets: result.assets,
+      execution: base.execution ? { ...base.execution, routes: result.routes } : undefined,
+      polish: result.polish,
+    }
+  }
+
   const publishAssets = async (assets, context) => {
     const taskId = context?.taskId
     if (!taskId) throw new Error('Production publication requires a task id')
@@ -1354,6 +1419,9 @@ export function createAgentHostTools(ctx, config = {}) {
     }
   }
   const reviewer = async (state) => {
+    if (state.polish && !state.polish.polishAccepted) {
+      return { status: 'needs-human', reason: '视觉打磨两轮后仍有问题，需人工复核', checkedAt: new Date().toISOString(), reviewer: 'vision-ai' }
+    }
     const run = state.productionRun
     if (!run) return { status: 'failed', reason: 'Production evidence is missing', checkedAt: new Date().toISOString(), reviewer: 'local-rules' }
     const specs = new Map()
