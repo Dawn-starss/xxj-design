@@ -54,6 +54,8 @@
 - 最终全链 E2E、独立复审与后端冻结。
 - 前端与 ZCode 适配。
 
+> D2 未包含的输出侧检测、负向分档权重，D1 的需求/风格独立 adapter 与完整 PromptContract 直出，以及 D1/D2 真实桌面验收，统一登记在 `NEXT_SESSION_HANDOFF.md` §8.5，后续不得丢失。
+
 
 ## 3. 总体能力模型
 
