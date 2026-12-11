@@ -2,12 +2,12 @@
 
 独立 DSH Host 插件，把 dsh-xxj-design 的 Agent 状态机工具注册到桌面 profile。默认仅允许本机 ComfyUI；mixed 模式可在配置级授权后调用已配置的云 Provider，模型不能提供状态目录、存储密钥、Provider、预算、时钟、资产路径或审查结论。
 
-## 当前状态（2026-12-10）
+## 当前状态（2026-12-12）
 
 - **工具**：Host 注册 16 个（15 个业务工具 + 1 个全局技能加载工具）。
-- **基线**：核心 D3 相关回归 87/87（D3 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）、Host 237/237、preset 4/4；核心 typecheck/build 通过。
+- **基线**：核心方向/状态关键回归 184/184（10 个文件；全量未重跑，上次全量 622/623，唯一失败为已修正旧断言）、Host 237/237、preset 4/4；核心 typecheck/build 通过。
 - **D7 已接线**：用户指定风格优先、方向/风格进入交付与提示词、资产矩阵接管槽位、scene 分支保留 AI 正向提示词。
-- **D1 第 1 批已接线**：AI 方向候选（3 个、视觉差异校验）、AI 文案（4 标题 + 卖点、事实锁）、AI other 槽位模块与顺序；Host 新增 `direction-planning.js` / `copy-planning.js` / `module-planning.js`，无适配器或非法输出时显式回退并返回原因。
+- **D1 第 1 批已接线**：AI 方向候选（3 个、视觉差异校验）、AI 文案（4 标题 + 卖点、事实锁）、AI other 槽位模块与顺序；Host 新增 `direction-planning.js` / `copy-planning.js` / `module-planning.js`，无适配器或非法输出时显式回退并返回原因。2026-12-12 修复核心状态门禁：此前 `beforeExecute` 注入的 AI 计划一旦合法，`sample_agent_directions` 会在 3 次真实生成后提交失败；现由采样证据哈希绑定放行（离线验证，真实会话未跑）。
 - **D2 已接线**：四层事实锁、硬锁移出正向提示词、敏感词分级、AI patch 字段级回退；`prompt-adapter.js` 指令改为软层放开、硬锁写 negative；事实来源仅 `user` / `image` 高置信可断言。
 - **D4 已接线**：`polish-review.js` 用当前会话视觉模型逐张审图，`polish-loop.js` 最多两轮只对问题资产定点重生；未接受时核心审稿门禁与 Host reviewer 均强制 `needs-human`。
 - **D4.5 已接线**：方向规划请求注入版本化「AI 默认外观」规避清单；打磨审图把默认外观作为参考提示；评分器 v4 的 `realism` 六维在核心侧计算并记录。

@@ -1,6 +1,6 @@
 # 交接文档：从这里继续
 
-更新：2026-12-10
+更新：2026-12-12
 
 ## 1. 先读这段
 
@@ -44,7 +44,7 @@
 
 ### 已实现并接线（2026-12-10，D1 第 1 批）
 
-- **AI 方向候选**：三候选经风格/事实/禁用/视觉差异校验后进入采样；非法或缺省回退六卡池，结果带 `directionSource` 与原因
+- **AI 方向候选**：三候选经风格/事实/禁用/视觉差异校验后进入采样；非法或缺省回退六卡池，结果带 `directionSource` 与原因。提交状态时由采样证据哈希绑定（2026-12-12 修复，见下方「方向候选状态」）
 - **AI 文案**：4 标题 + 卖点经事实键、grounding、字数与禁用校验后写入交付；`SalesStrategy.copySource` 持久化来源与回退原因
 - **AI 模块大纲**：other 槽位的模块与顺序由 AI 决定，固定槽位与事实就绪度本地校验；交付按 outline 落槽并返回 `moduleSources`
 - **Host 适配器**：`direction-planning.js` / `copy-planning.js` / `module-planning.js` 均绑定当前会话模型，带 64 KiB 上限与 finish-stop 校验
@@ -80,11 +80,22 @@
 - **提交前预检**：`comfyObjectInfo.ts` 校验节点类与 checkpoint；Host 生产与采样均开启
 - **缓存**：`/object_info` 按 Provider 实例缓存，失败可重试
 
+### 已修复（2026-12-12，方向候选状态三个缺陷）
+
+- **`sampleState` 回写**：`direction-samples-reviewed` 提交时把每个候选的样张记录改写为 `generated`（`sampleSetId` + `imageHash`，取自已验证评审，不写文件路径）；此前三张真实样张提交后候选仍写 `not-generated`
+- **证据哈希**：`candidatesHash` 改为对候选规划内容取哈希（`sampleCandidatesHash`，不含 `sampleState`）；校验同时接受旧状态的“采样前候选精确哈希”
+- **门禁**：`generated` 记录必须与该候选的评审一致；规划哈希证据下不得残留 `not-generated`；`generated` 形态只能由状态机从评审构造
+- **AI 候选提交**：状态门禁此前要求候选与六卡池逐字节相等，AI 规划的候选在 3 次真实生成后提交必然失败（桌面会话只要会话模型可用就会触发）
+- **历史任务恢复**：同一条逐字节相等规则还让 D1 第 1 批之前签名的任务全部无法解析——该批次给卡池候选加了 `source`，旧候选没有这个字段。工作区 11 份真实签名状态（含 D7 冒烟 `demo-2026-12-10-d7c` 的完成态）此前 0 份能通过 schema
+- **统一规则**：候选与当前卡池一致，**或**与该商品已验证采样证据的 `candidatesHash` 一致（不限来源）。证据另行绑定分析、类目与源图，所以不放宽约束；改写采样后的规划文本仍被拒绝
+- **验证**：11 份真实状态只读复核，11/11 通过 schema 解析并复验样张文件（未做签名校验，那需要存储密钥）；核心方向/状态关键回归 184/184、Host 237/237
+- **提交**：`c14ffb6`（sampleState）、`32dab38`（AI 候选提交）、`5efd9c4`（历史任务恢复）；真实桌面未跑
+
 ### 仍未接线
 
 - **需求补全/风格派生**：继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，未新建任务级 StyleProfile 注册表
 - **完整 PromptContract 直出**：当前为 AI 描述字段 patch + 本地硬锁，硬约束不外推
-- **D1/D2/D4 真实桌面实跑**：离线测试已验证；按用户要求，真实 DSH Desktop + 真实模型验证等项目整体完成后统一执行
+- **D1/D2/D3/D4/D4.5/D5 真实桌面实跑**：离线测试已验证（含 AI 方向候选经工具提交状态）；按用户要求，真实 DSH Desktop + 真实模型验证等项目整体完成后统一执行
 
 ### 尚未实现
 
@@ -134,6 +145,8 @@ provider.capabilities.maxBatch === 1
 
 `planDirectionCandidates`（`src/agent/directionPlanning.ts`）接收当前会话模型给出的 3 个候选，校验风格注册表、禁用宣称、未确认事实与视觉差异；通过则标记 `source: 'ai'`，缺省或非法输出回退 `buildDirectionCandidates` 的六卡池并带 `fallbackReason`。Host `direction-planning.js` 在 `sample_agent_directions` 执行前注入 `directionPlan`。
 
+候选进入签名状态有两条路：与 `buildDirectionCandidates` 的卡池结果一致（忽略学习提示与样张记录），或与该商品已验证采样证据的 `candidatesHash` 一致（不限来源）。此前只认卡池，所以 AI 候选提交必败，D1 第 1 批之前签名的任务也无法再解析；2026-12-12 修复。AI 候选的禁用宣称、未确认事实与风格适用性在规划时由 `planDirectionCandidates` 校验。
+
 AI 现在参与：商品理解候选、需求提取、答案、方向候选、文案、模块大纲与提示词描述字段。
 
 ### 4.5 资产是真生成，不是数据库拼图；AI 自主性已进入策划层
@@ -172,8 +185,9 @@ AI 现在参与：商品理解候选、需求提取、答案、方向候选、�
 
 ## 6. 当前基线
 
-- 核心全量：D2 全量 **622/623**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正）；D3 后关键回归 **87/87**，核心全量未重跑（按用户要求只跑关键点）
-- Host 全量：**237/237**，0 fail（含 D4 polish-review 5、polish-loop 6）
+- 核心全量：D2 全量 **622/623**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正）；此后未重跑全量（按用户要求只跑关键点）
+- 方向候选状态修复后关键回归（2026-12-12）：**184/184**，10 个文件（direction-candidates、agent-direction-samples、agent-interaction、agent-state-migration、agent-sku-state、agent-analysis、agent-learning-integration、direction-planning、agent-package-parent-chain、agent-production-execution），其中新增 7 项
+- Host 全量：**237/237**，0 fail（2026-12-12 对含三个方向候选修复的构建重跑；含 D4 polish-review 5、polish-loop 6）
 - preset：**4/4**，0 fail
 - 核心 typecheck / build：通过
 - 评分器版本：**v4**（六维，含 `realism`）；v2/v3 历史证据仍可复验
@@ -242,13 +256,18 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 3. ~~**风格未生效**~~：`preferredStyleId` 已进需求 Schema、Host 工具 Schema 与交付计划；用户选择优先于方向派生风格。
 4. ~~**资产矩阵未接线**~~：`plan_agent_delivery` 接受 `assetMatrix` + `platform`，由矩阵生成模块/版式/源图槽位；未传时回退 `rolePlan`。
 
+### 已修复（2026-12-12，方向候选状态）
+
+1. ~~**`sampleState` 字段陈旧**~~：历史任务里采样提交后仍写 `not-generated`。现在 `direction-samples-reviewed` 按已验证评审回写 `generated`；旧签名状态保持原样但可恢复、可流转。
+2. ~~**AI 方向候选提交必败**~~：核对 `sampleState` 时发现。状态门禁要求候选与六卡池逐字节相等，AI 规划的候选在 3 次真实生成后被 `transitionAgentTask` 拒绝；此前没有任何测试把 AI 候选提交进状态，所以离线测试全绿而桌面主路径会失败。
+3. ~~**D1 第 1 批之前签名的任务无法解析**~~：用真实 `.e2e` 状态复核修复 1 的兼容性时发现，根因同上——卡池候选多了 `source` 字段，旧状态 0/11 能解析。修复 2、3 共用一条规则：候选与卡池一致，或与采样证据哈希一致。
+
 ### 仍待 debug
 
 1. **AI 提示词未在真实会话验证**：脚本 E2E 无 `ctx.llm`，走 fallback；需在 DSH Desktop 会话内验证 AI 分支与 fallback 标记。
 2. **长图排版**：章节留白偏大、字号偏小、标题未按模块区分。
 3. **规格表布局**：`spec-table-two-column` 尚无真实商品验证。
-4. **`sampleState` 字段陈旧**：历史任务里仍写 `not-generated`。
-5. **scene 本地 fallback 的方向表达**：无 AI 时场景提示词仍由 `sceneVariant` 决定，方向只影响输入哈希；方向对场景画面的实际影响依赖 AI 英文提示词路径。
+4. **scene 本地 fallback 的方向表达**：无 AI 时场景提示词仍由 `sceneVariant` 决定，方向只影响输入哈希；方向对场景画面的实际影响依赖 AI 英文提示词路径。
 
 ## 8. 下一步：按 2026-12-10 决策执行
 
@@ -286,6 +305,7 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 ### 第 2 步第 1 批｜方向 / 文案 / 模块大纲——已完成 2026-12-10
 
 - `planDirectionCandidates`：AI 三候选 → 风格、事实、禁用宣称与视觉差异校验 → `source: 'ai'`；否则六卡池 fallback + 原因。
+- 2026-12-12 补充：AI 候选提交状态的门禁已修。此前 `agentTaskStateSchema` 只接受六卡池候选，AI 候选在 3 次真实生成后提交必败；现在候选与该商品的采样证据哈希绑定时放行，不限来源（`32dab38`、`5efd9c4`）。
 - `planSalesCopy`：AI 4 标题 + 1–8 卖点 → 标题意图/平台字数、factKeys、事实 grounding、禁用与未确认值校验；来源写入 `SalesStrategy.copySource` / `copyFallbackReason`。
 - `planModuleOutline`：AI 选择 other 槽位模块与顺序 → 固定槽位、模块注册表与事实就绪度校验；交付按 outline 落槽，工具返回 `moduleSources`。
 - Host 适配器：`direction-planning.js` / `copy-planning.js` / `module-planning.js`，均绑定当前会话模型，带 64 KiB 上限与 finish-stop 校验；无适配器或非法输出时显式回退。
@@ -378,7 +398,7 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 依赖 AI 方向稳定后实现。**完整设计已归档在 `IMPLEMENTATION_PLAN.md` §8.7**，包含数据结构、五步流程、六个生效前提与冷启动策略，后期不得丢失。
 
-## 8.5 待补完清单（2026-12-11，不得丢失）
+## 8.5 待补完清单（2026-12-12 更新，不得丢失）
 
 > 这些是已识别但本轮未完成的项。后续每个阶段开始前先对照本清单，不得因为文档换页而丢失。
 
@@ -393,7 +413,8 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 - [ ] **D1-REQ 需求补全**：当前由 DSH 会话模型经 `update_agent_requirements` 产出完整需求，核心做 schema/授权/答案证据门禁；未另建需求 adapter。若后续要求“从原话自动补全 + 缺口提问”的独立链路，再补。
 - [ ] **D1-STYLE 任务级 StyleProfile**：当前 AI 通过方向候选的 `styleId` + `styleDirection` 表达风格，内置 5 风格只作种子/兜底；未建任务级 StyleProfile 注册表。若用户需要独立于方向的风格选择，再补。
 - [ ] **D1-PROMPT 完整 PromptContract 直出**：当前为 AI 描述字段 patch + 本地硬锁 + 字段级回退；硬约束有意不外推。是否改为单次完整合同直出，需单独评估。
-- [ ] **D1/D2-DESKTOP 真实桌面验收**：DSH Desktop + 真实模型实跑，按用户要求等项目整体完成后统一执行；不得用离线结果替代。
+- [ ] **D1/D2-DESKTOP 真实桌面验收**：DSH Desktop + 真实模型实跑，按用户要求等项目整体完成后统一执行；不得用离线结果替代。AI 方向候选经工具提交状态已有离线测试，真实会话仍未跑。
+- [ ] **D1-GATE AI 候选提交时的事实复核（可选硬化）**：AI 候选的禁用宣称、未确认事实与风格适用性目前只在规划时由 `planDirectionCandidates` 校验；提交门禁只核对采样证据哈希。若希望签名状态自洽地证明“未新增事实”，需在 `agentTaskStateSchema` 内对 `source: 'ai'` 候选文本复跑同一套校验。未做，按需再评估。
 
 ### 后续阶段
 
@@ -407,7 +428,7 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 - [ ] 长图排版：章节留白偏大、字号偏小、标题未按模块区分。
 - [ ] `spec-table-two-column` 尚无真实商品验证。
-- [ ] 历史任务 `sampleState` 仍写 `not-generated`。根因：`directionCandidates.ts` 的 `directionSampleStateSchema` 只允许 `not-generated`，且 `produceVerifiedAgentDirectionSampleSet` 生成真实样张后从不回写候选；修复需要放宽 schema 并在采样成功后写入 `generated`，同时处理 `candidatesHash`/证据兼容，按独立切片做。
+- [x] ~~历史任务 `sampleState` 仍写 `not-generated`~~。已修（2026-12-12，`c14ffb6`）：提交时按已验证评审回写 `generated`；`candidatesHash` 改为规划内容哈希并兼容旧状态。新提交的任务不再陈旧；修复前已签名的在途任务保持 `not-generated`（不改写已签名状态），仍可恢复与流转。
 - [ ] scene 本地 fallback 的方向表达仍由 `sceneVariant` 决定，方向对画面的影响依赖 AI 英文提示词路径。
 
 ### 未排期

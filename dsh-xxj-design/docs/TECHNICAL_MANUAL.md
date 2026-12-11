@@ -291,6 +291,21 @@ v6–v11 状态只能通过显式迁移入口升级到当前 schema 14；普通 
 
 Provider 原始输出只清理 `providerOutputRoot` 内的 regular file；越界路径不删。冷读结果按 committed / not-committed / unknown 三态处理。
 
+### 8.1 候选样张记录与候选绑定（2026-12-12）
+
+候选的 `sampleState` 有两种形态，均由本地代码写入：
+
+| 形态 | 写入时机 | 字段 |
+| --- | --- | --- |
+| `not-generated` | `buildDirectionCandidates` 规划时 | `status`、`realSample: false`、`imagePath: null`、`reason` |
+| `generated` | `direction-samples-reviewed` 提交时 | `status`、`realSample: true`、`sampleSetId`、`imageHash`、`reason` |
+
+- `generated` 记录由 `generatedSampleState` 在 reducer 内从该候选的已验证评审构造，`sampleSetId` 与 `imageHash` 必须与 `directionReviews` 里的评审一致；不写文件路径。
+- 集合级的 `sampleState` 只允许 `not-generated`：本地探索不调用 Provider。
+- `candidatesHash` 是候选规划内容的哈希（`sampleCandidatesHash`，不含 `sampleState`），所以回写样张记录后证据仍绑定同一批候选。校验同时接受旧签名状态的采样前候选精确哈希；修复前签名的在途任务保持 `not-generated`，不改写。
+- 候选进入签名状态有两条路：与 `buildDirectionCandidates` 的当前卡池结果一致（忽略学习提示与样张记录），或与该商品已验证采样证据的 `candidatesHash` 一致（不限来源）。后者覆盖 AI 规划的候选，以及卡池形态变化之前签名的任务（例如没有 `source` 字段的候选）；采样证据另行绑定任务、商品、分析哈希、类目哈希与源图哈希，所以该保证不依赖卡池比较。改写采样后的规划文本会因哈希不符被拒绝。AI 候选的禁用宣称、未确认事实与风格适用性在规划时由 `planDirectionCandidates` 校验。
+- 约束：修改候选形态时必须同时确认已签名状态仍能解析。2026-12-12 之前，卡池加上 `source` 字段后，更早签名的任务全部无法解析（工作区 11 份真实状态 0/11），修复后 11/11。
+
 ## 9. 生产、回退与执行证据
 
 ### 9.1 local
@@ -537,6 +552,7 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 | 3C 第二轮独立复审 | P0=0；原 P1 已关闭；剩余 production warnings 持久化 P2 与少量 adopt 组合覆盖缺口 |
 | 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见 `docs/archive/2026-12-10-superseded/dsh-xxj-design-HANDOFF.md` 与历史 manifest |
 | 当前基线（2026-12-11，D3 完成） | 核心 D3 相关回归 87/87（D3 后未重跑全量；上次全量 622/623，唯一失败为已修正的旧 controlHints 断言）、Host 237/237、preset 4/4；核心 typecheck/build 通过；评分器 v4（六维，含 realism），v2/v3 历史证据仍可复验；D7 真实冒烟通过（`.e2e/demo-2026-12-10-d7c`）。D1 策划链、D2 事实锁、D3 模型档案、D4 打磨、D4.5 真实感与 D5 外观账本为代码与离线测试验证；`realism ≥ 70` 暂不作强制门禁，待真实样张校准；外观账本只做提示与证据，不做跨任务硬阻断；真实 ComfyUI `/object_info` 预检未实跑；按用户要求，真实 DSH Desktop + 真实模型验收等项目整体完成后统一执行。D3 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
+| 当前基线（2026-12-12，方向候选状态三个缺陷已修） | 核心方向/状态关键回归 184/184（10 个文件，新增 7 项；全量未重跑，上次全量 622/623 的唯一失败为已修正旧断言）、Host 237/237、preset 4/4；核心 typecheck/build 通过。修复内容：提交样张后回写 `generated` 样张记录并兼容旧哈希；AI 规划的方向候选可提交（此前在 3 次真实生成后提交必败）；卡池形态变化之前签名的任务可再次解析（此前 11 份真实 `.e2e` 状态 0/11，修复后 11/11，只读检查，未做签名校验）。真实 DSH Desktop 未跑；文件基线仍未重冻。 |
 
 历史 5 个 Windows 符号链接 skip 已改用 junction fallback 实际执行对应链接拒绝边界；当前核心与宿主全量均为 0 skip，不再把历史 skip 当作当前未覆盖状态。
 

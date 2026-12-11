@@ -68,7 +68,7 @@ node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/<file>.
 
 真实 DSH Desktop 会话已使用当前配置的真实模型完成原生图片上传、intake、分组、需求记录和候选理解，任务 `agent_task_90c7b8993ff7fcce35e854ee` 到达 `sku-confirmation`（revision 4）。Sharp 原生模块冲突已改为长期方案：全部图像操作在独立子进程执行，DSH Host 父进程不加载 Sharp/libvips；私有 runtime、Electron 子进程、零 Sharp 父进程与官方附件保存/读取均已验证。验收暴露的 `get_agent_source_images` 输出 Schema 缺陷已修复。随后按用户要求改为全模式可用：Host 全局注册 `product-page-designer` 与 `load_product_page_designer`，标准/PTC/Cordis 使用原生 `skill`，minimal 等模式使用唯一命名加载工具；“商品页设计”preset 保留标准模式完整工具与配置，仅追加商品设计职责。2026-12-08 已在 DSH Desktop 标准模式用真实模型完成任务 `agent_task_b272cc568274ee24269ab9a5`：首次 analyze 产生真实阻断问题，在 DSH 问题卡答题并提交，第一次 analyze 登记重分析，第二次 analyze 完成重分析，最终 revision 7、`sku-confirmation`，全程 `cloudProcessing=false`。该次同时修复了阻断分支输出空 `categoryProfile` 导致的 `INVALID_TOOL_OUTPUT`，以及用户事实缺少答案证据的绕过路径。其他兼容模式的全链真实复验仍未执行，不能把静态或离线结果算作通过。证据见 `dsh-xxj-design-host/.e2e/STAGE2_QUESTION_REANALYSIS_ACCEPTANCE_20261208.md`。证据见 `dsh-xxj-design-host/.e2e/STAGE2_DESKTOP_NATIVE_ACCEPTANCE_20261208.md` 与 `IMAGE_RUNTIME_ISOLATION_EVIDENCE.md`。
 
-## 当前进度（2026-12-10）
+## 当前进度（2026-12-12）
 
 - 阶段 0～2 已完成；最小完整商品页 Demo 已用本机 ComfyUI 与自编场景工作流真实跑通全链：三方向样张 → 自动选向 → 本机生产 → 审稿 `passed` → 发布就绪 → `complete-v1` 完整目录交付（任务 `agent_task_f7867430a493b1ac47b64698`，revision 12）。证据：`dsh-xxj-design-host/.e2e/DEMO_REAL_RUN_20261208.md`。
 - 2026-12-10：D7 断裂接线完成——用户指定风格 `preferredStyleId` 优先于方向派生风格；交付条目写入语义 `directionId` 与真实 `styleDirectionId`；生产链把方向/风格传入 `buildPrompt`（当时 prompt-v5）；资产矩阵可经 `assetMatrix` + `platform` 接管交付槽位；scene 分支保留 AI 正向提示词，仅追加背景安全后缀。
@@ -80,8 +80,9 @@ node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/<file>.
 - 2026-12-11：D4.5 真实感维度落地——评分器升至 v4，新增第六维 `realism`（纹理/噪声/阴影/饱和/光晕/落地六项代理指标，按风格分档基线；加噪点不能骗分）；版本化「AI 图像默认外观清单」8 条，方向规划注入规避约束；`realism` 暂不计入强制门槛，待真实样张校准。
 - 2026-12-11：D5 外观账本落地——五维指纹（主色板/背景/构图/光照/纹理）写入本地 `appearance-ledger.jsonl`；规划期对比最近 20 条，构图或光照重复即提示「换骨架不是换颜色」；指纹在图像子进程计算，Host 保持零 Sharp。
 - 2026-12-11：D3 模型档案落地——按 checkpoint 解析 SDXL / SD1.5 / generic，按族补齐必需负向词；提交前用 ComfyUI `/object_info` 校验节点类与 checkpoint，缺失即失败不排队。
+- 2026-12-12：修复方向候选状态的三个同源缺陷——(1) 三张真实样张提交后候选仍写 `not-generated`，现按已验证评审回写 `generated`，`candidatesHash` 改为规划内容哈希并兼容旧哈希；(2) AI 规划的方向候选提交不进状态（状态门禁只认六卡池，3 次真实生成后提交必败）；(3) D1 第 1 批给卡池加 `source` 字段后，更早签名的任务全部无法解析（工作区 11 份真实状态 0/11），修复后 11/11。(2)(3) 共用一条规则：候选与卡池一致，或与采样证据哈希一致。真实状态复核为只读检查，真实桌面未跑。
 - 方向评分器已升级 version 4：在 v3 的量纲修正之上加入 `realism`，v2/v3 历史证据仍可复验。评分器 v3 证据：`.e2e/DIRECTION_SCORER_V3_20261208.md`。
-- 当前测试基线：核心 D2 全量 623 项中 **622 通过**（唯一失败为已修正旧断言）；D3 后核心关键回归 **87/87**（全量未重跑）、Host 全量 **237/237**、preset 4/4；核心 typecheck/build 通过。
+- 当前测试基线：核心方向/状态关键回归 **184/184**（10 个文件；全量未重跑，上次全量 623 项中 622 通过，唯一失败为已修正旧断言）、Host 全量 **237/237**、preset 4/4；核心 typecheck/build 通过。
 - 当前执行计划：`IMPLEMENTATION_PLAN.md` §8 决策落地（D1–D8）与批次 1～4；D7、D1 第 1 批、D2、D4、D4.5、D5 与 D3 已落地，下一步是 D6 配方库与阶段 8 验收准备；真实 DSH Desktop + 真实模型验收按用户要求整体完成后统一执行。`WORK_PLAN.md` 仍为阶段级路线与质量门槛。
 - 商品套图/详情模块的外部产品结构对标（仅取后端契约缺口，不复制界面）：`.e2e/DESIGNKIT_BENCHMARK_20261209.md`。
 

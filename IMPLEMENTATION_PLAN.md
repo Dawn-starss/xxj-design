@@ -42,7 +42,7 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归（2026-12-11，D3 已完成）：核心 typecheck/build 通过；核心 D3 相关回归 **87/87**（D3 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
+- 当前回归（2026-12-12，方向候选状态三个缺陷已修）：核心 typecheck/build 通过；核心方向/状态关键回归 **184/184**（10 个文件；全量未重跑，上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
 
 尚未完成：
 
@@ -500,6 +500,35 @@ const positive = sceneVariant ? [
 
 `AssetSpec.styleDirectionId` 存的是方向 ID，且 `buildPrompt` 调用时未传 `direction`。选中方向只用于资产标记，不影响生成。
 
+### 8.0.5 2026-12-12 核对时发现的三个缺陷（已修）
+
+三个缺陷同源：`agentTaskStateSchema` 用“候选必须与 `buildDirectionCandidates` 的当前输出逐字节相等”来保证候选绑定分析与类目。候选的形态一旦变化（规划时加字段、提交时回写记录、或根本不来自卡池），这条规则就误伤。
+
+**缺陷 C：真实样张提交后，候选的 `sampleState` 仍写 `not-generated`。**
+
+`directionSampleStateSchema` 只允许 `not-generated`，`produceVerifiedAgentDirectionSampleSet` 生成三张真实样张后也从不回写候选，签名状态里每个候选都带着一句“未生成真实样张”。
+
+修复（`c14ffb6`）：
+
+- 候选样张记录增加 `generated` 形态（`sampleSetId` + `imageHash`，不写文件路径），只能由 `generatedSampleState` 在 `direction-samples-reviewed` reducer 内从已验证评审构造
+- `candidatesHash` 改为对候选的规划内容取哈希（`sampleCandidatesHash`，不含 `sampleState`），回写样张记录后证据仍绑定同一批候选
+- 校验兼容两种哈希：旧签名状态的“采样前候选精确哈希”继续有效；修复前已签名的在途任务保持 `not-generated`，不改写
+- 门禁：`generated` 记录必须与该候选的评审一致；规划哈希证据下不得残留 `not-generated`；改写采样后的规划文本仍被拒绝
+
+**缺陷 D：AI 规划的方向候选提交不进状态。**
+
+D1 第 1 批加了 `planDirectionCandidates` 和 Host 的 `directionPlan` 注入，但状态门禁仍要求候选与卡池逐字节相等。实测：注入合法 `directionPlan` 后工具真实生成 3 张样张，随后 `transitionAgentTask` 抛出 `Direction candidates must match the bound product analysis and category profile`。桌面会话只要会话模型可用，Host 就会注入计划，所以 `sample_agent_directions` 每次都先消耗 3 次真实生成再失败。此前没有任何测试把 AI 候选提交进状态，离线测试因此全绿。
+
+**缺陷 E：D1 第 1 批之前签名的任务无法再解析。**
+
+同一批次给卡池候选加了 `source` 字段，旧状态的候选没有它。用工作区 11 份真实签名状态（`.e2e/demo-*/state/*.json`，含 D7 冒烟 `demo-2026-12-10-d7c` 的完成态）只读复核：修复前 **0/11** 通过 `agentTaskStateSchema`，即这些任务都不能冷恢复。逐键对比确认唯一差异就是 `source`。
+
+**修复 D、E（`32dab38`、`5efd9c4`）：** 候选与卡池不一致时，改为接受与该商品已验证采样证据 `candidatesHash` 一致的候选，不限来源。采样证据另行绑定任务、商品、分析哈希、类目哈希与源图哈希，所以“候选绑定分析与类目”的保证没有放松；改写采样后的规划文本仍因哈希不符被拒绝。没有采样证据时规则不变。`SampleAgentDirectionsToolInput` 补上 `directionPlan` 声明。
+
+**验证：** 11 份真实状态修复后 **11/11** 通过 schema 解析并复验样张文件（只读检查，未做签名校验，那需要存储密钥）；新增离线测试 7 项；核心方向/状态关键回归 184/184、Host 237/237、preset 4/4。真实 DSH Desktop 未跑。
+
+**后续约束：** 今后再改候选形态，不要只改 `buildDirectionCandidates`；同时确认已签名状态仍能解析。
+
 ### 8.1 D7：修复断裂（第一优先级，已完成 2026-12-10）
 
 | 改动 | 位置 | 说明 |
@@ -596,6 +625,8 @@ AI 自主（ai-autonomous）
 Host 端新增 adapter（复用会话模型，与 prompt-adapter 同构）
 sample_agent_directions 调用前先生成候选并落库
 ```
+
+落地补充（2026-12-12）：候选进入签名状态的条件是“与当前卡池一致，或与采样证据哈希一致”，不是只与卡池比较；禁用宣称、未确认事实与风格适用性在规划时由 `planDirectionCandidates` 校验。详见 §8.0.5 缺陷 D、E。
 
 #### 8.2.3 AI 文案生成
 
@@ -1129,6 +1160,15 @@ interface RecipeObservation {
 - 接线：Host 的生产与方向采样 Provider 均开启 `verifyWorkflowObjects`；`/object_info` 按 Provider 实例缓存。
 - 验证：核心 D3 相关回归 **87/87**（新增 `model-profiles` 3、`comfy-object-info` 3、Comfy 预检 2）、Host 全量 **237/237**、preset **4/4**；核心 typecheck/build 通过。D3 后未重跑核心全量（按用户要求只跑关键点）。
 - 边界：当前只对 SDXL/SD1.5 与 generic 有行为；Flux/Qwen/Seedream 的档案与编译留到开发末期。真实 ComfyUI 的 `/object_info` 实跑未验。
+
+**插叙｜方向候选状态三个缺陷（2026-12-12，已修）**
+
+- 起因：处理待补清单里的 `sampleState` 陈旧项，复现时发现 AI 候选根本提交不进状态；再用真实 `.e2e` 状态复核兼容性，又发现 D1 第 1 批之前签名的任务全部无法解析。根因与修复见 §8.0.5 缺陷 C、D、E。
+- 改动：`directionCandidates.ts`（`generated` 样张记录与 `generatedSampleState`）、`directionSampleEvidence.ts`（`sampleCandidatesHash`、双哈希兼容）、`directionSamples.ts`（规划内容哈希）、`interaction.ts`（reducer 回写与候选准入规则）、`agentDirectionSamples.ts`（工具输入类型补 `directionPlan`）。
+- 测试：三处手工构造采样证据的夹具改用 `sampleCandidatesHash`，与真实采样器一致；旧状态兼容测试覆盖“采样时原样”和“没有 `source` 字段”两种历史形态。
+- 真实数据复核：工作区 11 份真实签名状态只读检查，schema 解析与样张证据复验从 0/11 变为 11/11（未做签名校验）。
+- 验证：核心方向/状态关键回归 **184/184**（10 个文件，新增 7 项：回写 1、伪造与陈旧记录被拒 1、旧签名状态兼容 1、`generated` 记录 2、AI 候选提交与篡改被拒 1、非法计划回退 1）、Host 全量 **237/237**、preset **4/4**；核心 typecheck/build 通过。全量未重跑（按用户要求只跑关键点）。
+- 边界：真实 DSH Desktop + 真实模型下 AI 候选的采样与提交仍未跑。
 
 **第 7 步｜配方库（D6，延后）**
 
