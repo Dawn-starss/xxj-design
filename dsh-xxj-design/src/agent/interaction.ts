@@ -8,7 +8,12 @@ import { stableJson } from '../core/ids.ts'
 import { inspectImageBytes } from '../image-runtime/index.ts'
 import { categoryProfileSchema, productFactsSchema } from '../core/schemas.ts'
 import type { CategoryProfile, ProductFacts } from '../core/types.ts'
-import { buildDirectionCandidates, type DirectionCandidate } from '../strategy/directionCandidates.ts'
+import {
+  buildDirectionCandidates,
+  directionSampleStateSchema,
+  generatedSampleState,
+  type DirectionCandidate,
+} from '../strategy/directionCandidates.ts'
 import { normalizeAgentProductAnalyses } from './productAnalysisValidation.ts'
 import { blockingQuestionsFromUnderstanding, productFactsFromUnderstanding, productUnderstandingHash, productUnderstandingSchema, userRequirementsSchema, type ProductUnderstanding, type UserRequirements } from './understanding.ts'
 import {
@@ -19,6 +24,8 @@ import {
 import {
   agentDirectionSampleEvidenceSchema,
   assertVerifiedAgentDirectionSampleEvidence,
+  directionCandidatesMatchEvidenceHash,
+  sampleCandidatesHash,
   verifyAgentDirectionSampleEvidence,
   type VerifiedAgentDirectionSampleEvidence,
 } from './directionSampleEvidence.ts'
@@ -481,6 +488,7 @@ const directionCandidateSchema = z.object({
   negativeHint: z.string().optional(),
   styleId: z.string().min(1).optional(),
   styleVersion: z.number().int().positive().optional(),
+  sampleState: directionSampleStateSchema.optional(),
 }).passthrough()
 
 function totalScore(scores: DirectionScores): number {
@@ -820,8 +828,10 @@ export const agentTaskStateSchema = z.object({
     } else {
       try {
         const expected = buildDirectionCandidates(analysis, state.categoryProfile).candidates
+        // Learning hints and the sample record are derived after planning; the
+        // pool comparison covers the candidate's planning content only.
         const comparableCandidates = (items: DirectionCandidate[]) => items
-          .map((candidate) => Object.fromEntries(Object.entries(candidate).filter(([key]) => !['learningSourceEventIds', 'learningPreferred'].includes(key))))
+          .map((candidate) => Object.fromEntries(Object.entries(candidate).filter(([key]) => !['learningSourceEventIds', 'learningPreferred', 'sampleState'].includes(key))))
           .sort((left, right) => String(left.id).localeCompare(String(right.id)))
         if (canonicalJson(comparableCandidates(candidates)) !== canonicalJson(comparableCandidates(expected))) {
           context.addIssue({ code: 'custom', path: ['directionCandidates', productId], message: 'Direction candidates must match the bound product analysis and category profile' })
@@ -861,11 +871,24 @@ export const agentTaskStateSchema = z.object({
       || stableJson(evidence.sourceImageIds) !== stableJson(group.sourceImageIds)
       || evidence.analysisHash !== sha256(stableJson(analysis))
       || evidence.categoryProfileHash !== sha256(stableJson(state.categoryProfile))
-      || evidence.candidatesHash !== sha256(stableJson(candidates))
+      || !directionCandidatesMatchEvidenceHash(evidence.candidatesHash, candidates)
       || sourceImages.some((image) => !image || evidence.sourceImageHashes[image.id] !== image.hash)
       || stableJson(evidence.executions.map((item) => item.candidateId)) !== stableJson(reviews.map((item) => item.candidateId))
       || evidence.executions.some((execution) => reviews.find((review) => review.candidateId === execution.candidateId)?.imageHash !== execution.outputHash)) {
       context.addIssue({ code: 'custom', path: ['directionSampleEvidence', productId], message: 'Direction sample evidence must match the task, analysis, profile, sources, candidates and reviews' })
+    }
+    // `sampleState` sits outside the candidates hash, so it is checked against what
+    // was actually sampled: a generated record must quote its verified review, and
+    // planning-identity evidence cannot leave a candidate claiming it was never sampled.
+    for (const candidate of candidates) {
+      if (candidate.sampleState?.status !== 'generated') continue
+      const review = reviews.find((item) => item.candidateId === candidate.id)
+      if (!review || candidate.sampleState.sampleSetId !== review.sampleSetId || candidate.sampleState.imageHash !== review.imageHash) {
+        context.addIssue({ code: 'custom', path: ['directionCandidates', productId], message: 'Generated direction sample state must match its verified sample review' })
+      }
+    }
+    if (evidence.candidatesHash === sampleCandidatesHash(candidates) && candidates.some((candidate) => candidate.sampleState?.status === 'not-generated')) {
+      context.addIssue({ code: 'custom', path: ['directionCandidates', productId], message: 'Sampled direction candidates must record their generated sample state' })
     }
   }
   for (const [productId, decision] of Object.entries(state.selectedDirections)) {
@@ -1744,7 +1767,14 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
         }
       }
       const selection = selectDirectionFromRealSamples(candidates, event.reviews)
-      next.directionCandidates = { ...next.directionCandidates, [event.productId]: candidates }
+      // The samples now exist, so the planning-time "not generated" record is stale.
+      // The replacement quotes the verified review; it never comes from model output.
+      const sampledCandidates = candidates.map((candidate) => {
+        const review = event.reviews.find((item) => item.candidateId === candidate.id)
+        if (!review) throw new Error('Sampled direction candidate is missing its verified review: ' + candidate.id)
+        return { ...candidate, sampleState: generatedSampleState(review) }
+      })
+      next.directionCandidates = { ...next.directionCandidates, [event.productId]: sampledCandidates }
       next.directionReviews = { ...next.directionReviews, [event.productId]: reviews }
       assertVerifiedAgentDirectionSampleEvidence(event.evidence)
       next.directionSampleEvidence = { ...next.directionSampleEvidence, [event.productId]: event.evidence }

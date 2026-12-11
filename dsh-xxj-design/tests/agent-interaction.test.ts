@@ -47,7 +47,7 @@ import { buildDirectionCandidates } from '../src/strategy/directionCandidates.ts
 import { getCategoryProfile } from '../src/category/profile.ts'
 import { sha256 } from '../src/core/hash.ts'
 import { stableJson } from '../src/core/ids.ts'
-import { verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
+import { sampleCandidatesHash, verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
 import { scoreAgentDirectionSample } from '../src/agent/directionSampleScorer.ts'
 import type { ProductFacts } from '../src/core/types.ts'
 import { proposeSkuPlan, confirmSkuPlan } from '../src/publish/skuContract.ts'
@@ -227,7 +227,7 @@ async function directionSamplesReviewed(
     sourceImageHashes: Object.fromEntries(sourceImages.map((source) => [source.id, source.hash])),
     analysisHash: sha256(stableJson(analysis)),
     categoryProfileHash: sha256(stableJson(profile)),
-    candidatesHash: sha256(stableJson(candidates)),
+    candidatesHash: sampleCandidatesHash(candidates),
     providerId: 'comfyui',
     workflowId: 'test-workflow',
     workflowHash: sha256('test-workflow'),

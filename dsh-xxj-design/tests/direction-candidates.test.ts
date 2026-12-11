@@ -6,6 +6,8 @@ import {
   buildDirectionCandidates,
   buildDirectionExploration,
   directionCandidatesSchema,
+  directionSampleStateSchema,
+  generatedSampleState,
   selectDirectionCandidate,
   selectDirectionCandidateCard,
 } from '../src/strategy/directionCandidates.ts'
@@ -162,4 +164,38 @@ test('new fields stay optional for old manifests while malformed exploration is 
   const missingPromotion = structuredClone(result)
   if (missingPromotion.candidatePool) missingPromotion.candidatePool[0]!.id = 'not-in-pool'
   assert.equal(directionCandidatesSchema.safeParse(missingPromotion).success, false)
+})
+
+test('a generated sample record is only built from a sample set and its reviewed image hash', () => {
+  const generated = generatedSampleState({ sampleSetId: 'direction_samples_abc', imageHash: 'a'.repeat(64) })
+  assert.equal(generated.status, 'generated')
+  assert.equal(generated.realSample, true)
+  assert.equal(generated.sampleSetId, 'direction_samples_abc')
+  assert.equal(generated.imageHash, 'a'.repeat(64))
+  assert.equal(directionSampleStateSchema.safeParse(generated).success, true)
+  for (const forged of [
+    { ...generated, realSample: false },
+    { ...generated, status: 'not-generated' },
+    { ...generated, imageHash: 'not-a-sha256' },
+    { ...generated, sampleSetId: '' },
+    { status: 'generated', realSample: true, imagePath: null, reason: 'claims a sample without a hash' },
+  ]) {
+    assert.equal(directionSampleStateSchema.safeParse(forged).success, false)
+  }
+})
+
+test('candidates accept a generated sample record while local exploration never produces one', () => {
+  const generated = generatedSampleState({ sampleSetId: 'direction_samples_abc', imageHash: 'b'.repeat(64) })
+  const sampled = structuredClone(buildDirectionCandidates(facts, profile))
+  for (const candidate of sampled.candidatePool ?? []) candidate.sampleState = structuredClone(generated)
+  assert.equal(directionCandidatesSchema.safeParse(sampled).success, true)
+
+  const exploration = buildDirectionExploration(facts, profile)
+  assert.equal(exploration.sampleState.status, 'not-generated')
+  assert.ok(exploration.candidatePool.every((candidate) => candidate.sampleState?.status === 'not-generated'))
+
+  // The set is built without a provider, so it cannot claim a generated sample of its own.
+  const forgedSet = structuredClone(buildDirectionCandidates(facts, profile)) as { sampleState?: unknown }
+  forgedSet.sampleState = structuredClone(generated)
+  assert.equal(directionCandidatesSchema.safeParse(forgedSet).success, false)
 })

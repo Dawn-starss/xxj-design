@@ -10,17 +10,21 @@ import { getCategoryProfile } from '../src/category/profile.ts'
 import { sha256 } from '../src/core/hash.ts'
 import { stableJson } from '../src/core/ids.ts'
 import type { GenerationRequest, GenerationResult, ImageProvider, ProductFacts, ProviderContext } from '../src/core/types.ts'
-import { verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
+import { verifyAgentDirectionSampleEvidence, sampleCandidatesHash } from '../src/agent/directionSampleEvidence.ts'
 import { produceVerifiedAgentDirectionSampleSet, type AgentDirectionSampleReviewInput } from '../src/agent/directionSamples.ts'
 import { scoreAgentDirectionSample } from '../src/agent/directionSampleScorer.ts'
 import {
+  agentTaskStateSchema,
+  askUserOnce,
   createAgentTaskState,
+  restoreAgentTaskState,
   transitionAgentTask,
   verifyDirectionSampleReviews,
   type AgentSourceImage,
   type AgentTaskState,
   type ProductGroup,
 } from '../src/agent/interaction.ts'
+import { signCanonicalPayload } from '../src/agent/stateSigning.ts'
 import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
 import { completeAnalysisForTest, saveAnalysisForTest } from './agentSkuFixture.ts'
 import { loadComfyWorkflow } from '../src/providers/comfyWorkflow.ts'
@@ -202,6 +206,102 @@ test('three real local samples bind evidence, commit atomically and cold restore
   assert.equal(restored.revision, selected.revision)
   assert.deepEqual(restored.directionSampleEvidence, selected.directionSampleEvidence)
   t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('committing samples rewrites each candidate sample state from its verified review', async (t) => {
+  const state = await samplingState()
+  const { provider } = fakeProvider()
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory: join(fixtureDir, 'sample-state-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer, now: () => now,
+  })
+  // Sampling proves the images; only the state machine turns that proof into a sample record.
+  assert.ok(produced.candidates.every((candidate) => candidate.sampleState?.status === 'not-generated'))
+  assert.equal(produced.evidence.candidatesHash, sampleCandidatesHash(produced.candidates))
+  const selected = transitionAgentTask(state, { type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: produced.evidence }, now, { storageKey })
+  const stored = selected.directionCandidates['product-1']!
+  assert.equal(stored.length, 3)
+  for (const [index, candidate] of stored.entries()) {
+    const review = selected.directionReviews['product-1']!.find((item) => item.candidateId === candidate.id)!
+    const sampleState = candidate.sampleState
+    assert.ok(sampleState?.status === 'generated')
+    assert.equal(sampleState.realSample, true)
+    assert.equal(sampleState.sampleSetId, review.sampleSetId)
+    assert.equal(sampleState.imageHash, review.imageHash)
+    assert.equal('imagePath' in sampleState, false, 'the record references the review instead of duplicating a filesystem path')
+    const { sampleState: _stored, ...planning } = candidate
+    const { sampleState: _sampled, ...original } = produced.candidates[index]!
+    assert.deepEqual(planning, original, 'committing samples must not change the sampled planning text')
+  }
+  // The evidence stays bound to the stored candidates although their sample record changed.
+  assert.equal(selected.directionSampleEvidence['product-1']?.candidatesHash, sampleCandidatesHash(stored))
+  const restored = await restoreAgentTaskState(JSON.parse(JSON.stringify(selected)), { storageKey, minimumRevision: selected.revision })
+  assert.deepEqual(restored.directionCandidates['product-1'], stored)
+  t.after(() => rmSync(join(fixtureDir, 'sample-state-output'), { recursive: true, force: true }))
+})
+
+test('a stored sample state must quote the verified review and stays bound to the sampled planning text', async (t) => {
+  const state = await samplingState()
+  const { provider } = fakeProvider()
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory: join(fixtureDir, 'forged-sample-state-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer, now: () => now,
+  })
+  const selected = transitionAgentTask(state, { type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: produced.evidence }, now, { storageKey })
+  interface Shape {
+    directionCandidates: Record<string, Array<Record<string, unknown>>>
+    directionSampleEvidence: Record<string, { candidatesHash: string }>
+  }
+  const forge = (mutate: (shape: Shape) => void): unknown => {
+    const shape = JSON.parse(JSON.stringify(selected)) as Shape
+    mutate(shape)
+    return shape
+  }
+  assert.equal(agentTaskStateSchema.safeParse(forge(() => {})).success, true)
+  const cases: Array<{ name: string; mutate: (shape: Shape) => void; expected: RegExp | null }> = [
+    { name: 'image hash from another sample', mutate: (shape) => { shape.directionCandidates['product-1']![0]!.sampleState = { status: 'generated', realSample: true, sampleSetId: produced.sampleSetId, imageHash: '0'.repeat(64), reason: 'forged' } }, expected: /Generated direction sample state must match its verified sample review/ },
+    { name: 'sample set from another run', mutate: (shape) => { (shape.directionCandidates['product-1']![0]!.sampleState as Record<string, unknown>).sampleSetId = 'direction_samples_other' }, expected: /Generated direction sample state must match its verified sample review/ },
+    { name: 'generated record without its review hash', mutate: (shape) => { shape.directionCandidates['product-1']![0]!.sampleState = { status: 'generated', realSample: true } }, expected: null },
+    { name: 'planning-time record left stale beside sampled evidence', mutate: (shape) => { shape.directionCandidates['product-1']![0]!.sampleState = { status: 'not-generated', realSample: false, imagePath: null, reason: 'stale' } }, expected: /must record their generated sample state/ },
+    { name: 'planning text edited after sampling', mutate: (shape) => { shape.directionCandidates['product-1']![0]!.rationale = 'edited after sampling' }, expected: /Direction candidates must match the bound product analysis and category profile/ },
+    { name: 'evidence hash from neither the exact nor the planning candidates', mutate: (shape) => { shape.directionSampleEvidence['product-1']!.candidatesHash = '0'.repeat(64) }, expected: /Direction sample evidence must match/ },
+  ]
+  for (const scenario of cases) {
+    const outcome = agentTaskStateSchema.safeParse(forge(scenario.mutate))
+    assert.equal(outcome.success, false, scenario.name)
+    if (scenario.expected) assert.match(JSON.stringify(outcome.error.issues), scenario.expected, scenario.name)
+  }
+  t.after(() => rmSync(join(fixtureDir, 'forged-sample-state-output'), { recursive: true, force: true }))
+})
+
+test('states signed before the sample state rewrite still restore and continue', async (t) => {
+  const state = await samplingState()
+  const { provider } = fakeProvider()
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory: join(fixtureDir, 'pre-rewrite-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer, now: () => now,
+  })
+  const committed = transitionAgentTask(state, { type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: produced.evidence }, now, { storageKey })
+  // What the previous reducer wrote: the candidates exactly as sampled, still
+  // "not-generated", with evidence hashed over those exact candidates.
+  const { stateSignature: _signature, ...rest } = JSON.parse(JSON.stringify(committed)) as AgentTaskState
+  const preRewrite: AgentTaskState = {
+    ...rest,
+    directionCandidates: { 'product-1': structuredClone(produced.candidates) as AgentTaskState['directionCandidates'][string] },
+    directionSampleEvidence: { 'product-1': { ...rest.directionSampleEvidence['product-1']!, candidatesHash: sha256(stableJson(produced.candidates)) } },
+  }
+  assert.equal(agentTaskStateSchema.safeParse(preRewrite).success, true)
+  const group = state.groups[0]!
+  await verifyAgentDirectionSampleEvidence(preRewrite.directionSampleEvidence['product-1'], {
+    taskId: state.taskId, productId: 'product-1',
+    sourceImages: [{ id: state.sourceImages[0]!.id, hash: state.sourceImages[0]!.hash }],
+    analysis: state.productAnalyses[0]!, categoryProfile: state.categoryProfile!,
+    candidates: preRewrite.directionCandidates['product-1']!, reviews: preRewrite.directionReviews['product-1']!,
+  })
+  const restored = await restoreAgentTaskState({ ...preRewrite, stateSignature: signCanonicalPayload(preRewrite, storageKey) }, { storageKey, minimumRevision: committed.revision })
+  assert.ok(restored.directionCandidates['product-1']?.every((candidate) => candidate.sampleState?.status === 'not-generated'))
+  // A restored pre-rewrite task is still a trusted, transitionable state.
+  const continued = askUserOnce(restored, [{ id: 'pre-rewrite-continue', code: 'brand-direction', kind: 'brand-direction', question: '确认品牌调性？', required: true }], now, { storageKey })
+  assert.equal(continued.revision, restored.revision + 1)
+  assert.equal(continued.phase, 'awaiting-user')
+  t.after(() => rmSync(join(fixtureDir, 'pre-rewrite-output'), { recursive: true, force: true }))
 })
 
 test('direction sampling forwards the abort signal and stops before the next provider call', async () => {

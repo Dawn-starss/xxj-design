@@ -37,7 +37,7 @@ import { signCanonicalPayload } from '../src/agent/stateSigning.ts'
 import { sha256 } from '../src/core/hash.ts'
 import { getCategoryProfile } from '../src/category/profile.ts'
 import { scoreAgentDirectionSample } from '../src/agent/directionSampleScorer.ts'
-import { verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
+import { sampleCandidatesHash, verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
 import { stableJson } from '../src/core/ids.ts'
 import { createLegacyAgentPublishReadiness } from '../src/agent/publishReadiness.ts'
 import { createAgentPackageDirectory } from '../src/agent/packageDirectory.ts'
@@ -333,7 +333,7 @@ async function completedStateForLegacyPackage(directory: string): Promise<AgentT
     schemaVersion: 1, taskId: state.taskId, productId: group.productId, sampleSetId: 'legacy-v12',
     sourceImageIds: [source.id], sourceImageHashes: { [source.id]: source.hash },
     analysisHash: sha256(stableJson(analysis)), categoryProfileHash: sha256(stableJson(state.categoryProfile)),
-    candidatesHash: sha256(stableJson(candidates)), providerId: 'comfyui', workflowId: 'test-workflow',
+    candidatesHash: sampleCandidatesHash(candidates), providerId: 'comfyui', workflowId: 'test-workflow',
     workflowHash: sha256('test-workflow'), endpointOrigin: 'http://127.0.0.1:8188', localOnly: true, cloudCalls: 0,
     executions: candidates.map((candidate, index) => ({ candidateId: candidate.id, executionId: 'legacy-v12-' + index, requestHash: sha256(stableJson({ taskId: state.taskId, candidateId: candidate.id })), outputHash: reviews[index]!.imageHash })),
     createdAt: now,

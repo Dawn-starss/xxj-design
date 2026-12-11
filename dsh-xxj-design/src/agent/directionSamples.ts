@@ -24,6 +24,7 @@ import {
   type VerifiedDirectionSampleReviews,
 } from './interaction.ts'
 import {
+  sampleCandidatesHash,
   verifyAgentDirectionSampleEvidence,
   type VerifiedAgentDirectionSampleEvidence,
 } from './directionSampleEvidence.ts'
@@ -220,7 +221,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
   const sampleSetId = 'direction_samples_' + sha256(stableJson({
     taskId: state.taskId,
     productId,
-    candidatesHash: sha256(stableJson(candidates)),
+    candidatesHash: sampleCandidatesHash(candidates),
     nonce: randomUUID(),
   })).slice(0, 24)
   const snapshotDirectory = await mkdtemp(join(tmpdir(), 'dsh-direction-source-'))
@@ -368,7 +369,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
       sourceImageHashes: { [source.id]: source.hash },
       analysisHash: sha256(stableJson(analysis)),
       categoryProfileHash: sha256(stableJson(profile)),
-      candidatesHash: sha256(stableJson(candidates)),
+      candidatesHash: sampleCandidatesHash(candidates),
       providerId: 'comfyui',
       workflowId: workflow.meta.id,
       workflowHash,

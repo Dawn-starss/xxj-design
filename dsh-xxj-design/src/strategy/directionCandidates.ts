@@ -8,12 +8,26 @@ export const DIRECTION_CANDIDATES_SCHEMA_VERSION = 1
 export const DIRECTION_EXPLORATION_POOL_SIZE = 6
 export const DIRECTION_EXPLORATION_COMPLETE_SIZE = 3
 
-const directionSampleStateSchema = z.object({
+const notGeneratedSampleStateSchema = z.object({
   status: z.literal('not-generated'),
   realSample: z.literal(false),
   imagePath: z.null(),
   reason: z.string().min(1),
 })
+
+/**
+ * Written only by the state machine, from the verified review, once the
+ * candidate's real local sample is committed. Never built at planning time.
+ */
+const generatedSampleStateSchema = z.object({
+  status: z.literal('generated'),
+  realSample: z.literal(true),
+  sampleSetId: z.string().min(1),
+  imageHash: z.string().regex(/^[a-f0-9]{64}$/),
+  reason: z.string().min(1),
+})
+
+export const directionSampleStateSchema = z.union([notGeneratedSampleStateSchema, generatedSampleStateSchema])
 
 const styleDirectionSchema = z.object({
   id: z.string().min(1),
@@ -70,7 +84,8 @@ const directionCandidatesBaseSchema = z.object({
   categoryProfileVersion: z.string(),
   candidates: z.array(directionCandidateSchema).length(DIRECTION_EXPLORATION_COMPLETE_SIZE),
   candidatePool: z.array(directionCandidateSchema).length(DIRECTION_EXPLORATION_POOL_SIZE).optional(),
-  sampleState: directionSampleStateSchema.optional(),
+  // The set is built by local exploration only; a per-candidate sample is tracked on the candidate.
+  sampleState: notGeneratedSampleStateSchema.optional(),
   selectionRequired: z.literal(true),
   localOnly: z.literal(true),
 })
@@ -92,14 +107,16 @@ export const directionCandidatesSchema = directionCandidatesBaseSchema.superRefi
   }
 })
 
-export type DirectionSampleState = z.infer<typeof directionSampleStateSchema>
+export type NotGeneratedSampleState = z.infer<typeof notGeneratedSampleStateSchema>
+export type GeneratedSampleState = z.infer<typeof generatedSampleStateSchema>
+export type DirectionSampleState = GeneratedSampleState | NotGeneratedSampleState
 export type StyleDirection = z.infer<typeof styleDirectionSchema>
 export type DirectionCandidate = z.infer<typeof directionCandidateSchema>
 export type DirectionCandidates = z.infer<typeof directionCandidatesSchema>
 export type DirectionExploration = DirectionCandidates & {
   candidatePool: DirectionCandidate[]
   directions: DirectionCandidate[]
-  sampleState: DirectionSampleState
+  sampleState: NotGeneratedSampleState
 }
 
 function stableId(prefix: string, identity: unknown): string {
@@ -121,11 +138,26 @@ export function confirmedDirectionFactKeys(facts: ProductFacts, profile: Categor
     .sort()
 }
 
-const NOT_GENERATED_SAMPLE: DirectionSampleState = {
+const NOT_GENERATED_SAMPLE: NotGeneratedSampleState = {
   status: 'not-generated',
   realSample: false,
   imagePath: null,
   reason: '本地方向探索不调用图像 Provider，不伪造真实 AI 样张；仅提供可执行结构草案。',
+}
+
+/**
+ * Sample record for a candidate whose real local sample has been committed.
+ * `sampleSetId` and `imageHash` must come from the verified review, so the record
+ * can be checked against `directionReviews` and never asserts an unverified image.
+ */
+export function generatedSampleState(input: { readonly sampleSetId: string; readonly imageHash: string }): GeneratedSampleState {
+  return generatedSampleStateSchema.parse({
+    status: 'generated',
+    realSample: true,
+    sampleSetId: input.sampleSetId,
+    imageHash: input.imageHash,
+    reason: '已由本机 ComfyUI 生成真实方向样张并通过确定性评分；样张路径与哈希见 directionReviews。',
+  })
 }
 
 /**

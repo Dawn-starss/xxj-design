@@ -89,6 +89,24 @@ export interface VerifyAgentDirectionSampleEvidenceOptions {
   }[]
 }
 
+/**
+ * Identity of the candidates a sample set was generated from. `sampleState` is
+ * bookkeeping the state machine derives from the committed reviews, so it is left
+ * out: a candidate's planning content is the same before and after sampling.
+ */
+export function sampleCandidatesHash(candidates: readonly DirectionCandidate[]): string {
+  return sha256(stableJson(candidates.map(({ sampleState: _sampleState, ...planning }) => planning)))
+}
+
+/**
+ * States signed before `sampleState` was rewritten carry the hash of the exact
+ * pre-sampling candidates and keep verifying; evidence produced since carries the
+ * planning identity hash. Every other text is a mismatch.
+ */
+export function directionCandidatesMatchEvidenceHash(candidatesHash: string, candidates: readonly DirectionCandidate[]): boolean {
+  return candidatesHash === sampleCandidatesHash(candidates) || candidatesHash === sha256(stableJson(candidates))
+}
+
 /** Revalidates durable evidence and its three real output files without trusting JSON alone. */
 export async function verifyAgentDirectionSampleEvidence(
   input: unknown,
@@ -106,7 +124,7 @@ export async function verifyAgentDirectionSampleEvidence(
   }
   if (evidence.analysisHash !== sha256(stableJson(options.analysis))) throw new Error('Direction sample evidence analysis hash does not match')
   if (evidence.categoryProfileHash !== sha256(stableJson(options.categoryProfile))) throw new Error('Direction sample evidence category profile hash does not match')
-  if (evidence.candidatesHash !== sha256(stableJson(options.candidates))) throw new Error('Direction sample evidence candidates hash does not match')
+  if (!directionCandidatesMatchEvidenceHash(evidence.candidatesHash, options.candidates)) throw new Error('Direction sample evidence candidates hash does not match')
   if (options.reviews.length !== 3 || new Set(options.reviews.map((review) => review.candidateId)).size !== 3) {
     throw new Error('Direction sample evidence requires three unique reviews')
   }

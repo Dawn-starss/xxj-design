@@ -26,7 +26,7 @@ import { stableJson } from '../src/core/ids.ts'
 import { getCategoryProfile } from '../src/category/profile.ts'
 import { buildDirectionCandidates } from '../src/strategy/directionCandidates.ts'
 import { scoreAgentDirectionSample } from '../src/agent/directionSampleScorer.ts'
-import { verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
+import { sampleCandidatesHash, verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
 import { confirmSkuPlan, proposeSkuPlan, type SkuPlan } from '../src/publish/skuContract.ts'
 import { agentDeliveryContractSchema, buildAgentDeliveryContract } from '../src/agent/delivery.ts'
 
@@ -128,7 +128,7 @@ async function directionEvent(state: AgentTaskState, productId: string, prefix: 
     sourceImageHashes: Object.fromEntries(sourcesFor(state, productId).map((source) => [source.id, source.hash])),
     analysisHash: sha256(stableJson(state.productAnalyses.find((analysis) => analysis.productId === productId))),
     categoryProfileHash: sha256(stableJson(state.categoryProfile)),
-    candidatesHash: sha256(stableJson(candidates)),
+    candidatesHash: sampleCandidatesHash(candidates),
     providerId: 'comfyui', workflowId: 'test-workflow', workflowHash: sha256('test-workflow'),
     endpointOrigin: 'http://127.0.0.1:8188', localOnly: true, cloudCalls: 0, createdAt: now,
     executions: verified.map((review, index) => ({ candidateId: review.candidateId, executionId: prefix + '-' + index, requestHash: sha256(prefix + index), outputHash: review.imageHash })),
