@@ -1880,6 +1880,20 @@ export function createAgentHostTools(ctx, config = {}) {
           selected: [...answer.selected],
           ...(answer.custom !== undefined ? { custom: answer.custom } : {}),
         }))
+        // A user who types their own answer instead of picking an offered option is still
+        // answering: drop the option list for that question so the answer can be committed.
+        // The guard below still requires the submitted text to be exactly what the user gave.
+        const answersById = new Map(userAnswers.map((answer) => [answer.id, answer]))
+        const commitQuestions = parsed.questions.map((question) => {
+          if (!question.choices) return question
+          const answer = answersById.get(question.id)
+          const value = answer ? expectedAnswersFromAsk([answer])[question.id] : undefined
+          if (value === undefined || question.choices.includes(value)) return question
+          // Drop the key entirely: an explicit undefined would be signed in memory but
+          // dropped when the state is written as JSON, invalidating its signature.
+          const { choices: _choices, ...rest } = question
+          return rest
+        })
         // The answers handed back here are the only values submit_agent_user_answers
         // may commit; otherwise a model can invent "user" answers without ever asking.
         pendingUserAnswers.set(parsed.taskId, {
@@ -1887,7 +1901,7 @@ export function createAgentHostTools(ctx, config = {}) {
           expectedRevision: parsed.expectedRevision + 1,
           answers: expectedAnswersFromAsk(userAnswers),
         })
-        return { args: parsed, userAnswers }
+        return { args: { ...parsed, questions: commitQuestions }, userAnswers }
       },
       transform: (value, _args, _exec, prepared) => ({
         ...value,

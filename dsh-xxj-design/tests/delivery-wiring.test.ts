@@ -136,7 +136,9 @@ test('an AI module outline controls slot order, modules and layouts in the matri
     modulePlans: { 'product-1': outline },
   }))
   const items = delivery.products[0]!.imagePlan.items
-  assert.deepEqual(items.map((item) => item.role), ['main-square', 'detail-story', 'detail-facts', 'detail-facts'])
+  // The AI may only pick the module; a white-background slot stays a white-background
+  // asset so the platform compliance image is not replaced by a generated scene.
+  assert.deepEqual(items.map((item) => item.role), ['white-background', 'detail-story', 'detail-facts', 'detail-facts'])
   assert.deepEqual(items.map((item) => item.moduleId), ['hero', 'usage-scene', 'spec-table', 'product-detail'])
   assert.deepEqual(items.map((item) => item.layoutId), ['hero-centered', 'scene-full-bleed', 'spec-table-two-column', 'detail-callout'])
   assert.deepEqual(items.map((item) => item.salesTask), ['白底合规主图', '日常佩戴场景', '参数核对', '细节放大'])

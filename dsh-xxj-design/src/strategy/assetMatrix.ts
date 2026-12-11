@@ -175,7 +175,11 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
       }
       const module = resolveDetailModule(slot.moduleId)
       if (slot.layoutId !== module.defaultLayoutId) throw new Error('Module outline layout does not match module ' + module.id)
-      push(slot.category, module.id, module.assetRole, slot.rationale)
+      // The category decides the asset role: a white-background slot filled by the hero
+      // module must still be a white-background asset, otherwise the platform compliance
+      // image is silently replaced by a generated scene.
+      const role = slot.category === 'other' ? module.assetRole : CATEGORY_ROLE[slot.category]
+      push(slot.category, module.id, role, slot.rationale)
     }
   } else {
     for (let index = 0; index < config.whiteBackground; index += 1) {

@@ -85,6 +85,9 @@ test('the asset matrix applies a validated outline in order and rejects a tamper
   assert.deepEqual(matrix.slots.map((slot) => slot.moduleId), ['hero', 'selling-points', 'usage-scene', 'spec-table', 'product-detail'])
   assert.deepEqual(matrix.slots.map((slot) => slot.layoutId), ['hero-centered', 'point-left-copy', 'scene-full-bleed', 'spec-table-two-column', 'detail-callout'])
   assert.deepEqual(matrix.slots.map((slot) => slot.index), [1, 2, 3, 4, 5])
+  // An AI outline may only swap the module; the category still owns the asset role, so a
+  // white-background slot cannot turn into a generated main image.
+  assert.deepEqual(matrix.slots.map((slot) => slot.assetRole), ['white-background', 'selling-point', 'detail-story', 'detail-facts', 'detail-facts'])
   const tampered = outline.map((slot, index) => index === 3 ? { ...slot, moduleId: 'hero' as const, layoutId: 'hero-centered', assetRole: 'main-square' } : slot)
   assert.throws(() => planAssetMatrix({ config, sources: [{ id: 'source-1', width: 800, height: 800 }], platform, moduleOutline: tampered }), /fixed category module/i)
   assert.throws(() => planAssetMatrix({ config, sources: [{ id: 'source-1', width: 800, height: 800 }], platform, moduleOutline: outline.slice(0, 4) }), /exactly 5 slots/i)

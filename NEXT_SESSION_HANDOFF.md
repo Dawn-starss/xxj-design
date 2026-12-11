@@ -101,7 +101,7 @@
 
 用户要求：审计插件，报告距离正式交付还缺什么，找出并修复全部 bug，全部修复后在 DSH 里真实测试并汇报。审计由五个只读子代理加主代理探针完成。**下面“工作树”一栏的改动尚未提交**（HEAD 仍为 `3089f57`），先验证再提交，不要回退。
 
-**工作树中已改（含本文档共 11 个文件，另有 2 个新测试文件）**
+**工作树中已改（含本文档共 12 个文件，另有 4 个新测试文件）**
 
 - **交付计划循环依赖（会挡住真实全链，已用探针复现）**：`plan_agent_delivery` 一次性签署且不可修改，但 `selectedTitleCandidateId` 必须引用计划内部才生成的候选 ID（`title_<sha256 前 20 位>`），会话模型事先不可能知道。不传的结果是 `title.selected=needs-human`，发布就绪最多 `draft`，打包被拒，任务永久卡死。此前所有“跑通”的脚本和端到端测试都是直接调用核心函数算出 ID（`tests/agent-e2e.test.ts` 先建一份草稿计划取 ID）。修复：
   - 核心 `plan_agent_delivery` 新增 `preview:true`：只构建不签署，返回每个商品的 `titleCandidates`、`sellingPointCandidates`、`attributes`（类目全部重要属性，找不到的标 `missing`）、`requiredLogisticsFields`、`unresolvedChecks`
@@ -114,13 +114,16 @@
 - **候选 ID 不匹配时不列可用值**：标题、卖点候选的校验信息现在附上候选 ID 列表
 - **`ask_agent_user_once` 返回值与提交入参形状不一致**：返回的 `userAnswers` 是数组，`submit_agent_user_answers` 要的是 `{问题 id: 文本}`，文案却写“原样传入”。现在同时返回 `answersToSubmit`（提交守卫期望的精确映射），文案同步
 - **模型可见文案漂移**：工具描述、`docs/DETAIL.md`、能力参考文档写“五维”，实际是六维（真实感计入总分与 issues，暂不作硬门槛）；能力参考文档仍称 AI 方向未接入；SKILL 补了 SKU 确认步骤和按阶段排列的工具名
+- **AI 模块大纲把白底槽位变成生成图（2026-12-12 02:35，已复现并修）**：`planAssetMatrix` 走 AI 大纲分支时用 `module.assetRole`，白底槽位用的 hero 模块角色是 `main-square` → 平台白底合规图被静默替换成 ComfyUI 生成图。现改为非 `other` 类别一律用 `CATEGORY_ROLE`，`other` 才用模块角色；`tests/module-planning.test.ts`、`tests/delivery-wiring.test.ts` 的预期已改为 `white-background`（原断言写的就是缺陷行为）
+- **用户自拟答案无法提交（2026-12-12 02:40，已复现并修）**：带 `choices` 的问题，用户在桌面端直接输入自己的答案（而不是点选项）时，核心 `answers-submitted` 会以 `Answer is not an allowed choice` 永久拒绝。现在 Host 在该问题答案不属于选项时把 `choices` 整个删掉再提交（宿主仍逐字校验答案来自真实用户）。注意：不能写成 `choices: undefined`，Zod 会保留该键、签名与 JSON 落盘不一致 → `Agent task state signature is invalid`
+- **审计报告称“AI 方向启动生产必崩”，未能复现（2026-12-12 02:30）**：用真实 ComfyUI 采样一份纯 AI 方向计划（来源 `ai,ai,ai`），预览→签署→`start_agent_production` 全部成功，冷加载 phase=production。该 P0 至少在不传 `assetMatrix` 的路径不成立；如后续拿到带 file:line 的复现步骤再查
 
 **证据与报告位置**
 
 - 核心全量（修复前代码，运行中有文件被编辑）：658/658，0 失败，0 跳用，44 分钟
 - “模型视角”探针：`node %TEMP%/xxj-audit/model-eye.mjs <Host 目录> <运行根目录> <源图>`，按会话模型能提供的信息驱动 Host 工具（真实 ComfyUI 采样约 4.6 分钟），复现了循环依赖和 SKU 报错；`model-eye-sku.mjs` 只跑到 SKU 确认
 - 历史证据：12 月 8 日两个停在“方向已选”的任务是脚本驱动，停因是旧评分器 v2 全部阻断。**真实会话模型驱动的链路此前最远只到 `sku-confirmation`**（`.e2e/native-regression/desktop-acceptance-20261208.jsonl`），之后两份“完整跑通”记录都是脚本驱动，没有 `ctx.llm`。DSH 真实测试是第一次全链
-- 已完成的三份审计全文：`%TEMP%/xxj-audit/reports/` 下 `completeness-and-instructions.txt`、`test-coverage-gaps.txt`、`providers-prompt-image-runtime.txt`
+- 已完成的四份审计全文：`%TEMP%/xxj-audit/reports/` 下 `completeness-and-instructions.txt`、`test-coverage-gaps.txt`、`providers-prompt-image-runtime.txt`、`core-state-machine-and-delivery.txt`（结论：未发现新 bug；仅学习 outbox 有一条不可达死分支 D-01 P2；completed 态豁免重算是有意设计。注意：该审计认为“模型可通过 selectedTitleCandidateId 满足 title.selected”，忽略了候选 ID 只有在构建计划时才生成这一时序，主代理探针已证伪，以探针为准）
 - 另外两个审计（Host 接线、核心状态机与交付）在交接时仍未返回，原件在 `C:/Users/lenovo/.zcode/cli/agents/sess_77ccad56-d9b2-48d5-a0bb-7d503fda7575/` 下 `agent_a3e6eb0b-1dfd-41a3-a8e2-bf8d3561ea77`、`agent_882a699b-ee62-41d7-a2e3-e97b239e429b` 的 `output.txt`（完成后才出现）；一直没有就按同样范围重做
 
 **Provider/提示词/图像运行时审计的要点（全文见 reports 目录，均未亲自复现，接手者逐条验证后再修）**
