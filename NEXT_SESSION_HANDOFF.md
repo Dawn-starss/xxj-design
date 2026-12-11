@@ -407,7 +407,7 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 
 - [ ] 长图排版：章节留白偏大、字号偏小、标题未按模块区分。
 - [ ] `spec-table-two-column` 尚无真实商品验证。
-- [ ] 历史任务 `sampleState` 仍写 `not-generated`。
+- [ ] 历史任务 `sampleState` 仍写 `not-generated`。根因：`directionCandidates.ts` 的 `directionSampleStateSchema` 只允许 `not-generated`，且 `produceVerifiedAgentDirectionSampleSet` 生成真实样张后从不回写候选；修复需要放宽 schema 并在采样成功后写入 `generated`，同时处理 `candidatesHash`/证据兼容，按独立切片做。
 - [ ] scene 本地 fallback 的方向表达仍由 `sceneVariant` 决定，方向对画面的影响依赖 AI 英文提示词路径。
 
 ### 未排期
