@@ -72,6 +72,8 @@ async function getHandler(method: string): Promise<OperationHandler> {
     }
     case 'computeDirectionPixelHash':
       return dynamicHandler('direction', 'computeDirectionPixelHashRpc')
+    case 'computeAppearanceFingerprint':
+      return dynamicHandler('appearance', 'computeAppearanceFingerprint')
     case 'scoreDirectionSample':
       return dynamicHandler('direction', 'scoreDirectionSampleRpc')
     case 'analyzeProductImage':

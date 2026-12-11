@@ -19,6 +19,7 @@ export * from './strategy/layouts.ts'
 export * from './strategy/assetMatrix.ts'
 export * from './strategy/modulePlanning.ts'
 export * from './strategy/appearanceDefaults.ts'
+export * from './strategy/appearanceLedger.ts'
 export * from './prompt/builder.ts'
 export * from './prompt/index.ts'
 export * from './render/textLayers.ts'
@@ -100,6 +101,7 @@ export {
   createImageRuntimeClient,
   inspectImageBytes,
   inspectImageFile,
+  computeAppearanceFingerprint,
   sharpVersion,
   removeAlphaAndWrite,
 } from './image-runtime/index.ts'

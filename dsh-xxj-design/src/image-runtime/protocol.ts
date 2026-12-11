@@ -157,6 +157,7 @@ export const IMAGE_RUNTIME_METHODS = [
   'removeAlpha',
   'sharpVersion',
   'computeDirectionPixelHash',
+  'computeAppearanceFingerprint',
   'scoreDirectionSample',
   'analyzeProductImage',
   'renderAsset',

@@ -23,6 +23,7 @@ import {
   type RemoveAlphaInput,
 } from './protocol.ts'
 import { defaultImageRuntimeRoot, ensureImageRuntimeInstalled, installImageRuntime, type RuntimeInstallOptions, type RuntimeInstallResult } from './runtime-installer.ts'
+import type { AppearanceFingerprint } from '../strategy/appearanceLedger.ts'
 
 export * from './protocol.ts'
 export { ImageRuntimeClient, ImageRuntimeError, resolveImageRuntimeChildEntry } from './client.ts'
@@ -158,6 +159,11 @@ export async function sharpVersion(options?: ImageRuntimeRequestOptions): Promis
 
 export function computeDirectionPixelHash(input: DirectionPixelHashInput, options?: ImageRuntimeRequestOptions): Promise<DirectionPixelHashResult> {
   return withOptions(invoke('computeDirectionPixelHash', input as unknown as JsonObject, options), options)
+}
+
+/** D5 appearance fingerprint; runs in the Sharp child process like all image work. */
+export function computeAppearanceFingerprint(input: { imagePath: string; expectedHash?: string }, options?: ImageRuntimeRequestOptions): Promise<AppearanceFingerprint> {
+  return withOptions(invoke<AppearanceFingerprint>('computeAppearanceFingerprint', input as unknown as JsonObject, options), options)
 }
 
 export function scoreDirectionSample<T = JsonValue>(input: object, options?: ImageRuntimeRequestOptions): Promise<T> {

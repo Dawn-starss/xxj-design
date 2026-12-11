@@ -43,6 +43,13 @@ import {
   removeAlphaAndWrite,
   retainImageRuntime,
   releaseImageRuntime,
+  appendAppearanceEntry,
+  computeAppearanceFingerprint,
+  describeAppearanceCollision,
+  findAppearanceCollisions,
+  plannedAppearanceFingerprint,
+  readAppearanceLedger,
+  APPEARANCE_LEDGER_SCHEMA_VERSION,
 } from 'dsh-xxj-design'
 
 const executionContext = new AsyncLocalStorage()
@@ -965,6 +972,7 @@ export function createAgentHostTools(ctx, config = {}) {
     return store.load(taskId)
   }
   const publicationFiles = { directoryToken: undefined, receiptIdentities: new Map() }
+  const appearanceLedgerPath = join(resolved.outputDirectory, 'appearance-ledger.jsonl')
   const pendingPublications = loadPendingPublications(resolved.stateDirectory, resolved.outputDirectory, resolved.rollbackPublishedAssets, store, publicationFiles, ensureCurrentSchema)
   const outputCanonicalDirectory = realpathSync.native(resolved.outputDirectory)
   const outputRootInfo = lstatSync(resolved.outputDirectory)
@@ -1761,6 +1769,35 @@ export function createAgentHostTools(ctx, config = {}) {
         }
         return { args: Object.keys(injected).length > 0 ? { ...args, ...injected } : args }
       },
+      transform: async (value, args) => {
+        // D5: warn when the planned direction repeats a recently delivered skeleton.
+        // This is a planning hint, never a gate; the real fingerprint is written after delivery.
+        if (!value || typeof value !== 'object' || !value.delivery) return value
+        try {
+          const state = await loadTaskForTool(args.taskId)
+          const ledger = await readAppearanceLedger(appearanceLedgerPath)
+          if (ledger.length === 0) return value
+          const notes = []
+          for (const product of state.groups) {
+            const candidateId = state.selectedDirections?.[product.productId]?.candidateId
+            const candidate = state.directionCandidates?.[product.productId]?.find((item) => item.id === candidateId)
+            if (!candidate) continue
+            const planned = plannedAppearanceFingerprint({
+              palette: candidate.palette,
+              backgroundGuidance: candidate.backgroundGuidance,
+              composition: candidate.composition,
+              lighting: candidate.lighting,
+            })
+            const collisions = findAppearanceCollisions(planned, ledger)
+            if (collisions.length === 0) continue
+            notes.push(product.productId + '：' + describeAppearanceCollision(collisions[0]))
+          }
+          if (notes.length === 0) return value
+          return { ...value, warnings: [...(value.warnings ?? []), ...notes] }
+        } catch {
+          return value
+        }
+      },
     }),
     wrapTool('ask_agent_user_once', '把当前阻塞问题一次性提交给用户；必须使用此工具而非通用ask_user_question。返回的userAnswers必须原样传给submit_agent_user_answers。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, questions: { type: 'array', items: questionInputSchema } }, required: ['taskId', 'expectedRevision', 'questions'],
@@ -1830,6 +1867,51 @@ export function createAgentHostTools(ctx, config = {}) {
           await pending.rollback({ expectedRevision: state.revision, expectedPhase: state.phase })
         }
         return { args }
+      },
+      transform: async (value) => {
+        // D5: write delivered assets into the local appearance ledger. Ledger failures
+        // never block a committed delivery; they surface as warnings instead.
+        if (!value || typeof value !== 'object' || value.phase !== 'review') return value
+        try {
+          const state = await loadTaskForTool(value.taskId)
+          if (state.assets.length === 0) return value
+          const existing = await readAppearanceLedger(appearanceLedgerPath)
+          const seen = new Set(existing.map((entry) => entry.taskId + ':' + entry.assetId))
+          const specs = new Map((state.delivery?.products ?? [])
+            .flatMap((product) => product.imagePlan.items)
+            .map((item) => [item.id, item]))
+          const notes = []
+          for (const asset of state.assets) {
+            if (asset.role === 'white-background') continue
+            if (seen.has(state.taskId + ':' + asset.assetId)) continue
+            let fingerprint
+            try {
+              fingerprint = await computeAppearanceFingerprint({ imagePath: asset.path, expectedHash: asset.hash })
+            } catch (error) {
+              notes.push('外观指纹跳过 ' + asset.assetId + '：' + (error instanceof Error ? error.message : String(error)))
+              continue
+            }
+            const spec = specs.get(asset.assetId)
+            await appendAppearanceEntry(appearanceLedgerPath, {
+              schemaVersion: APPEARANCE_LEDGER_SCHEMA_VERSION,
+              taskId: state.taskId,
+              productId: asset.productId,
+              assetId: asset.assetId,
+              role: asset.role,
+              ...(spec?.styleDirectionId ? { styleId: spec.styleDirectionId } : {}),
+              ...(spec?.directionId ? { directionId: spec.directionId } : {}),
+              recordedAt: new Date().toISOString(),
+              fingerprint,
+            })
+          }
+          if (notes.length === 0) return value
+          return {
+            ...value,
+            warnings: [...(value.warnings ?? []), ...notes],
+          }
+        } catch {
+          return value
+        }
       },
     }),
     wrapTool('review_agent_assets', '用宿主本地规则复核全部资产；needs-human按失败处理，绝不自动通过。', mutationParameters, 120_000, production.reviewAgentAssets),

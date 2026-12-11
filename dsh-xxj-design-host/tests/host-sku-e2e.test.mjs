@@ -248,6 +248,13 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   assert.equal(completed.phase, 'review')
   assert.equal(completed.productionAttempt, 1)
   assert.equal(completed.deliverySummary.skuCount, 1)
+  // D5: delivered assets are appended to the local appearance ledger.
+  const ledgerPath = join(value.outputDirectory, 'appearance-ledger.jsonl')
+  assert.equal(existsSync(ledgerPath), true, 'completed production must write the appearance ledger')
+  const ledgerEntries = readFileSync(ledgerPath, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  assert.ok(ledgerEntries.length >= 1)
+  assert.equal(ledgerEntries[0].taskId, completed.taskId)
+  assert.ok(Array.isArray(ledgerEntries[0].fingerprint.palette) && ledgerEntries[0].fingerprint.palette.length >= 1)
   const reviewed = await byName.get('review_agent_assets').execute({
     taskId: completed.taskId,
     expectedRevision: completed.revision,
