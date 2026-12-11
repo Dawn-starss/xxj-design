@@ -6,7 +6,7 @@
 
 项目已迁移到 `D:/xxj-design`。**不要修改 `D:/dsh工作区`**，Git 按 D8 决策提交检查点，不要开始前端，不要自动启动/安装 ComfyUI 或模型节点。
 
-当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；D7、D1 第 1 批（方向/文案/模块）、D2（事实锁分层）、D4（看图打磨环）、D4.5（真实感维度 + 外观清单）与 D5（外观账本）已接线。下一步是 **D3 SDXL 模型档案**；真实桌面验收按用户要求等项目整体完成后统一执行。
+当前阶段：**后端开发**。阶段 0～2 已完成并经真实桌面验收；最小完整 Demo 已跑通；批次 1～5 的代码与契约已落地；D7、D1 第 1 批、D2、D4、D4.5、D5 与 D3 已接线。下一步是 **D6 配方库（延后）与阶段 8 全链验收准备**；真实桌面验收按用户要求等项目整体完成后统一执行。
 
 用户明确要求：**先跑通整条产线，再做专项 debug**；每个切片只做定向测试 + 类型/构建 + 一条真实冒烟，全量回归留到阶段 8。
 
@@ -72,6 +72,13 @@
 - **计算**：图像子进程 `computeAppearanceFingerprint`，Hash 校验，Host 零 Sharp
 - **存储**：`appearance-ledger.jsonl` 追加写，损坏行失败关闭，按 `(taskId, assetId)` 去重
 - **接线**：规划期提示 + 交付后写入；账本失败只告警
+
+### 已实现并接线（2026-12-11，D3 模型档案）
+
+- **族解析**：`src/providers/modelProfiles.ts` 按 checkpoint 名解析 SDXL / SD1.5 / generic
+- **按族编译**：只补齐必需负向词并去重，不改写正面文本
+- **提交前预检**：`comfyObjectInfo.ts` 校验节点类与 checkpoint；Host 生产与采样均开启
+- **缓存**：`/object_info` 按 Provider 实例缓存，失败可重试
 
 ### 仍未接线
 
@@ -165,7 +172,7 @@ AI 现在参与：商品理解候选、需求提取、答案、方向候选、�
 
 ## 6. 当前基线
 
-- 核心全量：D2 全量 **622/623**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正）；D5 后关键回归 **74/74**，核心全量未重跑（按用户要求只跑关键点）
+- 核心全量：D2 全量 **622/623**（唯一失败为 D2 新增 controlHint 后的旧断言，已修正）；D3 后关键回归 **87/87**，核心全量未重跑（按用户要求只跑关键点）
 - Host 全量：**237/237**，0 fail（含 D4 polish-review 5、polish-loop 6）
 - preset：**4/4**，0 fail
 - 核心 typecheck / build：通过
@@ -345,10 +352,15 @@ L4 门禁层  事实锁、Schema、样张评分、审稿、打包   本地确定
 - 验证：核心 D5 相关回归 **74/74**（`appearance-ledger` 6、`appearance-fingerprint` 3；Host e2e 含账本落盘断言）、Host **237/237**、preset **4/4**；D5 后未重跑核心全量。
 - 边界：规划期指纹是方向文本派生粗判；账本只做提示与证据，不做跨任务硬阻断。
 
-### 第 6 步｜多模型（D3，B 方案）
+### 第 6 步｜多模型（D3，B 方案）——已完成 2026-12-11
 
 先只做 SDXL：`ModelProfile` + `/object_info` 校验 + 英文标签提示词 + 必需负向词。
-Flux / Qwen-Image / Seedream 4.0/5.x 留到开发末期。
+
+- 档案：`src/providers/modelProfiles.ts` 按 checkpoint 名解析 SDXL / SD1.5 / generic；Flux/Qwen/Seedream 仅在族枚举预留。
+- 编译：`compilePromptForProfile` 只补齐族必需负向词并去重，不改写正面文本。
+- 预检：`src/providers/comfyObjectInfo.ts` 校验工作流节点类与 checkpoint；Host 生产与采样 Provider 开启 `verifyWorkflowObjects`，缺失即失败不排队。
+- 验证：核心 D3 相关回归 **87/87**（`model-profiles` 3、`comfy-object-info` 3、Comfy 预检 2）、Host **237/237**、preset **4/4**；D3 后未重跑核心全量。
+- 边界：真实 ComfyUI `/object_info` 实跑未验；Flux/Qwen/Seedream 留到开发末期。
 
 ### 第 6.5 步｜只写不读观测层（先做，可与后续并行）
 
@@ -388,7 +400,7 @@ Flux / Qwen-Image / Seedream 4.0/5.x 留到开发末期。
 - [x] **D4 看图打磨环**：已完成 2026-12-11；会话视觉模型逐张审图 → 最伤三处 → 只对问题资产定点重生，最多 2 轮；未接受强制 needs-human。
 - [x] **D4.5 真实感维度**：已完成 2026-12-11；评分器 v4 的 `realism` 六维 + 版本化 AI 默认外观清单（8 条，含反例与负向词）；阈值 70 暂不作强制门槛，待真实样张校准。
 - [x] **D5 外观账本**：已完成 2026-12-11；五维指纹 + JSONL 账本 + 规划期撞车提示；换骨架不等于换颜色。
-- [ ] **D3 SDXL 模型档案**：`ModelProfile` + `/object_info` 探测 + 按族编译提示词。
+- [x] **D3 SDXL 模型档案**：已完成 2026-12-11；checkpoint 族解析、按族负向词编译、`/object_info` 提交前校验。
 - [ ] **D6 配方库**：依赖 AI 方向稳定后实现，设计归档在 `IMPLEMENTATION_PLAN.md` §8.7。
 
 ### 已知 debug 项

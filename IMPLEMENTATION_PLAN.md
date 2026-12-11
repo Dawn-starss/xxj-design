@@ -42,7 +42,7 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归（2026-12-11，D5 已完成）：核心 typecheck/build 通过；核心 D5 相关回归 **74/74**（D5 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
+- 当前回归（2026-12-11，D3 已完成）：核心 typecheck/build 通过；核心 D3 相关回归 **87/87**（D3 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
 
 尚未完成：
 
@@ -1121,9 +1121,14 @@ interface RecipeObservation {
 - 验证：核心 D5 相关回归 **74/74**（新增 `appearance-ledger` 6、`appearance-fingerprint` 3；Host e2e 增加账本落盘断言）、Host 全量 **237/237**、preset **4/4**；核心 typecheck/build 通过。D5 后未重跑核心全量（按用户要求只跑关键点）。
 - 边界：规划期指纹是方向文本派生的粗判，真实指纹在交付后写入；账本目前只做提示与证据，不做跨任务硬阻断。
 
-**第 6 步｜多模型（D3，SDXL 先行）**
+**第 6 步｜多模型（D3，SDXL 先行，已完成 2026-12-11）**
 
-- `ModelProfile` + `/object_info` 探测 + 按族编译提示词
+- 档案：`src/providers/modelProfiles.ts` 按 checkpoint 名解析族（SDXL / SD1.5 / generic）；SDXL 契约 `promptLanguage: en`、`promptStyle: tags`、`defaultCfg: 7`、`nativeResolution: 1024²`、必需负向词；Flux / Qwen-Image / Seedream 仅在族枚举中预留。
+- 按族编译：`compilePromptForProfile` 只补齐族必需负向词并去重，**不改写**已生成的正面文本。
+- 提交前校验：`src/providers/comfyObjectInfo.ts` 用 `/object_info` 校验工作流节点类与 checkpoint 已安装；缺失即失败，不排队。
+- 接线：Host 的生产与方向采样 Provider 均开启 `verifyWorkflowObjects`；`/object_info` 按 Provider 实例缓存。
+- 验证：核心 D3 相关回归 **87/87**（新增 `model-profiles` 3、`comfy-object-info` 3、Comfy 预检 2）、Host 全量 **237/237**、preset **4/4**；核心 typecheck/build 通过。D3 后未重跑核心全量（按用户要求只跑关键点）。
+- 边界：当前只对 SDXL/SD1.5 与 generic 有行为；Flux/Qwen/Seedream 的档案与编译留到开发末期。真实 ComfyUI 的 `/object_info` 实跑未验。
 
 **第 7 步｜配方库（D6，延后）**
 
