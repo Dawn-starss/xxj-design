@@ -97,7 +97,7 @@
 - **修复**：内容策略只在确认时和交付时判定，不再在解析签名状态时重判；交付被阻断时错误信息带上冲突消息。9/9 可读；`tests/agent-sku-state.test.ts` 10/10
 - **提交**：`3089f57`
 
-### 审计与交接（2026-12-12 02:10，接手者先读这一节）
+### 审计与交接（2026-12-12 02:20，接手者先读这一节）
 
 用户要求：审计插件，报告距离正式交付还缺什么，找出并修复全部 bug，全部修复后在 DSH 里真实测试并汇报。审计由五个只读子代理加主代理探针完成。**下面“工作树”一栏的改动尚未提交**（HEAD 仍为 `3089f57`），先验证再提交，不要回退。
 
@@ -120,8 +120,18 @@
 - 核心全量（修复前代码，运行中有文件被编辑）：658/658，0 失败，0 跳用，44 分钟
 - “模型视角”探针：`node %TEMP%/xxj-audit/model-eye.mjs <Host 目录> <运行根目录> <源图>`，按会话模型能提供的信息驱动 Host 工具（真实 ComfyUI 采样约 4.6 分钟），复现了循环依赖和 SKU 报错；`model-eye-sku.mjs` 只跑到 SKU 确认
 - 历史证据：12 月 8 日两个停在“方向已选”的任务是脚本驱动，停因是旧评分器 v2 全部阻断。**真实会话模型驱动的链路此前最远只到 `sku-confirmation`**（`.e2e/native-regression/desktop-acceptance-20261208.jsonl`），之后两份“完整跑通”记录都是脚本驱动，没有 `ctx.llm`。DSH 真实测试是第一次全链
-- 已完成的两份审计全文：`%TEMP%/xxj-audit/reports/completeness-and-instructions.txt`、`test-coverage-gaps.txt`
-- 另外三个审计（Host 接线、核心状态机与交付、Provider/提示词/图像运行时）在交接时仍未返回，原件在 `C:/Users/lenovo/.zcode/cli/agents/sess_77ccad56-d9b2-48d5-a0bb-7d503fda7575/` 下 `agent_a3e6eb0b-1dfd-41a3-a8e2-bf8d3561ea77`、`agent_882a699b-ee62-41d7-a2e3-e97b239e429b`、`agent_a66a17c3-1860-4279-ab28-60bb4cc5647e` 的 `output.txt`（完成后才出现）；一直没有就按同样范围重做
+- 已完成的三份审计全文：`%TEMP%/xxj-audit/reports/` 下 `completeness-and-instructions.txt`、`test-coverage-gaps.txt`、`providers-prompt-image-runtime.txt`
+- 另外两个审计（Host 接线、核心状态机与交付）在交接时仍未返回，原件在 `C:/Users/lenovo/.zcode/cli/agents/sess_77ccad56-d9b2-48d5-a0bb-7d503fda7575/` 下 `agent_a3e6eb0b-1dfd-41a3-a8e2-bf8d3561ea77`、`agent_882a699b-ee62-41d7-a2e3-e97b239e429b` 的 `output.txt`（完成后才出现）；一直没有就按同样范围重做
+
+**Provider/提示词/图像运行时审计的要点（全文见 reports 目录，均未亲自复现，接手者逐条验证后再修）**
+
+- F-1 P0：私有 Sharp 运行时的复用校验比对 lockfile 逐字节哈希，npm 重新生成 lockfile 后每次冷启动都强制重装，离网机器上插件完全不可用。修复方向：语义哈希或校验通过时降级为复用+警告
+- F-2 P0：生产 spawn 的图像子进程不带 `--import`，`child.js` 的静态导入在钩子注册前解析 `sharp`，dist 形态下启动即失败（所有测试都以 tsx `--import` 形态运行，恰好遮蔽）。修复方向：operations 改为钩子注册后动态导入，或子进程入口部署进私有运行时
+- F-3/F-4 P1：`/object_info` 全量解析、预检失败即 fatal 无降级、缓存不感知 baseUrl；捆绑工作流写死 `ckpt_name`，用户装的模型文件名不同就直接被拒
+- F-5 P1：首次安装锁与启动超时预算错配（安装 180s，启动 30s）
+- F-6 P1：realism 的 texture/noise 子项在 64×64 缩略图上对真实 1024 级样张恒为 0，D4.5 维度对真实图像语义失效
+- F-7~F-13 P2/P3：场景 realism 配置未接线、craft 英文词误拒合法 AI 文案、负面串前导空格、中文负面重拼变 tag、D5 palette 不去重导致碰撞判定抖动、首次生成轮询 120s 偏紧、`stripUserCopy` 边界
+- 该审计还确认了一批正确项（`/history` 轮询、评分确定性、sceneCanvas 分割、包校验链），接手前先读报告的“检查过且正确的点”避免重复排查
 
 **审计结论：距离正式交付还缺什么**
 
