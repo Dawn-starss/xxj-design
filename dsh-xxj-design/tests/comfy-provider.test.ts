@@ -8,6 +8,8 @@ import sharp from 'sharp'
 import { sha256 } from '../src/core/hash.ts'
 import type { GenerationRequest } from '../src/core/types.ts'
 import { ComfyProvider } from '../src/providers/comfyProvider.ts'
+import { loadComfyWorkflow } from '../src/providers/comfyWorkflow.ts'
+import { resolveModelProfileForCheckpoint } from '../src/providers/modelProfiles.ts'
 
 async function fixture(directory: string): Promise<{ sourcePath: string; scene: Buffer }> {
   const sourcePath = join(directory, 'product.png')
@@ -602,4 +604,47 @@ test('ComfyProvider keeps later same-asset work queued when a waiter aborts', { 
     await Promise.allSettled(pending)
     await rm(directory, { recursive: true, force: true })
   }
+})
+
+test('D3 object_info preflight rejects a missing checkpoint before queueing', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-object-info-'))
+  try {
+    const { sourcePath } = await fixture(directory)
+    const workflow = await loadComfyWorkflow('workflows/comfyui/product-fidelity-v1.json')
+    const classes = Object.fromEntries(Object.values(workflow.prompt).map((node) => [node.class_type, { input: { required: {} } }]))
+    classes.CheckpointLoaderSimple = { input: { required: { ckpt_name: [['other-model.safetensors']] } } }
+    let promptCalls = 0
+    let objectInfoCalls = 0
+    const fetchImpl = (async (input) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/object_info') {
+        objectInfoCalls += 1
+        return json(classes)
+      }
+      if (url.pathname === '/prompt') {
+        promptCalls += 1
+        return json({ prompt_id: 'should-not-queue' })
+      }
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const provider = new ComfyProvider({ outputDir: directory, fetchImpl, verifyWorkflowObjects: true })
+    await assert.rejects(provider.generate(request(sourcePath), {}), /checkpoint is not installed/)
+    assert.equal(promptCalls, 0, 'a failed preflight must not queue a prompt')
+    assert.equal(objectInfoCalls, 1)
+    // The same provider caches object_info across calls.
+    await assert.rejects(provider.generate(request(sourcePath), {}), /checkpoint is not installed/)
+    assert.equal(objectInfoCalls, 1)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('D3 family compilation appends required negative tags for the bound checkpoint', async () => {
+  const workflow = await loadComfyWorkflow('workflows/comfyui/product-scene-variants-v2.json')
+  const checkpoint = Object.values(workflow.prompt).find((node) => node.class_type === 'CheckpointLoaderSimple')
+  const name = typeof checkpoint?.inputs.ckpt_name === 'string' ? checkpoint.inputs.ckpt_name : undefined
+  const profile = resolveModelProfileForCheckpoint(name)
+  assert.equal(profile.family, 'sdxl')
+  assert.equal(profile.supportsNegative, true)
+  assert.ok(profile.requiredNegativeTags.includes('watermark'))
 })

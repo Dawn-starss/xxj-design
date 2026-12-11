@@ -21,6 +21,7 @@ import { createAgentHostTools, opaqueProvider } from '../host.js'
 import { apply } from '../index.js'
 import { getImageRuntimeDiagnostics } from 'dsh-xxj-design'
 import { createSkillContext } from './test-skill-context.mjs'
+import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
 const hostPackage = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
@@ -659,6 +660,7 @@ test('guiEnabled=false keeps host direction sampling on the configured local wor
       const url = new URL(String(input))
       if (url.pathname === '/system_stats') return Response.json({ system: { comfyui_version: 'test' }, devices: [] })
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'disabled-prompt-' + (++promptIndex) })
       if (url.pathname.startsWith('/history/disabled-prompt-')) return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'sample.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') return new Response(new Uint8Array(outputs[Math.min(viewIndex++, outputs.length - 1)]), { headers: { 'content-type': 'image/png' } })
@@ -728,6 +730,7 @@ test('host direction sampling awaits the GUI workflow resolver before local gene
       const url = new URL(String(input))
       if (url.pathname === '/system_stats') return Response.json({ system: { comfyui_version: 'test' }, devices: [] })
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'sample-prompt-' + (++promptIndex) })
       if (url.pathname.startsWith('/history/sample-prompt-')) return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'sample.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') return new Response(new Uint8Array(outputs[Math.min(viewIndex++, outputs.length - 1)]), { headers: { 'content-type': 'image/png' } })
@@ -823,6 +826,7 @@ test('host production discards staging when CAS fails after real provider genera
     globalThis.fetch = async (input) => {
       const url = new URL(String(input))
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt' })
       if (url.pathname === '/history/production-prompt') return Response.json({ 'production-prompt': { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') {
@@ -977,6 +981,7 @@ test('host production returns a rollback-capable receipt when post-publish stagi
     globalThis.fetch = async (input) => {
       const url = new URL(String(input))
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt' })
       if (url.pathname === '/history/production-prompt') return Response.json({ 'production-prompt': { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') return new Response(new Uint8Array(scene), { headers: { 'content-type': 'image/png' } })
@@ -1080,6 +1085,7 @@ test('host production rebuilds a durable rollback receipt after restart and retr
     globalThis.fetch = async (input) => {
       const url = new URL(String(input))
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt' })
       if (url.pathname === '/history/production-prompt') return Response.json({ 'production-prompt': { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') return new Response(new Uint8Array(scene), { headers: { 'content-type': 'image/png' } })

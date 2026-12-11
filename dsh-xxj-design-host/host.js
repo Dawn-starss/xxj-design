@@ -1000,6 +1000,7 @@ export function createAgentHostTools(ctx, config = {}) {
     requestTimeoutMs: 60_000,
     pollIntervalMs: 1_000,
     pollTimeoutMs: 600_000,
+    verifyWorkflowObjects: true,
   }))
   const sampleProvider = {
     id: 'comfyui',

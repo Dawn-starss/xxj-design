@@ -9,6 +9,8 @@ import { postProcessComfyOutput } from '../image-runtime/index.ts'
 import { compositeProductLayer, createSceneCanvas, gradeSceneBackground, type SceneCanvasResult } from '../render/sceneCanvas.ts'
 import { buildComfyPrompt, generationSize, loadComfyWorkflow, type ComfyWorkflowDefinition, type ComfyWorkflowInput } from './comfyWorkflow.ts'
 import { assembleComfyPrompts } from './comfyPromptAssembly.ts'
+import { verifyWorkflowAgainstObjectInfo, type ComfyObjectInfo } from './comfyObjectInfo.ts'
+import { compilePromptForProfile, resolveModelProfileForCheckpoint } from './modelProfiles.ts'
 import type {
   GenerationRequest,
   GenerationResult,
@@ -28,6 +30,8 @@ export interface ComfyProviderOptions {
   pollTimeoutMs?: number | undefined
   fetchImpl?: typeof fetch | undefined
   workflow?: string | ComfyWorkflowDefinition | undefined
+  /** D3: validate node classes and the checkpoint against /object_info before queueing. */
+  verifyWorkflowObjects?: boolean | undefined
 }
 
 type JsonObject = Record<string, unknown>
@@ -168,6 +172,8 @@ export class ComfyProvider implements ImageProvider {
   private readonly workflowPath: string | undefined
   private readonly sceneWorkflowPath: string | undefined
   private readonly workflow: string | ComfyWorkflowDefinition | undefined
+  private readonly verifyWorkflowObjects: boolean
+  private objectInfoPromise: Promise<ComfyObjectInfo> | undefined
 
   constructor(options: ComfyProviderOptions) {
     this.baseUrl = localBaseUrl(options.baseUrl ?? 'http://127.0.0.1:8188')
@@ -179,6 +185,7 @@ export class ComfyProvider implements ImageProvider {
     this.workflowPath = options.workflowPath
     this.sceneWorkflowPath = options.sceneWorkflowPath
     this.workflow = options.workflow
+    this.verifyWorkflowObjects = options.verifyWorkflowObjects === true
   }
 
   protected onBeforeRestorePreviousAsset(_backupPath: string): void {}
@@ -253,6 +260,19 @@ export class ComfyProvider implements ImageProvider {
     const response = await this.withRequest(signal, (requestSignal) => this.fetchImpl(this.baseUrl + path, { ...init, signal: requestSignal }))
     if (!response.ok) throw await this.responseError(response)
     return await response.json()
+  }
+
+  /** Fetches and caches `/object_info`; a failed fetch is retried on the next call. */
+  private objectInfo(signal?: AbortSignal): Promise<ComfyObjectInfo> {
+    if (!this.objectInfoPromise) {
+      this.objectInfoPromise = this.requestJson('/object_info', { method: 'GET' }, signal)
+        .then((value) => value as ComfyObjectInfo)
+        .catch((error) => {
+          this.objectInfoPromise = undefined
+          throw error
+        })
+    }
+    return this.objectInfoPromise
   }
 
   private async workflowDefinition(useSceneWorkflow: boolean): Promise<ComfyWorkflowDefinition> {
@@ -388,6 +408,10 @@ export class ComfyProvider implements ImageProvider {
     const sceneVariant = (parsed.assetSpec as SceneAssetSpec).sceneVariant
     const useSceneWorkflow = sceneVariant !== undefined
     const workflow = await this.workflowDefinition(useSceneWorkflow)
+    // D3: fail before queueing when the bound workflow references missing nodes or
+    // an uninstalled checkpoint. Validation is opt-in so unit tests can keep mocks small;
+    // the host production path enables it.
+    if (this.verifyWorkflowObjects) verifyWorkflowAgainstObjectInfo(workflow, await this.objectInfo(context.signal))
     const size = generationSize(parsed.assetSpec.width, parsed.assetSpec.height, workflow.meta.maxGenerationPixels, workflow.meta.dimensionAlignment ?? 2)
     const assetsDir = resolve(this.outputDir, 'assets')
     const outputPath = resolve(assetsDir, assetId + '.png')
@@ -434,7 +458,17 @@ export class ComfyProvider implements ImageProvider {
       // truth; only the background-only safety suffix is appended. D2 also keeps
       // L1/L2 hard locks out of the positive prompt; assembly converts them into
       // negative phrasing instead.
-      const { positive, negative } = assembleComfyPrompts(parsed.prompt, Boolean(sceneVariant))
+      // D3: compile the family contract on top of the assembled prompt. This only
+      // guarantees required negative tags; authored positive text is never rewritten.
+      const checkpointClass = Object.values(workflow.prompt).find((node) => node.class_type === 'CheckpointLoaderSimple')
+      const checkpointForProfile = typeof checkpointClass?.inputs.ckpt_name === 'string' ? checkpointClass.inputs.ckpt_name : undefined
+      const assembled = assembleComfyPrompts(parsed.prompt, Boolean(sceneVariant))
+      const compiled = compilePromptForProfile(
+        { ...parsed.prompt, positivePrompt: assembled.positive, negativePrompt: assembled.negative },
+        resolveModelProfileForCheckpoint(checkpointForProfile),
+      )
+      const positive = compiled.positive
+      const negative = compiled.negative
       const input: ComfyWorkflowInput = {
         image,
         positive,

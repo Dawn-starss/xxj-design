@@ -17,6 +17,7 @@ import {
   transitionAgentTask,
 } from 'dsh-xxj-design'
 import { createAgentHostTools } from '../host.js'
+import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
 
@@ -140,6 +141,7 @@ test('host production isolates assets per task and preserves completed tasks aft
     globalThis.fetch = async (input) => {
       const url = new URL(String(input))
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt-' + (++promptIndex) })
       if (url.pathname.startsWith('/history/production-prompt-')) return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') {

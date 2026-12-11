@@ -17,6 +17,7 @@ import {
   transitionAgentTask,
 } from 'dsh-xxj-design'
 import { createAgentHostTools } from '../host.js'
+import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
 const now = '2026-12-04T00:00:00.000Z'
@@ -159,6 +160,7 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
       localCalls += 1
       const url = new URL(String(input))
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt' })
       if (url.pathname === '/history/production-prompt') return Response.json({ 'production-prompt': { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') return new Response(new Uint8Array(await sharp({ create: { width: requestedDimensions?.width || 1024, height: requestedDimensions?.height || 1024, channels: 3, background: '#b8c4d8' } }).png().toBuffer()), { headers: { 'content-type': 'image/png' } })

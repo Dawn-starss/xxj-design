@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { buildSalesStrategy, getCategoryProfile } from 'dsh-xxj-design'
 import { createAgentHostTools } from '../host.js'
+import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
 const workflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfyui/product-fidelity-v1.json', import.meta.url))
@@ -184,6 +185,7 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
     const url = new URL(String(input))
     if (url.pathname === '/system_stats') return Response.json({ system: { comfyui_version: 'test' }, devices: [] })
     if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
+      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
     if (url.pathname === '/prompt') {
       promptIndex += 1
       return Response.json({ prompt_id: 'host-sku-e2e-' + promptIndex })
