@@ -280,28 +280,33 @@ test('states signed before the sample state rewrite still restore and continue',
     outputDirectory: join(fixtureDir, 'pre-rewrite-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer, now: () => now,
   })
   const committed = transitionAgentTask(state, { type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: produced.evidence }, now, { storageKey })
-  // What the previous reducer wrote: the candidates exactly as sampled, still
-  // "not-generated", with evidence hashed over those exact candidates.
+  // What earlier reducers wrote: the candidates exactly as sampled, still
+  // "not-generated", with evidence hashed over those exact candidates. Tasks signed
+  // before the pool gained its `source` marker carry the same candidates without it.
   const { stateSignature: _signature, ...rest } = JSON.parse(JSON.stringify(committed)) as AgentTaskState
-  const preRewrite: AgentTaskState = {
-    ...rest,
-    directionCandidates: { 'product-1': structuredClone(produced.candidates) as AgentTaskState['directionCandidates'][string] },
-    directionSampleEvidence: { 'product-1': { ...rest.directionSampleEvidence['product-1']!, candidatesHash: sha256(stableJson(produced.candidates)) } },
+  type StoredCandidates = AgentTaskState['directionCandidates'][string]
+  const asSampled = structuredClone(produced.candidates) as StoredCandidates
+  const beforeSourceMarker = asSampled.map(({ source: _source, ...candidate }) => candidate) as StoredCandidates
+  for (const [label, candidates] of [['as sampled', asSampled], ['before the source marker', beforeSourceMarker]] as const) {
+    const preRewrite: AgentTaskState = {
+      ...rest,
+      directionCandidates: { 'product-1': structuredClone(candidates) },
+      directionSampleEvidence: { 'product-1': { ...rest.directionSampleEvidence['product-1']!, candidatesHash: sha256(stableJson(candidates)) } },
+    }
+    assert.equal(agentTaskStateSchema.safeParse(preRewrite).success, true, label)
+    await verifyAgentDirectionSampleEvidence(preRewrite.directionSampleEvidence['product-1'], {
+      taskId: state.taskId, productId: 'product-1',
+      sourceImages: [{ id: state.sourceImages[0]!.id, hash: state.sourceImages[0]!.hash }],
+      analysis: state.productAnalyses[0]!, categoryProfile: state.categoryProfile!,
+      candidates: preRewrite.directionCandidates['product-1']!, reviews: preRewrite.directionReviews['product-1']!,
+    })
+    const restored = await restoreAgentTaskState({ ...preRewrite, stateSignature: signCanonicalPayload(preRewrite, storageKey) }, { storageKey, minimumRevision: committed.revision })
+    assert.ok(restored.directionCandidates['product-1']?.every((candidate) => candidate.sampleState?.status === 'not-generated'), label)
+    // A restored earlier task is still a trusted, transitionable state.
+    const continued = askUserOnce(restored, [{ id: 'pre-rewrite-continue', code: 'brand-direction', kind: 'brand-direction', question: '确认品牌调性？', required: true }], now, { storageKey })
+    assert.equal(continued.revision, restored.revision + 1, label)
+    assert.equal(continued.phase, 'awaiting-user', label)
   }
-  assert.equal(agentTaskStateSchema.safeParse(preRewrite).success, true)
-  const group = state.groups[0]!
-  await verifyAgentDirectionSampleEvidence(preRewrite.directionSampleEvidence['product-1'], {
-    taskId: state.taskId, productId: 'product-1',
-    sourceImages: [{ id: state.sourceImages[0]!.id, hash: state.sourceImages[0]!.hash }],
-    analysis: state.productAnalyses[0]!, categoryProfile: state.categoryProfile!,
-    candidates: preRewrite.directionCandidates['product-1']!, reviews: preRewrite.directionReviews['product-1']!,
-  })
-  const restored = await restoreAgentTaskState({ ...preRewrite, stateSignature: signCanonicalPayload(preRewrite, storageKey) }, { storageKey, minimumRevision: committed.revision })
-  assert.ok(restored.directionCandidates['product-1']?.every((candidate) => candidate.sampleState?.status === 'not-generated'))
-  // A restored pre-rewrite task is still a trusted, transitionable state.
-  const continued = askUserOnce(restored, [{ id: 'pre-rewrite-continue', code: 'brand-direction', kind: 'brand-direction', question: '确认品牌调性？', required: true }], now, { storageKey })
-  assert.equal(continued.revision, restored.revision + 1)
-  assert.equal(continued.phase, 'awaiting-user')
   t.after(() => rmSync(join(fixtureDir, 'pre-rewrite-output'), { recursive: true, force: true }))
 })
 
@@ -378,11 +383,11 @@ test('AI-planned directions commit with their samples and stay bound to the samp
   for (const scenario of [
     { name: 'AI planning text edited after sampling', mutate: (shape: Shape) => { shape.directionCandidates['product-1']![0]!.positiveHint = 'edited after sampling' } },
     { name: 'AI rationale edited after sampling', mutate: (shape: Shape) => { shape.directionCandidates['product-1']![1]!.rationale = 'edited after sampling' } },
-    { name: 'one AI candidate relabelled as deterministic', mutate: (shape: Shape) => { shape.directionCandidates['product-1']![0]!.source = 'fallback' } },
+    { name: 'AI candidate relabelled after sampling', mutate: (shape: Shape) => { shape.directionCandidates['product-1']![0]!.source = 'fallback' } },
   ]) {
     const outcome = agentTaskStateSchema.safeParse(forge(scenario.mutate))
     assert.equal(outcome.success, false, scenario.name)
-    assert.match(JSON.stringify(outcome.error?.issues), /or be AI-planned candidates bound to verified sample evidence/, scenario.name)
+    assert.match(JSON.stringify(outcome.error?.issues), /or be bound to verified sample evidence/, scenario.name)
   }
 
   // Before sampling there is no evidence to bind AI candidates to, so they cannot enter signed state.

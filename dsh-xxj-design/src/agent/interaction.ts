@@ -834,13 +834,14 @@ export const agentTaskStateSchema = z.object({
           .map((candidate) => Object.fromEntries(Object.entries(candidate).filter(([key]) => !['learningSourceEventIds', 'learningPreferred', 'sampleState'].includes(key))))
           .sort((left, right) => String(left.id).localeCompare(String(right.id)))
         if (canonicalJson(comparableCandidates(candidates)) !== canonicalJson(comparableCandidates(expected))) {
-          // AI-planned candidates are not the deterministic pool. They are admitted
-          // only as a whole AI set bound to this product's verified sample evidence,
-          // which proves the stored planning text is exactly what was sampled.
+          // Candidates that are not today's pool are admitted only when they are exactly
+          // the set this product's verified sample evidence was generated from. The
+          // evidence separately binds them to this analysis, profile and source images,
+          // so the rule covers AI-planned candidates and tasks signed before the pool's
+          // shape changed, and still rejects any planning text edited after sampling.
           const evidence = state.directionSampleEvidence[productId]
-          if (candidates.some((candidate) => candidate.source !== 'ai')
-            || !evidence || !directionCandidatesMatchEvidenceHash(evidence.candidatesHash, candidates)) {
-            context.addIssue({ code: 'custom', path: ['directionCandidates', productId], message: 'Direction candidates must match the bound product analysis and category profile, or be AI-planned candidates bound to verified sample evidence' })
+          if (!evidence || !directionCandidatesMatchEvidenceHash(evidence.candidatesHash, candidates)) {
+            context.addIssue({ code: 'custom', path: ['directionCandidates', productId], message: 'Direction candidates must match the bound product analysis and category profile, or be bound to verified sample evidence' })
           }
         }
       } catch (error) {
