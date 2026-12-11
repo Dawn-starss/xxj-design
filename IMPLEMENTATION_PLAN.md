@@ -42,7 +42,7 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归（2026-12-11，D4.5 已完成）：核心 typecheck/build 通过；核心 D4.5 关键回归 **146/146**（D4.5 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
+- 当前回归（2026-12-11，D5 已完成）：核心 typecheck/build 通过；核心 D5 相关回归 **74/74**（D5 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
 
 尚未完成：
 
@@ -1111,9 +1111,15 @@ interface RecipeObservation {
 - 版本化「AI 图像默认外观清单」：`src/strategy/appearanceDefaults.ts`，8 条初始条目，每条含真实反例与英文负向词；方向规划请求注入规避清单，打磨审图作为参考提示，不直接判 failed。
 - 验证：核心关键回归 **146/146**（含新增 `realism-score.test.ts` 5 项、`appearance-defaults.test.ts` 3 项）、Host 全量 **237/237**、preset **4/4**；核心 typecheck/build 通过。D4.5 后未重跑核心全量（按用户要求只跑关键点）。
 
-**第 5 步｜外观账本（D5）**
+**第 5 步｜外观账本（D5，已完成 2026-12-11）**
 
-- 图像指纹 + 跨任务防撞脸
+- 指纹契约：`src/strategy/appearanceLedger.ts` 用「主色板、背景类型、构图骨架、光照方向、纹理」五个维度定义 `AppearanceFingerprint`；条目含 taskId/productId/assetId/role/styleId/directionId，`appearanceRecordSchema` 严格校验。
+- 撞车判定：构图或光照重复 + 综合相似度 ≥0.82 才算撞车；**只换颜色不算新方案**，提示语明确「换构图骨架或换来源，不要只换颜色」。
+- 存储：`<outputDirectory>/appearance-ledger.jsonl` 追加写；读取遇到损坏行失败关闭；按 `(taskId, assetId)` 去重。
+- 指纹计算：新增图像子进程方法 `computeAppearanceFingerprint`（64×64 分析、调色板量化、边框背景统计、拉普拉斯高频、前景构图与光照方向），带哈希校验，Host 父进程仍零 Sharp。
+- 接线：`plan_agent_delivery` 的 transform 在规划期用方向派生指纹比对最近 20 条并追加 `warnings`；`complete_agent_production` 的 transform 在提交后写入非白底资产指纹，账本失败只告警不阻断。
+- 验证：核心 D5 相关回归 **74/74**（新增 `appearance-ledger` 6、`appearance-fingerprint` 3；Host e2e 增加账本落盘断言）、Host 全量 **237/237**、preset **4/4**；核心 typecheck/build 通过。D5 后未重跑核心全量（按用户要求只跑关键点）。
+- 边界：规划期指纹是方向文本派生的粗判，真实指纹在交付后写入；账本目前只做提示与证据，不做跨任务硬阻断。
 
 **第 6 步｜多模型（D3，SDXL 先行）**
 
