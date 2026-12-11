@@ -341,3 +341,40 @@ test('restore revalidates SKU ownership, category, conflicts, and confirmed matr
   delete unsigned.stateSignature
   await assert.rejects(() => restoreAgentTaskState(unsigned, { storageKey, minimumRevision: complete.revision }), /requires a state signature/)
 })
+
+test('attribute policy tightened after confirmation keeps a signed task readable but still blocks delivery', async (t) => {
+  const f = await fixture(1)
+  t.after(() => rmSync(f.dir, { recursive: true, force: true }))
+  // Confirming a placeholder required attribute is refused under the current rules.
+  const base = proposed(f.state, 'product-1')
+  const proposal = base.skuPlans['product-1']!
+  const placeholderPlan = confirmSkuPlan({
+    plan: proposal, categoryProfile: base.categoryProfile!, sourceImages: sourcesFor(base, 'product-1'),
+    decisions: proposal.candidates.map((candidate) => ({
+      candidateKey: candidate.candidateKey, action: 'confirm' as const, sourceImageId: candidate.proposedSourceImageIds[0]!, name: candidate.name,
+      categoryId: 'standard', specs: { color: '黑色', size: '未知' }, attributeValues: { color: '黑色', size: '未知' },
+    })),
+    confirmationRevision: 1,
+  })
+  assert.equal(placeholderPlan.status, 'failed')
+  assert.ok(placeholderPlan.conflicts.some((item) => item.code === 'placeholder-attribute-value' && item.field === 'size'))
+  assert.throws(() => transitionAgentTask(base, { type: 'skus-confirmed', productId: 'product-1', plan: placeholderPlan }, now, { storageKey }), /SKU plan has conflicts: placeholder-attribute-value/)
+
+  // A plan legitimately confirmed before the rule existed is a signed fact: the task stays
+  // readable and its phase is unchanged.
+  const reviewed = transitionAgentTask(completeAll(f.state), await directionEvent(completeAll(f.state), 'product-1', 'policy', f.dir), now, { storageKey })
+  const earlier = JSON.parse(JSON.stringify(reviewed)) as AgentTaskState
+  earlier.skuPlans['product-1']!.records[0]!.attributeValues.size = '未知'
+  assert.equal(agentTaskStateSchema.safeParse(earlier).success, true)
+  const restored = await restoreAgentTaskState(resign(earlier), { storageKey, minimumRevision: reviewed.revision })
+  assert.equal(restored.phase, reviewed.phase)
+  assert.ok(['plan-agent-delivery', 'start-production', 'resolve-blocked-directions'].includes(getNextAgentTaskAction(restored)))
+
+  // The placeholder never reaches a delivery plan, and the block says why.
+  assert.throws(() => deliveryFor(restored, 'passed'), /zero-conflict confirmed SKU plan: product-1 \(placeholder-attribute-value: SKU 必填属性不能使用未知占位值：size\)/)
+
+  // Integrity conflicts are still refused when the state is read.
+  const tampered = JSON.parse(JSON.stringify(reviewed)) as AgentTaskState
+  tampered.skuPlans['product-1']!.records[0]!.sourceHash = '0'.repeat(64)
+  await assert.rejects(() => restoreAgentTaskState(resign(tampered), { storageKey, minimumRevision: reviewed.revision }), /source-hash-mismatch/)
+})

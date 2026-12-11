@@ -515,6 +515,16 @@ function sameStringSet(left: string[], right: string[]): boolean {
   return [...left].sort().every((value, index) => value === sortedRight[index])
 }
 
+/**
+ * Conflict codes raised by `validateCategoryValues` in the SKU contract. They judge the content
+ * of required attributes, not whether a signed plan is internally consistent.
+ */
+const SKU_ATTRIBUTE_POLICY_CONFLICTS: ReadonlySet<string> = new Set([
+  'required-attribute-missing',
+  'placeholder-attribute-value',
+  'invalid-attribute-value',
+])
+
 function compareCodeUnits(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0
 }
@@ -782,7 +792,11 @@ export const agentTaskStateSchema = z.object({
       return source ? [source] : []
     }) ?? []
     try {
+      // Attribute content policy is judged when a plan is confirmed and again at delivery. It is
+      // not re-judged here: a signed plan that was legitimate under the rules of its time must
+      // stay readable when the policy is tightened later. Integrity conflicts still fail.
       const conflicts = validateSkuPlan(plan, state.categoryProfile, groupSources)
+        .filter((item) => !SKU_ATTRIBUTE_POLICY_CONFLICTS.has(item.code))
       if (conflicts.length > 0) context.addIssue({ code: 'custom', path: ['skuPlans', productId], message: 'SKU plan conflicts: ' + conflicts.map((conflict) => conflict.code).join(', ') })
       if ((plan.status === 'confirmed' || plan.categoryId.length > 0) && !state.categoryProfile.publishSchema.skuClassification.categories.some((category) => category.id === plan.categoryId)) context.addIssue({ code: 'custom', path: ['skuPlans', productId, 'categoryId'], message: 'SKU plan category profile does not match the current task' })
     } catch (error) {

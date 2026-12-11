@@ -24,7 +24,7 @@ import type {
 } from '../core/types.ts'
 import { buildAttributeCandidates, confirmAttributes } from '../publish/attributes.ts'
 import { buildSkuClassifications, getSkuClassificationIssues } from '../publish/skuClassification.ts'
-import { skuMatrixSchema, validateSkuPlan, type SkuPlan } from '../publish/skuContract.ts'
+import { skuMatrixSchema, validateSkuPlan, type SkuConflict, type SkuPlan } from '../publish/skuContract.ts'
 import { buildSalesStrategy, type SalesCopyPlan, type SalesStrategy } from '../strategy/salesStrategy.ts'
 import { getSceneVariantForRole } from '../strategy/scenePlan.ts'
 import { planAssetMatrix, type AssetMatrixConfig } from '../strategy/assetMatrix.ts'
@@ -169,6 +169,11 @@ function aggregateChecks(checks: readonly PreflightCheck[]): 'passed' | 'needs-h
   if (checks.some((check) => check.status === 'failed')) return 'failed'
   if (checks.some((check) => check.status === 'needs-human')) return 'needs-human'
   return 'passed'
+}
+
+/** Names each conflict so the session model can tell the user why delivery is blocked. */
+function describeSkuConflicts(conflicts: readonly SkuConflict[]): string {
+  return conflicts.length === 0 ? '' : ' (' + conflicts.map((item) => item.code + ': ' + item.message).join('; ') + ')'
 }
 
 function assetId(productId: string, slotId: string): string {
@@ -376,7 +381,7 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
         throw new Error('Delivery cannot bypass confirmed SKU plans with inline SKU input: ' + group.productId)
       }
       const conflicts = validateSkuPlan(skuPlan, input.categoryProfile, groupImages as Array<{ id: string; path: string; hash: string; width: number; height: number }>)
-      if (skuPlan.status !== 'confirmed' || conflicts.length > 0) throw new Error('Delivery requires a zero-conflict confirmed SKU plan: ' + group.productId)
+      if (skuPlan.status !== 'confirmed' || conflicts.length > 0) throw new Error('Delivery requires a zero-conflict confirmed SKU plan: ' + group.productId + describeSkuConflicts(conflicts))
       const sourceById = new Map(input.sourceImages.map((image) => [image.id, image]))
       skus = skuPlan.records.map((record) => {
         const source = sourceById.get(record.sourceImageId)
@@ -466,7 +471,7 @@ export function assertAgentDeliveryMatchesState(delivery: AgentDeliveryContract 
       if (!input.categoryProfile) throw new Error('Delivery SKU validation requires the category profile')
       const sources = input.sourceImages.filter((image) => group.sourceImageIds.includes(image.id))
       const conflicts = validateSkuPlan(skuPlan, input.categoryProfile, sources)
-      if (skuPlan.status !== 'confirmed' || conflicts.length > 0) throw new Error('Delivery SKU plan is not confirmed or has conflicts: ' + group.productId)
+      if (skuPlan.status !== 'confirmed' || conflicts.length > 0) throw new Error('Delivery SKU plan is not confirmed or has conflicts: ' + group.productId + describeSkuConflicts(conflicts))
       const expectedSkus = skuPlan.records.map((record) => {
         const source = sources.find((image) => image.id === record.sourceImageId)
         if (!source) throw new Error('Confirmed SKU source image is missing: ' + record.skuId)
