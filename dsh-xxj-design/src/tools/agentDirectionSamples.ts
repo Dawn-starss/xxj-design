@@ -53,6 +53,8 @@ export interface SampleAgentDirectionsToolInput {
   readonly taskId: string
   readonly expectedRevision: number
   readonly productId: string
+  /** AI direction plan injected by the host session-model adapter; validated by the planner. */
+  readonly directionPlan?: unknown
 }
 
 export interface SampleAgentDirectionsToolResult {

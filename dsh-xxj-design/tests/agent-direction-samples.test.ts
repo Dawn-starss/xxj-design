@@ -27,6 +27,7 @@ import {
 import { signCanonicalPayload } from '../src/agent/stateSigning.ts'
 import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
 import { completeAnalysisForTest, saveAnalysisForTest } from './agentSkuFixture.ts'
+import { planDirectionCandidates } from '../src/agent/directionPlanning.ts'
 import { loadComfyWorkflow } from '../src/providers/comfyWorkflow.ts'
 import { createAgentDirectionSampleTools } from '../src/tools/agentDirectionSamples.ts'
 
@@ -302,6 +303,108 @@ test('states signed before the sample state rewrite still restore and continue',
   assert.equal(continued.revision, restored.revision + 1)
   assert.equal(continued.phase, 'awaiting-user')
   t.after(() => rmSync(join(fixtureDir, 'pre-rewrite-output'), { recursive: true, force: true }))
+})
+
+function aiCandidate(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    directionId: 'ai-sharp', name: 'AI 清晰编辑', styleId: 'sharp-clean-editorial',
+    composition: '商品完整居中，保留标题安全区', lighting: '柔和均匀光，保留商品原始颜色',
+    backgroundGuidance: '中性浅色摄影台，不添加道具', palette: ['#FFFFFF', '#202124'],
+    narrative: '中性浅色与稳定留白突出商品本体', fidelityConstraints: ['不得改变商品轮廓、颜色与材质'], reasoning: '首屏识别效率优先',
+    ...overrides,
+  }
+}
+
+function aiPlan() {
+  return {
+    candidates: [
+      aiCandidate(),
+      aiCandidate({
+        directionId: 'ai-warm', name: 'AI 暖调陈列', styleId: 'warm-editorial', composition: '非对称留白，商品置于稳定基座',
+        lighting: '柔和暖色侧光', backgroundGuidance: '暖色渐变摄影台', palette: ['#F5EFE6', '#5B4636'],
+        narrative: '暖色与编辑式留白建立质感', reasoning: '与清晰基线形成温度差异',
+      }),
+      aiCandidate({
+        directionId: 'ai-soft', name: 'AI 轻生活', styleId: 'soft-lifestyle', composition: '商品偏居一侧，留出呼吸空间',
+        lighting: '自然窗光，低对比', backgroundGuidance: '低对比浅色生活背景', palette: ['#FBF8F3', '#B9A98F'],
+        narrative: '自然光感与负空间支持叙事', reasoning: '补充轻生活语义',
+      }),
+    ],
+  }
+}
+
+async function storedSamplingState(prefix: string) {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, prefix + '-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  return { state, anchor, directory, store, analyzed }
+}
+
+test('AI-planned directions commit with their samples and stay bound to the sampled planning text', async (t) => {
+  const { state, anchor, directory, store, analyzed } = await storedSamplingState('ai-direction')
+  const { provider, calls } = fakeProvider()
+  const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory: join(fixtureDir, 'ai-direction-output'), now: () => now })
+  // Three real generations are spent before the commit, so the commit must accept what was sampled.
+  const result = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1', directionPlan: aiPlan() })
+  assert.equal(calls.length, 3)
+  assert.equal(result.directionSource, 'ai')
+  assert.equal(result.phase, 'direction-selection')
+  assert.equal(result.warnings, undefined)
+  const cold = await new FileAgentTaskStateStore({ directory, storageKey, anchor }).load(state.taskId)
+  const stored = cold.directionCandidates['product-1']!
+  assert.deepEqual(stored.map((candidate) => candidate.directionId), ['ai-sharp', 'ai-warm', 'ai-soft'])
+  assert.deepEqual(stored.map((candidate) => candidate.source), ['ai', 'ai', 'ai'])
+  assert.ok(stored.every((candidate) => candidate.sampleState?.status === 'generated'))
+  assert.equal(cold.directionSampleEvidence['product-1']?.candidatesHash, sampleCandidatesHash(stored))
+  for (const [index, candidate] of stored.entries()) {
+    assert.ok(calls[index]!.prompt.positivePrompt.includes(candidate.positiveHint!), 'the sampler must receive the stored planning text')
+    assert.ok(calls[index]!.prompt.positivePrompt.includes(candidate.directionId))
+  }
+
+  interface Shape { directionCandidates: Record<string, Array<Record<string, unknown>>> }
+  const forge = (mutate: (shape: Shape) => void): unknown => {
+    const shape = JSON.parse(JSON.stringify(cold)) as Shape
+    mutate(shape)
+    return shape
+  }
+  assert.equal(agentTaskStateSchema.safeParse(forge(() => {})).success, true)
+  for (const scenario of [
+    { name: 'AI planning text edited after sampling', mutate: (shape: Shape) => { shape.directionCandidates['product-1']![0]!.positiveHint = 'edited after sampling' } },
+    { name: 'AI rationale edited after sampling', mutate: (shape: Shape) => { shape.directionCandidates['product-1']![1]!.rationale = 'edited after sampling' } },
+    { name: 'one AI candidate relabelled as deterministic', mutate: (shape: Shape) => { shape.directionCandidates['product-1']![0]!.source = 'fallback' } },
+  ]) {
+    const outcome = agentTaskStateSchema.safeParse(forge(scenario.mutate))
+    assert.equal(outcome.success, false, scenario.name)
+    assert.match(JSON.stringify(outcome.error?.issues), /or be AI-planned candidates bound to verified sample evidence/, scenario.name)
+  }
+
+  // Before sampling there is no evidence to bind AI candidates to, so they cannot enter signed state.
+  const unbound = JSON.parse(JSON.stringify(analyzed)) as Shape
+  unbound.directionCandidates = { 'product-1': structuredClone(planDirectionCandidates({ facts: state.productAnalyses[0]!, profile: state.categoryProfile!, plan: aiPlan() }).candidates) as Array<Record<string, unknown>> }
+  assert.equal(agentTaskStateSchema.safeParse(unbound).success, false)
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('a rejected AI plan still samples and commits the deterministic pool with a visible warning', async (t) => {
+  const { state, anchor, directory, store } = await storedSamplingState('rejected-ai-direction')
+  const { provider, calls } = fakeProvider()
+  const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory: join(fixtureDir, 'rejected-ai-direction-output'), now: () => now })
+  const result = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1', directionPlan: { candidates: [] } })
+  assert.equal(calls.length, 3)
+  assert.equal(result.directionSource, 'fallback')
+  assert.match(result.warnings?.[0] ?? '', /AI direction plan was rejected/)
+  const cold = await store.load(state.taskId)
+  const stored = cold.directionCandidates['product-1']!
+  assert.deepEqual(stored.map((candidate) => candidate.source), ['fallback', 'fallback', 'fallback'])
+  assert.ok(stored.every((candidate) => candidate.sampleState?.status === 'generated'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
 })
 
 test('direction sampling forwards the abort signal and stops before the next provider call', async () => {
