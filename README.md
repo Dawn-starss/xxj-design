@@ -77,9 +77,10 @@ node --import ../.dsh-test-loader.mjs --test --test-isolation=none tests/<file>.
 - 2026-12-10：D1 第 1 批落地——AI 方向三候选、AI 标题/卖点、AI other 槽位模块大纲；三者均有严格事实/格式校验与显式 fallback；Host 新增 `direction-planning.js` / `copy-planning.js` / `module-planning.js` 三个会话模型适配器。
 - 2026-12-11：D2 事实锁分层落地——L1 商品 / L2 事实 / L3 场景 / L4 风格四层锁；硬锁移出正向提示词；敏感词只拦断言性用法；AI patch 字段级回退；仅 `user` / `image` 高置信事实可断言；prompt 升至 v6。
 - 2026-12-11：D4 看图打磨环落地——核心记录 `polishRounds` / `polishFindings` / `polishAccepted` 并阻止未接受的 passed review；Host 用会话视觉模型逐张审图，最多两轮只对问题资产定点重生，未接受强制 `needs-human`。
-- 方向评分器已升级 version 3：修正 `edgeDensity` 量纲与展示指标钳制，70/80 阈值未降，version 2 历史证据仍可复核。证据：`.e2e/DIRECTION_SCORER_V3_20261208.md`。
-- 当前测试基线：核心 D2 全量 623 项中 **622 通过**（唯一失败为已修正旧断言）；D4 后核心关键回归 **85/85**（全量未重跑）、Host 全量 **237/237**、preset 4/4；核心 typecheck/build 通过。
-- 当前执行计划：`IMPLEMENTATION_PLAN.md` §8 决策落地（D1–D8）与批次 1～4；D7、D1 第 1 批、D2 与 D4 已落地，下一步是 D4.5 真实感维度 + AI 默认外观清单；真实 DSH Desktop + 真实模型验收按用户要求整体完成后统一执行。`WORK_PLAN.md` 仍为阶段级路线与质量门槛。
+- 2026-12-11：D4.5 真实感维度落地——评分器升至 v4，新增第六维 `realism`（纹理/噪声/阴影/饱和/光晕/落地六项代理指标，按风格分档基线；加噪点不能骗分）；版本化「AI 图像默认外观清单」8 条，方向规划注入规避约束；`realism` 暂不计入强制门槛，待真实样张校准。
+- 方向评分器已升级 version 4：在 v3 的量纲修正之上加入 `realism`，v2/v3 历史证据仍可复验。评分器 v3 证据：`.e2e/DIRECTION_SCORER_V3_20261208.md`。
+- 当前测试基线：核心 D2 全量 623 项中 **622 通过**（唯一失败为已修正旧断言）；D4.5 后核心关键回归 **146/146**（全量未重跑）、Host 全量 **237/237**、preset 4/4；核心 typecheck/build 通过。
+- 当前执行计划：`IMPLEMENTATION_PLAN.md` §8 决策落地（D1–D8）与批次 1～4；D7、D1 第 1 批、D2、D4 与 D4.5 已落地，下一步是 D5 外观账本；真实 DSH Desktop + 真实模型验收按用户要求整体完成后统一执行。`WORK_PLAN.md` 仍为阶段级路线与质量门槛。
 - 商品套图/详情模块的外部产品结构对标（仅取后端契约缺口，不复制界面）：`.e2e/DESIGNKIT_BENCHMARK_20261209.md`。
 
 后续阶段 2 验收直接使用 DSH Desktop 与真实模型，不再以 Web/mock 验收替代。当前冻结基线为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`。插件管理器真实桌面恢复已验证：preset 与 Host 的停用/启用均返回 `applied`，其他插件安装与探针安装/移除正常；全模式技能加载与 local-only 商品理解仍待桌面复验。

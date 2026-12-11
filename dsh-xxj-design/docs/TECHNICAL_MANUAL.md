@@ -57,7 +57,7 @@
 
 | 维度 | 状态 | 当前证据 | 未覆盖边界 |
 | --- | --- | --- | --- |
-| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线、D1 AI 方向/文案/模块大纲、D2 四层事实锁与 prompt-v6 字段级回退、D4 看图打磨证据与字段级重生门禁、阶段 2 理解契约代码/离线完成 | 核心 D4 关键回归 85/85（D4 后未重跑全量；上次全量 622/623，唯一失败为已修正的旧 controlHints 断言；含 D1/D2/D4 契约、交付接线、详情契约、长图合成与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 策划链/D2/D4 桌面实跑、自适应工作流 |
+| 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线、D1 AI 方向/文案/模块大纲、D2 四层事实锁与 prompt-v6 字段级回退、D4 看图打磨证据与字段级重生门禁、D4.5 六维 realism 与版本化外观清单、阶段 2 理解契约代码/离线完成 | 核心 D4.5 关键回归 146/146（D4.5 后未重跑全量；上次全量 622/623，唯一失败为已修正的旧 controlHints 断言；含 D1/D2/D4/D4.5 契约、交付接线、详情契约、长图合成与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 策划链/D2/D4/D4.5 桌面实跑、自适应工作流 |
 | DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付、schema 14 迁移、三个会话模型策划适配器与 D4 视觉打磨链路 | 宿主全量 237/237/0/0（含 D4 polish-review/polish-loop、方向/文案/模块适配器、提示词适配器、方向/风格接线与用户风格优先级）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；AI 策划链/D4 桌面实跑、模型生成停止路径与真实 ComfyUI E2E |
 | 方向采样 | 已实现 | 健康检查、ProviderContext、超时 abort、发布锁与失败路径回归通过 | 当前版本真实 ComfyUI 全链 |
 | 生产与交付 | local 与现有 mixed 代码/离线已完成；互补型 mixed 与 cloud-only 待实现 | taskId/attempt 隔离、失败关闭、package 恢复、completed 幂等、publish-ready 门禁；完整目录含资产/来源/预览/证据 | 本地预处理流水线、cloud-only、互补型 mixed、真实 ComfyUI/云端 E2E |
@@ -536,7 +536,7 @@ node --test --test-reporter=spec tests/host-registration.test.mjs
 | 3C 第一轮独立复审 | NO-GO：P0=4、P1=1、P2=3 |
 | 3C 第二轮独立复审 | P0=0；原 P1 已关闭；剩余 production warnings 持久化 P2 与少量 adopt 组合覆盖缺口 |
 | 历史 mixed / Peer / 右侧栏审计 | 均为历史范围化结论，不覆盖当前 schema 14 后端；详见 `docs/archive/2026-12-10-superseded/dsh-xxj-design-HANDOFF.md` 与历史 manifest |
-| 当前基线（2026-12-11，D4 完成） | 核心 D4 关键回归 85/85（D4 后未重跑全量；上次全量 622/623，唯一失败为已修正的旧 controlHints 断言）、Host 237/237、preset 4/4；核心 typecheck/build 通过；D7 真实冒烟通过（`.e2e/demo-2026-12-10-d7c`）。D1 策划链、D2 事实锁与 D4 打磨链路为代码与离线测试验证；按用户要求，真实 DSH Desktop + 真实模型验收等项目整体完成后统一执行。D4 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
+| 当前基线（2026-12-11，D4.5 完成） | 核心 D4.5 关键回归 146/146（D4.5 后未重跑全量；上次全量 622/623，唯一失败为已修正的旧 controlHints 断言）、Host 237/237、preset 4/4；核心 typecheck/build 通过；评分器 v4（六维，含 realism），v2/v3 历史证据仍可复验；D7 真实冒烟通过（`.e2e/demo-2026-12-10-d7c`）。D1 策划链、D2 事实锁、D4 打磨与 D4.5 真实感为代码与离线测试验证；`realism ≥ 70` 暂不作强制门禁，待真实样张校准；按用户要求，真实 DSH Desktop + 真实模型验收等项目整体完成后统一执行。D4.5 变更后尚未重冻文件基线；此前最近一次冻结为 `D:/xxj-design/.handoff-final-backend-fixes-20261208.txt`（历史值）。未重冻前不得宣称零漂移。 |
 
 历史 5 个 Windows 符号链接 skip 已改用 junction fallback 实际执行对应链接拒绝边界；当前核心与宿主全量均为 0 skip，不再把历史 skip 当作当前未覆盖状态。
 

@@ -42,7 +42,7 @@
 - 全模式技能：Host 全局注册 `product-page-designer`；standard/PTC/Cordis 用原生 `skill`，minimal 用 `load_product_page_designer`。
 - 工程底座：schema 14 签名状态机、revision CAS、Provider 路由、Sharp 图像子进程、发布回执、失败回滚、包哈希与 artifacts 校验。
 - **商品信息收集已由 DSH 原生提问链承担**：`ask_agent_user_once` 聚合阻断问题 → 用户在 DSH 问题卡作答 → `submit_agent_user_answers` 逐条校验提交 → 显式两阶段重分析。答案与 `source:"user"` 事实强绑定，无需另建采集模块。
-- 当前回归（2026-12-11，D4 已完成）：核心 typecheck/build 通过；核心 D4 关键回归 **85/85**（D4 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
+- 当前回归（2026-12-11，D4.5 已完成）：核心 typecheck/build 通过；核心 D4.5 关键回归 **146/146**（D4.5 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）；Host 全量 **237/237**；preset 4/4；无产品代码失败。
 
 尚未完成：
 
@@ -1102,12 +1102,14 @@ interface RecipeObservation {
 - 验证：核心 `agent-polish` 3 项；Host `polish-review` 5 项、`polish-loop` 6 项；Host 全量 **237/237**、preset **4/4**；核心 D4 关键回归 **85/85**（D4 后未重跑全量；上次全量 622/623，唯一失败为已修正旧断言）。
 - 边界：真实 DSH Desktop + 视觉模型未实跑；视觉审图是叠加证据，不替代确定性审稿门禁。
 
-**第 4.5 步｜真实感维度（去 AI 味的量化落点）**
+**第 4.5 步｜真实感维度（去 AI 味的量化落点，已完成 2026-12-11）**
 
-- 新增第六维 `realism`：高频能量比、噪声底、阴影梯度连续性、饱和度分布、边缘光晕
-- `realism ≥ 70`，按风格设定基线，只对 AI 生成资产计算
-- 同步建立版本化「AI 图像默认外观清单」，供方向规划与审稿共用
-- 陷阱：不能靠加噪点骗分；不能把干净高调商业摄影判为 AI 味；最终仍需人工复核
+- 新增第六维 `realism`：高频能量比、噪声底、阴影梯度连续性、过饱和比例、边缘光晕、落地比例；评分器升至 **v4**，v2/v3 历史证据仍可解析与复验。
+- 基线按风格分档（high-key / neutral / dark-studio），纹理与噪声用三角窗评分，**加噪点不能骗分**；明确不把干净高调商业摄影判为 AI 味。
+- `realism` 进入 `directionScoresSchema` 的可选字段、总分与 issues；**暂不作为强制通过门槛**——阈值 70 需用真实 AI 样张校准后再启用，合成夹具不得决定生产阈值。
+- 决策方法新增 `automatic-six-dimension-score`；旧 `automatic-five-dimension-score` 保持可读。
+- 版本化「AI 图像默认外观清单」：`src/strategy/appearanceDefaults.ts`，8 条初始条目，每条含真实反例与英文负向词；方向规划请求注入规避清单，打磨审图作为参考提示，不直接判 failed。
+- 验证：核心关键回归 **146/146**（含新增 `realism-score.test.ts` 5 项、`appearance-defaults.test.ts` 3 项）、Host 全量 **237/237**、preset **4/4**；核心 typecheck/build 通过。D4.5 后未重跑核心全量（按用户要求只跑关键点）。
 
 **第 5 步｜外观账本（D5）**
 
