@@ -84,7 +84,7 @@ export function buildRecipeObservations(state: AgentTaskState, now = new Date().
         ...(copyHash ? { copyHash } : {}),
         outcome,
         reviewStatus,
-        ...(scores ? { scores } : {}),
+        ...(scores ? { scores: Object.fromEntries(Object.entries(scores).filter(([, value]) => typeof value === 'number')) as Record<string, number> } : {}),
         ...(outcome === 'failed' ? { failureCode: state.failure?.code ?? firstError?.code ?? 'review-' + reviewStatus } : {}),
         assetHashes: [asset.hash],
         reliability: outcome === 'passed' && asset.hash === route.assetHash ? 'verified' : 'unverified',

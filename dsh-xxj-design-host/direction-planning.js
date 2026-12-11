@@ -1,6 +1,6 @@
 import { HostToolError } from './errors.js'
 import { resolveSelection } from './vision-understanding.js'
-import { listStyles } from 'dsh-xxj-design'
+import { appearanceDirectionConstraints, listStyles } from 'dsh-xxj-design'
 
 /**
  * Adaptive direction planner backed by the current DSH session model.
@@ -26,6 +26,7 @@ const SYSTEM_INSTRUCTION = [
   '5. palette 使用 #RRGGBB，每项 1 到 6 个颜色。',
   '6. 不得要求生成文字、字母、数字、Logo、水印或价格；文字层由本地排版完成。',
   '7. 描述使用中文；positiveHint 与 negativeHint 也使用中文。',
+  '8. 必须避开输入列出的常见 AI 默认外观；三个方向不得落在同一族默认外观里。',
 ].join('\n')
 
 function adapterError(code, message) {
@@ -75,6 +76,7 @@ export function buildDirectionPlanRequest(input) {
   const styles = listStyles(input.profile ? { categoryId: input.profile.categoryId } : {})
   const requirements = input.requirements ?? {}
   const prohibited = [...new Set([...(input.facts?.forbiddenClaims ?? []), ...(input.profile?.prohibitedClaims ?? [])])]
+  const appearance = appearanceDirectionConstraints()
   const uncertainties = [
     ...(input.facts?.uncertainties ?? []),
     ...(input.facts?.facts ?? [])
@@ -98,6 +100,7 @@ export function buildDirectionPlanRequest(input) {
     styles.map((style) => '- ' + style.id + '｜' + style.label + '｜' + style.description + '｜' + style.mood).join('\n'),
     '',
     prohibited.length > 0 ? '禁用宣称：' + prohibited.join('、') : '',
+    appearance.length > 0 ? '必须避开的常见 AI 默认外观（三个方向不得落在同一族）：\n' + appearance.map((line) => '- ' + line).join('\n') : '',
     uncertainties.length > 0 ? '未确认项（不得写成事实）：' + uncertainties.join('；') : '',
     '',
     '请只输出 JSON。',

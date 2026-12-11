@@ -610,7 +610,11 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
               nextAction: getNextAgentTaskAction(reviewed, options.requireDelivery),
               productId: parsed.productId,
               sampleSetId: produced.sampleSetId,
-              reviews: publishedReviews.map((review) => ({ candidateId: review.candidateId, scores: review.scores, issues: review.issues })),
+              reviews: publishedReviews.map((review) => ({
+                candidateId: review.candidateId,
+                scores: Object.fromEntries(Object.entries(review.scores).filter(([, value]) => typeof value === 'number')) as Record<string, number>,
+                issues: review.issues,
+              })),
               selectedDirection: reviewed.selectedDirections[parsed.productId] ?? null,
               learningContext,
               directionSource: planned.source,

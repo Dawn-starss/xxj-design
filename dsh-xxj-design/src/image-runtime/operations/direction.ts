@@ -7,6 +7,7 @@ import {
   AGENT_DIRECTION_SAMPLE_SCORER_NAME,
   AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
   LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
+  OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
   type DirectionSampleScorerMetrics,
 } from '../../agent/directionSampleScorerSchema.ts'
 
@@ -38,7 +39,7 @@ export type DirectionSampleRpcInput = {
   readonly height: number
   readonly sourceDataBase64?: string
   readonly sampleDataBase64?: string
-  readonly scorerVersion?: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+  readonly scorerVersion?: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
 }
 
 export interface DirectionSampleScores {
@@ -47,6 +48,8 @@ export interface DirectionSampleScores {
   platformReadability: number
   composition: number
   differentiation: number
+  /** D4.5: only present for scorer v4; AI-look proxy, gated against style baselines. */
+  realism?: number
 }
 
 export interface DirectionSampleScorerResult {
@@ -54,7 +57,7 @@ export interface DirectionSampleScorerResult {
   issues: string[]
   scorer: {
     name: typeof AGENT_DIRECTION_SAMPLE_SCORER_NAME
-    version: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+    version: typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
     sourceImageHash: string
     sampleImageHash: string
     metrics: DirectionSampleScorerMetrics
@@ -64,7 +67,7 @@ export interface DirectionSampleScorerResult {
 }
 
 type MetricKey = keyof DirectionSampleScorerMetrics
-type ScorerVersion = typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+type ScorerVersion = typeof AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION | typeof OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
 
 interface DecodedImage {
   readonly pixels: Buffer
@@ -81,6 +84,12 @@ interface DecodedImage {
   readonly centerOffset: number
   readonly minimumMargin: number
   readonly dominantColors: Array<[number, number, number]>
+  readonly highFrequencyRatio: number
+  readonly noiseFloor: number
+  readonly shadowGradientContinuity: number
+  readonly oversaturationRatio: number
+  readonly haloRatio: number
+  readonly bottomRatio: number
 }
 
 const analysisSize = 64
@@ -179,6 +188,7 @@ async function decodeImage(bytes: Buffer, expectedWidth: number, expectedHeight:
   let luminanceTotal = 0
   let luminanceSquaredTotal = 0
   let saturationTotal = 0
+  let oversaturatedCount = 0
   let warmthCount = 0
   for (let index = 0; index < luminance.length; index += 1) {
     const red = pixels[index * 3]!
@@ -190,7 +200,9 @@ async function decodeImage(bytes: Buffer, expectedWidth: number, expectedHeight:
     luminanceSquaredTotal += value * value
     const maximum = Math.max(red, green, blue)
     const minimum = Math.min(red, green, blue)
-    saturationTotal += maximum === 0 ? 0 : (maximum - minimum) / maximum
+    const pixelSaturation = maximum === 0 ? 0 : (maximum - minimum) / maximum
+    saturationTotal += pixelSaturation
+    if (pixelSaturation > 0.75) oversaturatedCount += 1
     if (red >= green && green >= blue) warmthCount += 1
   }
   const meanLuminance = luminanceTotal / luminance.length
@@ -207,6 +219,27 @@ async function decodeImage(bytes: Buffer, expectedWidth: number, expectedHeight:
       edgeTotal += magnitude
     }
   }
+  const laplacians: number[] = []
+  let laplacianTotal = 0
+  let shadowSmoothTotal = 0
+  let shadowCount = 0
+  for (let y = 1; y < analysisSize - 1; y += 1) {
+    for (let x = 1; x < analysisSize - 1; x += 1) {
+      const index = y * analysisSize + x
+      const center = luminance[index]!
+      const laplacian = Math.abs(4 * center - luminance[index - 1]! - luminance[index + 1]! - luminance[index - analysisSize]! - luminance[index + analysisSize]!)
+      laplacians.push(laplacian)
+      laplacianTotal += laplacian
+      if (center < meanLuminance) {
+        const gradientX = Math.abs(luminance[index + 1]! - luminance[index - 1]!)
+        const gradientY = Math.abs(luminance[index + analysisSize]! - luminance[index - analysisSize]!)
+        shadowSmoothTotal += 1 - clamp(laplacian / (gradientX + gradientY + 8))
+        shadowCount += 1
+      }
+    }
+  }
+  laplacians.sort((a, b) => a - b)
+  const noiseMedian = laplacians.length === 0 ? 0 : laplacians[Math.floor(laplacians.length / 2)]!
   const borderIndices: number[] = []
   for (let x = 0; x < analysisSize; x += 1) {
     borderIndices.push(x, (analysisSize - 1) * analysisSize + x)
@@ -243,6 +276,30 @@ async function decodeImage(bytes: Buffer, expectedWidth: number, expectedHeight:
   const foregroundRatio = foregroundCount / luminance.length
   const centerOffset = foregroundCount === 0 ? 1 : Math.sqrt(((sumX / foregroundCount + 0.5) / analysisSize - 0.5) ** 2 + ((sumY / foregroundCount + 0.5) / analysisSize - 0.5) ** 2)
   const minimumMargin = foregroundCount === 0 ? 0 : Math.min(minimumX, minimumY, analysisSize - 1 - maximumX, analysisSize - 1 - maximumY) / analysisSize
+  // Halo proxy: a saturated fringe just outside the product bbox. Shadows are
+  // neutral and stay out of this count, so grounding is not penalised as a halo.
+  const backgroundMaximum = Math.max(...background)
+  const backgroundMinimum = Math.min(...background)
+  const backgroundSaturation = backgroundMaximum === 0 ? 0 : (backgroundMaximum - backgroundMinimum) / backgroundMaximum
+  let ringCount = 0
+  let haloCount = 0
+  if (foregroundCount > 0) {
+    for (let y = Math.max(0, minimumY - 2); y <= Math.min(analysisSize - 1, maximumY + 2); y += 1) {
+      for (let x = Math.max(0, minimumX - 2); x <= Math.min(analysisSize - 1, maximumX + 2); x += 1) {
+        if (x >= minimumX && x <= maximumX && y >= minimumY && y <= maximumY) continue
+        const index = y * analysisSize + x
+        const red = pixels[index * 3]!
+        const green = pixels[index * 3 + 1]!
+        const blue = pixels[index * 3 + 2]!
+        const maximum = Math.max(red, green, blue)
+        const minimum = Math.min(red, green, blue)
+        const saturation = maximum === 0 ? 0 : (maximum - minimum) / maximum
+        ringCount += 1
+        if (saturation - backgroundSaturation > 0.15) haloCount += 1
+      }
+    }
+  }
+  const bottomRatio = foregroundCount === 0 ? 1 : maximumY / (analysisSize - 1)
   const colorCounts = new Map<number, { count: number; color: [number, number, number] }>()
   for (let index = 0; index < luminance.length; index += 1) {
     const red = pixels[index * 3]!
@@ -268,6 +325,12 @@ async function decodeImage(bytes: Buffer, expectedWidth: number, expectedHeight:
     foregroundRatio,
     centerOffset,
     minimumMargin,
+    highFrequencyRatio: laplacians.length === 0 ? 0 : laplacianTotal / laplacians.length / 255,
+    noiseFloor: noiseMedian / 255,
+    shadowGradientContinuity: shadowCount === 0 ? 1 : clamp(shadowSmoothTotal / shadowCount),
+    oversaturationRatio: oversaturatedCount / luminance.length,
+    haloRatio: ringCount === 0 ? 0 : haloCount / ringCount,
+    bottomRatio,
     dominantColors,
   }
 }
@@ -306,8 +369,8 @@ function paletteDistance(sample: DecodedImage, candidate: DirectionCandidate): n
 
 function readabilityScore(image: DecodedImage, version: ScorerVersion): number {
   const contrast = clamp(image.contrast / 50)
-  const edgeDensity = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? image.edgeDensity : image.normalizedEdgeDensity
-  const edgeReference = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? 0.2 : 0.15
+  const edgeDensity = version === OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? image.edgeDensity : image.normalizedEdgeDensity
+  const edgeReference = version === OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? 0.2 : 0.15
   const edges = clamp(1 - edgeDensity / edgeReference)
   const luminance = clamp(image.meanLuminance / 180)
   return roundScore(100 * (0.45 * contrast + 0.2 * edges + 0.35 * luminance))
@@ -333,11 +396,47 @@ function differentiationScore(image: DecodedImage, candidate: DirectionCandidate
     return roundScore(100 * (0.55 * image.warmth + 0.3 * moderateSaturation + 0.15 * brightness))
   }
   if (candidate.directionId === 'soft-lifestyle') {
-    const edgeDensity = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? image.edgeDensity : image.normalizedEdgeDensity
-    const edgeReference = version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? 0.25 : 0.15
+    const edgeDensity = version === OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? image.edgeDensity : image.normalizedEdgeDensity
+    const edgeReference = version === OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? 0.25 : 0.15
     return roundScore(100 * (0.45 * softness + 0.3 * clamp(1 - edgeDensity / edgeReference) + 0.25 * moderateSaturation))
   }
   return roundScore(100 * (0.4 * image.backgroundUniformity + 0.3 * brightness + 0.3 * moderateSaturation))
+}
+
+interface RealismBaseline {
+  readonly id: string
+  readonly texture: number
+  readonly noise: number
+}
+
+/**
+ * High-key white studios and dark studio sets have different texture/noise floors,
+ * so realism is scored against a per-style baseline instead of one global number.
+ */
+function realismBaseline(candidate: DirectionCandidate, meanLuminance: number): RealismBaseline {
+  const styleId = candidate.styleId
+  if (styleId === 'luxury-minimal' || (styleId === undefined && meanLuminance <= 80)) {
+    return { id: 'dark-studio', texture: 0.075, noise: 0.028 }
+  }
+  if (styleId === 'bright-commerce' || styleId === 'sharp-clean-editorial' || (styleId === undefined && meanLuminance >= 170)) {
+    return { id: 'high-key', texture: 0.06, noise: 0.012 }
+  }
+  return { id: 'neutral', texture: 0.07, noise: 0.018 }
+}
+
+/**
+ * Realism proxy. Texture and noise are triangulated, so both a plastic-smooth
+ * image and an artificially noisy one lose points; adding noise cannot game the score.
+ */
+function realismScore(image: DecodedImage, candidate: DirectionCandidate): number {
+  const baseline = realismBaseline(candidate, image.meanLuminance)
+  const texture = triangular(image.highFrequencyRatio, baseline.texture, baseline.texture * 0.9)
+  const noise = triangular(image.noiseFloor, baseline.noise, baseline.noise * 1.2)
+  const shadow = image.shadowGradientContinuity
+  const saturation = 1 - clamp(image.oversaturationRatio / 0.35)
+  const edge = 1 - clamp(image.haloRatio / 0.5)
+  const grounding = image.bottomRatio >= 0.25 ? 1 : clamp(image.bottomRatio / 0.25)
+  return roundScore(100 * (0.34 * texture + 0.16 * noise + 0.18 * shadow + 0.14 * saturation + 0.09 * edge + 0.09 * grounding))
 }
 
 async function readVerifiedImage(
@@ -359,9 +458,12 @@ export async function scoreDirectionSample(input: DirectionSampleInput): Promise
 /** Child-process entry point accepting bytes inline and/or paths for compatibility. */
 export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): Promise<DirectionSampleScorerResult> {
   const version = input.scorerVersion ?? AGENT_DIRECTION_SAMPLE_SCORER_VERSION
-  if (version !== AGENT_DIRECTION_SAMPLE_SCORER_VERSION && version !== LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION) {
+  if (version !== AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+    && version !== LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+    && version !== OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION) {
     throw new Error('Unsupported direction sample scorer version')
   }
+  const isRealismVersion = version === AGENT_DIRECTION_SAMPLE_SCORER_VERSION
   // libvips colourspace conversion is process-global on some builds; serialize the two decodes.
   const source = await readVerifiedImage(input.sourceImage.path, input.sourceImage.hash, input.sourceImage.width, input.sourceImage.height, input.sourceDataBase64)
   const sample = await readVerifiedImage(input.imagePath, input.imageHash, input.width, input.height, input.sampleDataBase64)
@@ -369,25 +471,34 @@ export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): P
   const centralColorSimilarityValue = centralColorSimilarity(source, sample)
   const edgeSimilarity = clamp(1 - averageDifference(source.edges, sample.edges) / 255)
   const distance = paletteDistance(sample, input.candidate)
-  const rawMetrics: Record<MetricKey, number> = {
+  const legacyVersion = version === OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+  const rawMetrics: DirectionSampleScorerMetrics = {
     grayscaleSimilarity,
     centralColorSimilarity: centralColorSimilarityValue,
     edgeSimilarity,
     paletteDistance: distance,
     backgroundUniformity: sample.backgroundUniformity,
     contrast: sample.contrast,
-    edgeDensity: version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION ? sample.edgeDensity : sample.normalizedEdgeDensity,
+    edgeDensity: legacyVersion ? sample.edgeDensity : sample.normalizedEdgeDensity,
     meanLuminance: sample.meanLuminance,
     saturation: sample.saturation,
     warmth: sample.warmth,
     foregroundRatio: sample.foregroundRatio,
     centerOffset: sample.centerOffset,
     minimumMargin: sample.minimumMargin,
+    ...(isRealismVersion ? {
+      highFrequencyRatio: sample.highFrequencyRatio,
+      noiseFloor: sample.noiseFloor,
+      shadowGradientContinuity: sample.shadowGradientContinuity,
+      oversaturationRatio: sample.oversaturationRatio,
+      haloRatio: sample.haloRatio,
+      bottomRatio: sample.bottomRatio,
+    } : {}),
   }
-  const round = (value: number, digits: number) => version === LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION
+  const round = (value: number, digits: number) => legacyVersion
     ? roundLegacyMetric(value, digits)
     : roundMetric(value, digits)
-  const metrics: Record<MetricKey, number> = {
+  const metrics: DirectionSampleScorerMetrics = {
     grayscaleSimilarity: round(rawMetrics.grayscaleSimilarity, 2),
     centralColorSimilarity: round(rawMetrics.centralColorSimilarity, 2),
     edgeSimilarity: round(rawMetrics.edgeSimilarity, 2),
@@ -401,6 +512,14 @@ export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): P
     foregroundRatio: round(rawMetrics.foregroundRatio, 4),
     centerOffset: round(rawMetrics.centerOffset, 4),
     minimumMargin: round(rawMetrics.minimumMargin, 4),
+    ...(isRealismVersion ? {
+      highFrequencyRatio: round(sample.highFrequencyRatio, 4),
+      noiseFloor: round(sample.noiseFloor, 5),
+      shadowGradientContinuity: round(sample.shadowGradientContinuity, 4),
+      oversaturationRatio: round(sample.oversaturationRatio, 4),
+      haloRatio: round(sample.haloRatio, 4),
+      bottomRatio: round(sample.bottomRatio, 4),
+    } : {}),
   }
   const scores: DirectionSampleScores = {
     productFidelity: roundScore(100 * (0.3 * grayscaleSimilarity + 0.35 * centralColorSimilarityValue + 0.35 * edgeSimilarity)),
@@ -408,11 +527,15 @@ export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): P
     platformReadability: readabilityScore(sample, version),
     composition: compositionScore(sample),
     differentiation: differentiationScore(sample, input.candidate, version),
+    ...(isRealismVersion ? { realism: realismScore(sample, input.candidate) } : {}),
   }
   const issues: string[] = []
   if (scores.productFidelity < 80) issues.push('Product fidelity is below 80')
   for (const [dimension, score] of Object.entries(scores)) {
     if (score < 70) issues.push(dimension + ' is below 70')
+  }
+  if (scores.realism !== undefined && scores.realism < 70) {
+    issues.push('realism is below 70: texture/noise/shadow profile resembles a default AI look')
   }
   if (sample.contrast < 10) issues.push('Sample appears blank or has very low contrast')
   if (sample.foregroundRatio < 0.02) issues.push('No distinct product region was detected')

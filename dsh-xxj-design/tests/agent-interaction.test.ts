@@ -377,7 +377,7 @@ test('direction selection rejects unverified samples and verifies real files, ha
   const selected = selectDirectionFromRealSamples(candidates, verified)
   assert.equal(selected.status, 'selected')
   assert.equal(selected.decision.candidateId, candidates[0]!.id)
-  assert.equal(selected.decision.selectionMethod, 'automatic-five-dimension-score')
+  assert.equal(selected.decision.selectionMethod, 'automatic-six-dimension-score')
   assert.throws(() => selectDirectionFromRealSamples(candidates, [...verified] as unknown as VerifiedDirectionSampleReviews), /must be verified/)
   const raw = [...verified]
   raw[1] = { ...raw[1]!, imagePath: raw[0]!.imagePath }

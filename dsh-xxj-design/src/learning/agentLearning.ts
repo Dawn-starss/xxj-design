@@ -51,7 +51,7 @@ export const agentLearningPayloadSchema = z.object({
   categoryId: nonEmptyString.optional(),
   productIds: z.array(nonEmptyString).min(1),
   directionIds: z.array(nonEmptyString).min(1).optional(),
-  selectionMethod: z.enum(['automatic-five-dimension-score', 'explicit-user-override']).optional(),
+  selectionMethod: z.enum(['automatic-five-dimension-score', 'automatic-six-dimension-score', 'explicit-user-override']).optional(),
   sourceStrength: z.enum(['weak', 'strong']).optional(),
   assetIds: z.array(nonEmptyString).optional(),
   outcome: z.enum(['passed', 'failed']).optional(),
@@ -74,10 +74,10 @@ export const agentLearningPayloadSchema = z.object({
       message: 'Agent learning selectionMethod and sourceStrength must be supplied together',
     })
   }
-  if (payload.selectionMethod === 'automatic-five-dimension-score' && payload.sourceStrength !== 'weak') {
+  if ((payload.selectionMethod === 'automatic-five-dimension-score' || payload.selectionMethod === 'automatic-six-dimension-score') && payload.sourceStrength !== 'weak') {
     context.addIssue({
       code: 'custom',
-      message: 'automatic-five-dimension-score selection must have weak sourceStrength',
+      message: 'automatic dimension-score selection must have weak sourceStrength',
     })
   }
   if (payload.selectionMethod === 'explicit-user-override' && payload.sourceStrength !== 'strong') {

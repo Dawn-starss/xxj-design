@@ -183,12 +183,15 @@ test('foreground and contrast/readability threshold boundaries are explicit', as
   assert.ok(observations.some((entry) => entry.readability >= 70 && entry.readability < 71), 'expected readability in [70,71): ' + JSON.stringify(observations))
 })
 
-test('version 3 normalizes edge density and no longer clamps display metrics', async () => {
+test('the current scorer normalizes edge density, keeps display metrics and records realism', async () => {
   const source = await fixture('source-v3-metrics', '#FFFFFF', '#202124')
   const sample = await fixture('sample-v3-metrics', '#FFFFFF', '#202124')
   const input = { candidate, sourceImage: { id: 'source-1', ...source }, imagePath: sample.path, imageHash: sample.hash, width: sample.width, height: sample.height }
   const result = await scoreAgentDirectionSample(input)
-  assert.equal(result.scorer.version, 3)
+  assert.equal(result.scorer.version, 4)
+  assert.equal(typeof result.scores.realism, 'number')
+  assert.ok(result.scorer.rawMetrics.highFrequencyRatio !== undefined)
+  assert.ok(result.scorer.rawMetrics.noiseFloor !== undefined)
   assert.ok(result.scorer.rawMetrics.edgeDensity > 0 && result.scorer.rawMetrics.edgeDensity < 1)
   assert.equal(result.scorer.metrics.edgeDensity, Math.round(result.scorer.rawMetrics.edgeDensity * 10000) / 10000)
   assert.equal(result.scorer.metrics.contrast, Math.round(result.scorer.rawMetrics.contrast * 100) / 100)

@@ -1,5 +1,6 @@
 import { HostToolError } from './errors.js'
 import { collectResponse, readVerifiedImage, resolveSelection } from './vision-understanding.js'
+import { appearanceDirectionConstraints } from 'dsh-xxj-design'
 
 /**
  * D4 visual polish reviewer backed by the current DSH session vision model.
@@ -19,6 +20,8 @@ const SYSTEM_INSTRUCTION = [
   '不要评主观审美偏好；不要要求添加文字、价格、Logo、认证或促销；文字层由本地排版完成。',
   '不得新增或改写商品事实；不得建议改变商品本身的形态、颜色或材质。',
   'issue 用中文写清楚问题；instruction 用英文写成可直接追加到下一轮生图提示词的修正指令。',
+  '以下是常见 AI 默认外观；若画面明显落入这些默认外观，可作为问题提出，但只作为参考，不要生硬套用：',
+  ...appearanceDirectionConstraints().map((line) => '- ' + line),
 ].join('\n')
 
 function adapterError(code, message) {

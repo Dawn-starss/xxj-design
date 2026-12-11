@@ -7,6 +7,7 @@ export {
   AGENT_DIRECTION_SAMPLE_SCORER_NAME,
   AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
   LEGACY_AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
+  OLDEST_AGENT_DIRECTION_SAMPLE_SCORER_VERSION,
   directionSampleScorerMetadataSchema,
 } from './directionSampleScorerSchema.ts'
 export type { AgentDirectionSampleScorerMetadata, DirectionSampleScorerMetrics } from './directionSampleScorerSchema.ts'
@@ -26,7 +27,7 @@ export interface AgentDirectionSampleScorerInput {
   readonly imageHash: string
   readonly width: number
   readonly height: number
-  readonly scorerVersion?: 2 | 3
+  readonly scorerVersion?: 2 | 3 | 4
 }
 
 export interface AgentDirectionSampleScores {
@@ -35,6 +36,8 @@ export interface AgentDirectionSampleScores {
   platformReadability: number
   composition: number
   differentiation: number
+  /** D4.5 sixth dimension; only present for scorer v4. */
+  realism?: number | undefined
 }
 
 export interface AgentDirectionSampleScorerResult {

@@ -146,6 +146,8 @@ export const directionScoresSchema = z.object({
   platformReadability: z.number().min(0).max(100),
   composition: z.number().min(0).max(100),
   differentiation: z.number().min(0).max(100),
+  /** D4.5 realism proxy; absent on legacy v2/v3 reviews. */
+  realism: z.number().min(0).max(100).optional(),
 }).strict()
 
 export const directionSampleReviewSchema = z.object({
@@ -163,13 +165,13 @@ export const directionSampleReviewSchema = z.object({
 export const directionDecisionSchema = z.object({
   status: z.enum(['selected', 'blocked']),
   candidateId: nonEmptyString.optional(),
-  selectionMethod: z.enum(['automatic-five-dimension-score', 'explicit-user-override']).optional(),
+  selectionMethod: z.enum(['automatic-five-dimension-score', 'automatic-six-dimension-score', 'explicit-user-override']).optional(),
   reason: nonEmptyString,
-  totalScore: z.number().min(0).max(500).optional(),
+  totalScore: z.number().min(0).max(600).optional(),
   scores: directionScoresSchema.optional(),
   ranking: z.array(z.object({
     candidateId: nonEmptyString,
-    totalScore: z.number().min(0).max(500),
+    totalScore: z.number().min(0).max(600),
     passed: z.boolean(),
   }).strict()),
 }).strict()
@@ -482,12 +484,21 @@ const directionCandidateSchema = z.object({
 }).passthrough()
 
 function totalScore(scores: DirectionScores): number {
-  return scores.productFidelity + scores.brandFit + scores.platformReadability + scores.composition + scores.differentiation
+  return scores.productFidelity + scores.brandFit + scores.platformReadability + scores.composition + scores.differentiation + (scores.realism ?? 0)
 }
 
+/**
+ * D4.5 realism is recorded, ranked and surfaced in issues, but it is not yet a hard
+ * pass gate: its per-style baselines must be calibrated against real AI samples, and
+ * synthetic fixtures must not decide a production threshold. Flip `realism` into the
+ * gate once the real-sample baseline is recorded.
+ */
 function isPassingSample(scores: DirectionScores): boolean {
   return scores.productFidelity >= AGENT_DIRECTION_MIN_FIDELITY
-    && Object.values(scores).every((score) => score >= AGENT_DIRECTION_MIN_SCORE)
+    && scores.brandFit >= AGENT_DIRECTION_MIN_SCORE
+    && scores.platformReadability >= AGENT_DIRECTION_MIN_SCORE
+    && scores.composition >= AGENT_DIRECTION_MIN_SCORE
+    && scores.differentiation >= AGENT_DIRECTION_MIN_SCORE
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
@@ -877,7 +888,7 @@ export const agentTaskStateSchema = z.object({
         context.addIssue({ code: 'custom', path: ['selectedDirections', productId], message: 'Selected direction sample must pass fidelity and score thresholds' })
       } else if (decision.totalScore !== totalScore(review.scores) || (Object.keys(review.scores) as Array<keyof DirectionScores>).some((key) => decision.scores?.[key] !== review.scores[key])) {
         context.addIssue({ code: 'custom', path: ['selectedDirections', productId], message: 'Selected direction scores must match the verified sample review' })
-      } else if (decision.selectionMethod === 'automatic-five-dimension-score') {
+      } else if (decision.selectionMethod === 'automatic-five-dimension-score' || decision.selectionMethod === 'automatic-six-dimension-score') {
         const expectedWinner = reviews.map((item) => ({ candidateId: item.candidateId, totalScore: totalScore(item.scores), passed: isPassingSample(item.scores) }))
           .filter((item) => item.passed)
           .sort((a, b) => b.totalScore - a.totalScore || compareCodeUnits(a.candidateId, b.candidateId))[0]
@@ -1400,7 +1411,7 @@ export function selectDirectionFromRealSamples(candidates: DirectionCandidate[],
       status: 'blocked',
       decision: {
         status: 'blocked',
-        reason: 'No direction sample passed the five-dimension threshold; production is blocked',
+        reason: 'No direction sample passed the dimension thresholds; production is blocked',
         ranking,
       },
     }
@@ -1410,7 +1421,7 @@ export function selectDirectionFromRealSamples(candidates: DirectionCandidate[],
     decision: {
       status: 'selected',
       candidateId: winner.candidateId,
-      selectionMethod: 'automatic-five-dimension-score',
+      selectionMethod: winner.scores.realism === undefined ? 'automatic-five-dimension-score' : 'automatic-six-dimension-score',
       reason: 'Highest total score among samples that passed product-fidelity and all-dimension thresholds',
       totalScore: winner.totalScore,
       scores: winner.scores,
