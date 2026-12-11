@@ -60,6 +60,8 @@ test('buildDirectionPlanRequest carries styles, confirmed facts and requirements
   const confirmedBlock = request.split('已确认的商品事实（只能使用这些）：')[1]?.split('可用风格')[0] ?? ''
   assert.doesNotMatch(confirmedBlock, /约 6 cm/)
   assert.match(request, /未确认项（不得写成事实）：/)
+  assert.match(request, /必须避开的常见 AI 默认外观/)
+  assert.match(request, /完美渐变背景/)
   assert.match(request, /只输出 JSON/)
 })
 

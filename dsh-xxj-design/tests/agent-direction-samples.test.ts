@@ -364,7 +364,7 @@ test('deterministic reviewer scores are persisted, cold-verified and tamper reje
   assert.equal(produced.reviews.every((review) => review.scorer?.name === 'deterministic-pixel-v1'), true)
   const selected = transitionAgentTask(state, { type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: produced.evidence }, now, { storageKey })
   assert.equal(selected.phase, 'direction-selection')
-  assert.equal(selected.directionReviews['product-1']?.[0]?.scorer?.version, 3)
+  assert.equal(selected.directionReviews['product-1']?.[0]?.scorer?.version, 4)
 
   const tampered = structuredClone(produced.reviews) as typeof produced.reviews
   tampered[0]!.scores.productFidelity = 0
