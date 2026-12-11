@@ -93,7 +93,7 @@ const requirementsSchema = {
   type: 'object', additionalProperties: false,
   properties: {
     platform: { type: 'string' },
-    preferredStyleId: { type: 'string', description: '用户明确指定的风格 ID（如 warm-editorial）；用户输入优先于方向派生风格。未知 ID 会在交付时失败关闭。' },
+    preferredStyleId: { type: 'string', description: '用户明确指定的风格 ID（如 warm-editorial）；用户输入优先于方向派生风格。未知 ID 会被拒绝。' },
     audience: { type: 'string' }, brandTone: { type: 'string' },
     scenes: { type: 'array', items: { type: 'string' } },
     priceBand: { type: 'string' }, intendedUse: { type: 'string' },
@@ -1524,6 +1524,10 @@ export function createAgentHostTools(ctx, config = {}) {
   // Answers returned by ask_agent_user_once, keyed by task, so submission cannot
   // commit text the user never provided.
   const pendingUserAnswers = new Map()
+  // Copy and module plans shown by a plan_agent_delivery preview, keyed by task and
+  // revision. The session model generates them non-deterministically, and the ids a
+  // preview lists must still exist when the model signs the plan with its selections.
+  const deliveryPlanningPins = new Map()
   const nativeSessionTools = resolved.productUnderstandingMode === 'native-session'
     ? createNativeSessionSourceImageTools({ store, stateDirectory: resolved.stateDirectory, attachments: ctx.attachments })
     : undefined
@@ -1642,7 +1646,7 @@ export function createAgentHostTools(ctx, config = {}) {
       },
       required: ['taskId', 'expectedRevision', 'productId', 'confirmationRevision', 'decisions'],
     }, 120_000, sku.confirmAgentSkus),
-    wrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性五维评分并自动选优；仅调用本机ComfyUI。', {
+    wrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性六维评分（商品保真、品牌匹配、平台可读性、构图、差异化、真实感）并自动选优；仅调用本机ComfyUI。三个样张都没过阈值时会阻断生产且无法重采，此时如实告知用户。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' } }, required: ['taskId', 'expectedRevision', 'productId'],
     }, 1_800_000, directions.sampleAgentDirections, {
       beforeExecute: async (args, exec) => {
@@ -1670,10 +1674,18 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       },
     }),
-    wrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。可选传入资产矩阵槽位数与平台，由矩阵决定槽位。', {
+    wrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。签署后不可修改，所以分两步：先传 preview:true 预览（不签署），拿到标题/卖点候选、需用户确认的属性和必填物流字段；用 ask_agent_user_once 把这些决定一次问完用户；再不带 preview 提交，并在同一次调用里传入用户的选择。仍有待人工决定的检查项时拒绝签署。可选传入资产矩阵槽位数与平台，由矩阵决定槽位。', {
       type: 'object', additionalProperties: false,
       properties: {
         taskId: taskIdSchema, expectedRevision: expectedRevisionSchema,
+        preview: {
+          type: 'boolean',
+          description: 'true：只构建不签署，返回 products[].titleCandidates、sellingPointCandidates、attributes、requiredLogisticsFields、unresolvedChecks，任务状态不变。首次规划必须先预览。',
+        },
+        acceptUnresolvedChecks: {
+          type: 'boolean',
+          description: 'true：即使仍有需要人工决定的发布检查项也签署。这种计划签署后无法再补，永远到不了 publish-ready，也不会生成交付包；仅在用户明确接受时使用。',
+        },
         assetMatrix: {
           type: 'object', additionalProperties: false,
           properties: {
@@ -1693,17 +1705,39 @@ export function createAgentHostTools(ctx, config = {}) {
         seed: { type: 'integer' },
         products: {
           type: 'array',
+          description: '每个商品组一项，必须覆盖任务的全部商品组。',
           items: {
             type: 'object', additionalProperties: false,
             properties: {
-              productId: { type: 'string' },
-              userFacts: { type: 'array', items: { type: 'object' } },
-              attributeDecisions: { type: 'array', items: { type: 'object' } },
+              productId: { type: 'string', description: '商品组 productId。' },
+              userFacts: {
+                type: 'array',
+                description: '用户明确提供的补充商品事实，每项形如 {key, value, source:"user", confidence:"high", evidenceRefs:[...], requiresUserConfirmation:false}；不能放模型推断。',
+                items: { type: 'object' },
+              },
+              attributeDecisions: {
+                type: 'array',
+                description: '预览返回的 attributes 中 required 为 true 或 status 非 confirmed 的属性，逐项给出用户的决定：{key, status:"confirmed"|"rejected", value}。value 必须来自用户。',
+                items: {
+                  type: 'object', additionalProperties: false,
+                  properties: { key: { type: 'string' }, status: { type: 'string', enum: ['confirmed', 'rejected'] }, value: { type: 'string' } },
+                  required: ['key', 'status'],
+                },
+              },
               skus: { type: 'array', items: { type: 'object' } },
               skuClassificationDecisions: { type: 'array', items: { type: 'object' } },
-              logistics: { type: 'object' },
-              selectedTitleCandidateId: { type: 'string' },
-              selectedSellingPointCandidateIds: { type: 'array', items: { type: 'string' } },
+              logistics: {
+                type: 'object', additionalProperties: false,
+                description: '类目必填的物流字段（见预览的 requiredLogisticsFields），值必须来自用户。',
+                properties: {
+                  dispatchTime: { type: 'string', description: '发货时效，如 48小时内。' },
+                  dispatchLocation: { type: 'string', description: '发货地。' },
+                  deliveryMethod: { type: 'string', description: '配送方式，如 快递。' },
+                  returnService: { type: 'string', description: '售后承诺，如 七天无理由。' },
+                },
+              },
+              selectedTitleCandidateId: { type: 'string', description: '用户选定的标题，取预览返回的 titleCandidates[].id。' },
+              selectedSellingPointCandidateIds: { type: 'array', items: { type: 'string' }, description: '用户选定的卖点 id 列表，取预览返回的 sellingPointCandidates[].id。' },
             },
             required: ['productId'],
           },
@@ -1721,10 +1755,25 @@ export function createAgentHostTools(ctx, config = {}) {
         }
         const profile = state.categoryProfile
         if (!profile) return { args }
-        const copyAdapter = createSessionCopyPlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal })
+        // A preview showed the model specific candidates; signing must offer the same ones
+        // instead of asking the session model to write the copy again. Asking the user changes
+        // the revision in between, so the pin follows the inputs the copy was written from.
+        const fingerprint = JSON.stringify({
+          products: state.productAnalyses,
+          profile: profile.version,
+          requirements: state.requirements,
+          directions: state.groups.map((group) => {
+            const candidateId = state.selectedDirections?.[group.productId]?.candidateId
+            return [group.productId, state.directionCandidates?.[group.productId]?.find((item) => item.id === candidateId) ?? null]
+          }),
+        })
+        const pinned = args.preview === true ? undefined : deliveryPlanningPins.get(args.taskId)
+        const reuseCopy = Boolean(pinned && pinned.fingerprint === fingerprint)
+        if (!reuseCopy) deliveryPlanningPins.delete(args.taskId)
+        const copyAdapter = reuseCopy ? undefined : createSessionCopyPlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal })
         const moduleAdapter = args.assetMatrix ? createSessionModulePlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal }) : undefined
-        if (!copyAdapter && !moduleAdapter) return { args }
-        const copyPlans = { ...(args.copyPlans ?? {}) }
+        if (!copyAdapter && !moduleAdapter && !reuseCopy) return { args }
+        const copyPlans = reuseCopy ? { ...pinned.copyPlans } : { ...(args.copyPlans ?? {}) }
         const modulePlans = { ...(args.modulePlans ?? {}) }
         for (const product of args.products) {
           if (typeof product?.productId !== 'string') continue
@@ -1768,9 +1817,12 @@ export function createAgentHostTools(ctx, config = {}) {
           ...(Object.keys(copyPlans).length > 0 ? { copyPlans } : {}),
           ...(Object.keys(modulePlans).length > 0 ? { modulePlans } : {}),
         }
+        if (args.preview === true) deliveryPlanningPins.set(args.taskId, { fingerprint, copyPlans, modulePlans })
         return { args: Object.keys(injected).length > 0 ? { ...args, ...injected } : args }
       },
       transform: async (value, args) => {
+        // The plan is signed: the previewed candidates are now part of it.
+        if (value && typeof value === 'object' && value.delivery) deliveryPlanningPins.delete(args.taskId)
         // D5: warn when the planned direction repeats a recently delivered skeleton.
         // This is a planning hint, never a gate; the real fingerprint is written after delivery.
         if (!value || typeof value !== 'object' || !value.delivery) return value
@@ -1800,7 +1852,7 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       },
     }),
-    wrapTool('ask_agent_user_once', '把当前阻塞问题一次性提交给用户；必须使用此工具而非通用ask_user_question。返回的userAnswers必须原样传给submit_agent_user_answers。', {
+    wrapTool('ask_agent_user_once', '把当前需要用户决定的问题一次性提交给用户；必须使用此工具而非通用ask_user_question。传了 choices 的问题，用户答案必须是其中一项。返回的 answersToSubmit 必须原样作为 submit_agent_user_answers 的 answers 传入。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, questions: { type: 'array', items: questionInputSchema } }, required: ['taskId', 'expectedRevision', 'questions'],
     }, 1_800_000, questions.askAgentUserOnce, {
       beforeExecute: async (args, exec) => {
@@ -1837,9 +1889,15 @@ export function createAgentHostTools(ctx, config = {}) {
         })
         return { args: parsed, userAnswers }
       },
-      transform: (value, _args, _exec, prepared) => ({ ...value, userAnswers: prepared.userAnswers }),
+      transform: (value, _args, _exec, prepared) => ({
+        ...value,
+        userAnswers: prepared.userAnswers,
+        // The exact id -> text map submit_agent_user_answers accepts, so the model does not
+        // have to convert the answer list itself and cannot reword what the user chose.
+        answersToSubmit: expectedAnswersFromAsk(prepared.userAnswers),
+      }),
     }),
-    wrapTool('submit_agent_user_answers', '提交用户明确答案并恢复此前阶段；answers 必须与 ask_agent_user_once 返回的 userAnswers 完全一致，不会自动重新分析商品。', {
+    wrapTool('submit_agent_user_answers', '提交用户明确答案并恢复此前阶段；answers 必须与 ask_agent_user_once 返回的 answersToSubmit 完全一致，不会自动重新分析商品。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, answers: { type: 'object', additionalProperties: true } }, required: ['taskId', 'expectedRevision', 'answers'],
     }, 120_000, questions.submitAgentUserAnswers, {
       beforeExecute: async (args) => checkSubmittedAnswersMatchAsk(pendingUserAnswers, args),

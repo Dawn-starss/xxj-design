@@ -4,12 +4,15 @@ import {
   mergeDeliveryFacts,
   planAgentDeliveryInputSchema,
   summarizeAgentDelivery,
+  unresolvedDeliveryChecks,
+  unresolvedProductChecks,
   type AgentDeliveryContract,
+  type AgentDeliveryProduct,
   type AgentDeliverySummary,
 } from '../agent/delivery.ts'
 import { planSalesCopy, type SalesCopyPlan } from '../strategy/salesStrategy.ts'
 import { planModuleOutline, type ModuleOutlineSlot } from '../strategy/modulePlanning.ts'
-import type { ProductFacts } from '../core/types.ts'
+import type { CategoryProfile, ProductFacts, PublishLogistics } from '../core/types.ts'
 import {
   getNextAgentTaskAction,
   transitionAgentTask,
@@ -45,6 +48,43 @@ export interface AgentDeliveryMutationInput {
   readonly copyPlans?: Readonly<Record<string, unknown>> | undefined
   /** Raw AI module outlines injected by the host session-model adapter, keyed by productId. */
   readonly modulePlans?: Readonly<Record<string, unknown>> | undefined
+  /** Build the plan without signing it and list what a person still has to decide. */
+  readonly preview?: boolean | undefined
+  /** Sign although checks still need a person; such a plan can never become publish-ready. */
+  readonly acceptUnresolvedChecks?: boolean | undefined
+}
+
+export interface AgentDeliveryPreviewProduct {
+  readonly productId: string
+  readonly titleCandidates: ReadonlyArray<{ readonly id: string; readonly kind: string; readonly text: string; readonly characterCount: number }>
+  readonly sellingPointCandidates: ReadonlyArray<{ readonly id: string; readonly kind: string; readonly headline: string; readonly body: string }>
+  /** Every attribute of the category with the state the plan would freeze; `confirmed` passes its check, `missing` means nothing was found for it. */
+  readonly attributes: ReadonlyArray<{
+    readonly key: string
+    readonly label: string
+    readonly required: boolean
+    readonly status: string
+    readonly value: string
+    readonly confirmedValue?: string | undefined
+  }>
+  /** Logistics fields the category requires before the plan can be publish-ready. */
+  readonly requiredLogisticsFields: readonly string[]
+  readonly logistics?: PublishLogistics | undefined
+  /** Checks a person must settle before signing; asset-role checks settle after production. */
+  readonly unresolvedChecks: ReadonlyArray<{ readonly code: string; readonly message: string }>
+}
+
+export interface AgentDeliveryPreviewResult {
+  readonly taskId: string
+  readonly revision: number
+  readonly phase: AgentTaskPhase
+  readonly nextAction: ReturnType<typeof getNextAgentTaskAction>
+  readonly preview: true
+  readonly products: readonly AgentDeliveryPreviewProduct[]
+  readonly deliverySummary: AgentDeliverySummary
+  readonly copySources: Readonly<Record<string, { readonly source: 'ai' | 'fallback'; readonly fallbackReason?: string }>>
+  readonly moduleSources?: Readonly<Record<string, { readonly source: 'ai' | 'fallback'; readonly fallbackReason?: string }>>
+  readonly warnings?: readonly string[]
 }
 
 export interface AgentDeliveryToolResult {
@@ -86,6 +126,8 @@ const inputSchema = planAgentDeliveryInputSchema.extend({
   copyPlans: z.record(z.string(), z.unknown()).optional(),
   /** Raw AI module outlines keyed by productId; validated by planModuleOutline before delivery is built. */
   modulePlans: z.record(z.string(), z.unknown()).optional(),
+  preview: z.boolean().optional(),
+  acceptUnresolvedChecks: z.boolean().optional(),
 }).strict()
 
 function deepFreeze<T>(value: T): T {
@@ -96,12 +138,42 @@ function deepFreeze<T>(value: T): T {
   return value
 }
 
+function describeUnresolvedChecks(checks: ReadonlyArray<{ readonly code: string; readonly message: string }>): string {
+  return checks.map((check) => check.code + '（' + check.message + '）').join('；')
+}
+
+function previewProduct(product: AgentDeliveryProduct, profile: CategoryProfile): AgentDeliveryPreviewProduct {
+  const byKey = new Map(product.specifications.attributes.map((attribute) => [attribute.key, attribute]))
+  return {
+    productId: product.productId,
+    titleCandidates: product.copy.strategy.titleCandidates.map(({ id, kind, text, characterCount }) => ({ id, kind, text, characterCount })),
+    sellingPointCandidates: product.copy.strategy.sellingPointCandidates.map(({ id, kind, headline, body }) => ({ id, kind, headline, body })),
+    // Every attribute of the category is listed, including the ones nothing was found for:
+    // a required attribute without a candidate is exactly the one a person has to supply.
+    attributes: profile.publishSchema.importantAttributes.filter((definition) => !definition.deprecated).map((definition) => {
+      const attribute = byKey.get(definition.key)
+      if (!attribute) return { key: definition.key, label: definition.label, required: definition.required, status: 'missing', value: '' }
+      return {
+        key: attribute.key,
+        label: definition.label,
+        required: definition.required,
+        status: attribute.status,
+        value: attribute.value,
+        ...(attribute.confirmedValue !== undefined ? { confirmedValue: attribute.confirmedValue } : {}),
+      }
+    }),
+    requiredLogisticsFields: [...profile.publishSchema.requiredLogisticsFields],
+    ...(product.specifications.logistics ? { logistics: product.specifications.logistics } : {}),
+    unresolvedChecks: unresolvedProductChecks(product).map(({ code, message }) => ({ code, message })),
+  }
+}
+
 /** Build and sign a complete product-page delivery plan before any production work starts. */
-export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): ToolDefinition<AgentDeliveryMutationInput, Promise<AgentDeliveryToolResult>> {
+export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): ToolDefinition<AgentDeliveryMutationInput, Promise<AgentDeliveryToolResult | AgentDeliveryPreviewResult>> {
   const store = new FileAgentTaskStateStore({ directory: options.stateDirectory, storageKey: options.storageKey, anchor: options.anchor })
   return {
     name: 'plan_agent_delivery',
-    description: 'Plan dynamic main/detail images, title candidates, selling points, specifications, SKU source mappings and publish checks',
+    description: 'Plan dynamic main/detail images, title candidates, selling points, specifications, SKU source mappings and publish checks; preview: true lists the candidates and decisions without signing',
     sideEffects: 'local-write',
     execute: async (input) => {
       const parsed = inputSchema.parse(input)
@@ -177,6 +249,27 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
         ...(platform ? { platform } : {}),
         ...(parsed.seed === undefined ? {} : { seed: parsed.seed }),
       })
+      if (parsed.preview) {
+        return deepFreeze({
+          taskId: state.taskId,
+          revision: state.revision,
+          phase: state.phase,
+          nextAction: getNextAgentTaskAction(state),
+          preview: true as const,
+          products: delivery.products.map((product) => previewProduct(product, state.categoryProfile!)),
+          deliverySummary: summarizeAgentDelivery(delivery)!,
+          copySources,
+          ...(Object.keys(moduleSources).length > 0 ? { moduleSources } : {}),
+          ...(warnings.length > 0 ? { warnings } : {}),
+        })
+      }
+      // The signed plan is immutable, so a person's pending decisions could never be supplied
+      // afterwards and production would be spent on a plan that can at best reach "draft".
+      const unresolved = unresolvedDeliveryChecks(delivery)
+      if (unresolved.length > 0 && parsed.acceptUnresolvedChecks !== true) {
+        throw new Error('Delivery plan cannot be signed while checks still need a person: ' + describeUnresolvedChecks(unresolved)
+          + '. Call plan_agent_delivery with preview: true to see the title candidates and the required attribute and logistics decisions, ask the user once, then submit them in the same call as the plan.')
+      }
       const planned = transitionAgentTask(state, { type: 'delivery-planned', delivery }, now, { storageKey: options.storageKey })
       await store.save(planned)
       return deepFreeze({

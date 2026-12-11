@@ -97,12 +97,12 @@ export const agentDeliveryProductSchema = z.object({
   }).strict().superRefine((copy, context) => {
     const strategy = copy.strategy
     if (copy.selectedTitleCandidateId && !strategy.titleCandidates.some((item) => item.id === copy.selectedTitleCandidateId)) {
-      context.addIssue({ code: 'custom', path: ['selectedTitleCandidateId'], message: 'Selected title must reference a generated candidate' })
+      context.addIssue({ code: 'custom', path: ['selectedTitleCandidateId'], message: 'Selected title must reference a generated candidate; candidates: ' + strategy.titleCandidates.map((item) => item.id).join(', ') })
     }
     const sellingPointIds = new Set(strategy.sellingPointCandidates.map((item) => item.id))
     if (new Set(copy.selectedSellingPointCandidateIds).size !== copy.selectedSellingPointCandidateIds.length
       || copy.selectedSellingPointCandidateIds.some((id) => !sellingPointIds.has(id))) {
-      context.addIssue({ code: 'custom', path: ['selectedSellingPointCandidateIds'], message: 'Selected selling points must reference unique generated candidates' })
+      context.addIssue({ code: 'custom', path: ['selectedSellingPointCandidateIds'], message: 'Selected selling points must reference unique generated candidates; candidates: ' + strategy.sellingPointCandidates.map((item) => item.id).join(', ') })
     }
   }),
   specifications: z.object({
@@ -501,6 +501,19 @@ export function assertAgentAssetsMatchDelivery(delivery: AgentDeliveryContract |
   const expected = delivery.products.flatMap((product) => product.imagePlan.items.map((item) => ({ assetId: item.id, productId: product.productId })))
   if (!sameStrings(expected.map((item) => item.assetId), assets.map((item) => item.assetId))) throw new Error('Produced assets must cover the signed delivery image plan exactly')
   for (const asset of assets) if (expected.find((item) => item.assetId === asset.assetId)?.productId !== asset.productId) throw new Error('Produced asset product does not match the delivery plan: ' + asset.assetId)
+}
+
+/**
+ * Checks a person must settle before the plan is signed. The signed plan is immutable, so
+ * these can never be resolved afterwards; asset-role checks are excluded because production
+ * and review settle them later.
+ */
+export function unresolvedProductChecks(product: AgentDeliveryProduct): PreflightCheck[] {
+  return product.publishChecklist.checks.filter((check) => check.status !== 'passed' && !check.code.startsWith('asset.role.'))
+}
+
+export function unresolvedDeliveryChecks(delivery: AgentDeliveryContract): PreflightCheck[] {
+  return delivery.products.flatMap(unresolvedProductChecks)
 }
 
 export function bindAgentDeliveryAssets(delivery: AgentDeliveryContract | undefined, assets: readonly { readonly assetId: string; readonly productId: string }[], reviewStatus: 'not-started' | 'passed' | 'failed' | 'needs-human'): AgentDeliveryContract | undefined {

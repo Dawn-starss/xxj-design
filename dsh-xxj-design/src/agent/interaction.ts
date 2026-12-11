@@ -14,6 +14,7 @@ import {
   generatedSampleState,
   type DirectionCandidate,
 } from '../strategy/directionCandidates.ts'
+import { getStyle, listStyles } from '../strategy/styles.ts'
 import { normalizeAgentProductAnalyses } from './productAnalysisValidation.ts'
 import { blockingQuestionsFromUnderstanding, productFactsFromUnderstanding, productUnderstandingHash, productUnderstandingSchema, userRequirementsSchema, type ProductUnderstanding, type UserRequirements } from './understanding.ts'
 import {
@@ -1672,6 +1673,11 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       if (!requirements.authorization.privacyAcknowledged && !requirements.authorization.cloudProcessing) {
         throw new Error('Requirements must acknowledge the local-only or authorized cloud processing choice')
       }
+      // Requirements can no longer be changed once analysis completes, so an unknown style
+      // must be refused here while it is still correctable, not at delivery planning.
+      if (requirements.preferredStyleId !== undefined && !getStyle(requirements.preferredStyleId)) {
+        throw new Error('Unknown preferred style id: ' + requirements.preferredStyleId + '. Known style ids: ' + listStyles().map((style) => style.id).join(', '))
+      }
       next.requirements = requirements
       break
     }
@@ -1739,7 +1745,8 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       const sources = group.sourceImageIds.map((id) => next.sourceImages.find((image) => image.id === id)).filter((image): image is AgentSourceImage => Boolean(image))
       if (sources.length !== group.sourceImageIds.length) throw new Error('SKU plan source images do not belong to its product group')
       const conflicts = validateSkuPlan(plan, next.categoryProfile, sources)
-      if (conflicts.length > 0) throw new Error('SKU plan has conflicts: ' + conflicts.map((conflict) => conflict.code).join(', '))
+      // The codes alone do not tell the session model which field to fix.
+      if (conflicts.length > 0) throw new Error('SKU plan has conflicts: ' + conflicts.map((conflict) => conflict.code + ': ' + conflict.message).join('; '))
       const previousPlan = next.skuPlans[event.productId]
       if (event.type === 'skus-proposed') {
         if (previousPlan?.status === 'confirmed') {

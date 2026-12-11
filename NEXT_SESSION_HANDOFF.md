@@ -91,6 +91,61 @@
 - **验证**：11 份真实状态只读复核，11/11 通过 schema 解析并复验样张文件（未做签名校验，那需要存储密钥）；核心方向/状态关键回归 184/184、Host 237/237
 - **提交**：`c14ffb6`（sampleState）、`32dab38`（AI 候选提交）、`5efd9c4`（历史任务恢复）；真实桌面未跑
 
+### 已修复（2026-12-12，SKU 属性策略收紧后的任务可读性）
+
+- **在途任务被后来收紧的规则判死**：签名状态每次解析都重跑 SKU 属性内容策略（`required-attribute-missing` / `placeholder-attribute-value` / `invalid-attribute-value`），规则收紧后旧任务无法恢复。桌面数据目录 9 份真实任务状态 8 份可读，唯一不可读的是 `agent_task_b272cc568274ee24269ab9a5`
+- **修复**：内容策略只在确认时和交付时判定，不再在解析签名状态时重判；交付被阻断时错误信息带上冲突消息。9/9 可读；`tests/agent-sku-state.test.ts` 10/10
+- **提交**：`3089f57`
+
+### 审计与交接（2026-12-12 02:10，接手者先读这一节）
+
+用户要求：审计插件，报告距离正式交付还缺什么，找出并修复全部 bug，全部修复后在 DSH 里真实测试并汇报。审计由五个只读子代理加主代理探针完成。**下面“工作树”一栏的改动尚未提交**（HEAD 仍为 `3089f57`），先验证再提交，不要回退。
+
+**工作树中已改（含本文档共 11 个文件，另有 2 个新测试文件）**
+
+- **交付计划循环依赖（会挡住真实全链，已用探针复现）**：`plan_agent_delivery` 一次性签署且不可修改，但 `selectedTitleCandidateId` 必须引用计划内部才生成的候选 ID（`title_<sha256 前 20 位>`），会话模型事先不可能知道。不传的结果是 `title.selected=needs-human`，发布就绪最多 `draft`，打包被拒，任务永久卡死。此前所有“跑通”的脚本和端到端测试都是直接调用核心函数算出 ID（`tests/agent-e2e.test.ts` 先建一份草稿计划取 ID）。修复：
+  - 核心 `plan_agent_delivery` 新增 `preview:true`：只构建不签署，返回每个商品的 `titleCandidates`、`sellingPointCandidates`、`attributes`（类目全部重要属性，找不到的标 `missing`）、`requiredLogisticsFields`、`unresolvedChecks`
+  - 仍有需要人工决定的检查项（标题、属性、物流；不含 `asset.role.*`）时拒绝签署并列出缺项；`acceptUnresolvedChecks:true` 才签署，这种计划到不了 publish-ready
+  - Host `beforeExecute` 把预览时生成的文案与模块计划按任务钉住（指纹取分析、类目版本、需求、选中方向），问答改变 revision 后签署仍用同一批候选；签署后清除
+  - Host Schema 补全 `attributeDecisions[]`、`logistics` 的结构和字段说明；SKILL 第 7 步改为两步签署
+  - 回归：`tests/agent-delivery-preview.test.ts`（3 项）、`dsh-xxj-design-host/tests/host-delivery-preview.test.mjs`（1 项，断言签署时不再调用会话模型）
+- **未知风格 ID 到交付规划才报错**：需求在分析完成后不可修改，写错 `preferredStyleId` 会让任务卡在交付规划。现在 `requirements-updated` 直接拒绝并列出可用 ID
+- **SKU 冲突只报代码**：`SKU plan has conflicts: required-attribute-missing, required-attribute-missing` 改为带消息和字段名
+- **候选 ID 不匹配时不列可用值**：标题、卖点候选的校验信息现在附上候选 ID 列表
+- **`ask_agent_user_once` 返回值与提交入参形状不一致**：返回的 `userAnswers` 是数组，`submit_agent_user_answers` 要的是 `{问题 id: 文本}`，文案却写“原样传入”。现在同时返回 `answersToSubmit`（提交守卫期望的精确映射），文案同步
+- **模型可见文案漂移**：工具描述、`docs/DETAIL.md`、能力参考文档写“五维”，实际是六维（真实感计入总分与 issues，暂不作硬门槛）；能力参考文档仍称 AI 方向未接入；SKILL 补了 SKU 确认步骤和按阶段排列的工具名
+
+**证据与报告位置**
+
+- 核心全量（修复前代码，运行中有文件被编辑）：658/658，0 失败，0 跳用，44 分钟
+- “模型视角”探针：`node %TEMP%/xxj-audit/model-eye.mjs <Host 目录> <运行根目录> <源图>`，按会话模型能提供的信息驱动 Host 工具（真实 ComfyUI 采样约 4.6 分钟），复现了循环依赖和 SKU 报错；`model-eye-sku.mjs` 只跑到 SKU 确认
+- 历史证据：12 月 8 日两个停在“方向已选”的任务是脚本驱动，停因是旧评分器 v2 全部阻断。**真实会话模型驱动的链路此前最远只到 `sku-confirmation`**（`.e2e/native-regression/desktop-acceptance-20261208.jsonl`），之后两份“完整跑通”记录都是脚本驱动，没有 `ctx.llm`。DSH 真实测试是第一次全链
+- 已完成的两份审计全文：`%TEMP%/xxj-audit/reports/completeness-and-instructions.txt`、`test-coverage-gaps.txt`
+- 另外三个审计（Host 接线、核心状态机与交付、Provider/提示词/图像运行时）在交接时仍未返回，原件在 `C:/Users/lenovo/.zcode/cli/agents/sess_77ccad56-d9b2-48d5-a0bb-7d503fda7575/` 下 `agent_a3e6eb0b-1dfd-41a3-a8e2-bf8d3561ea77`、`agent_882a699b-ee62-41d7-a2e3-e97b239e429b`、`agent_a66a17c3-1860-4279-ab28-60bb4cc5647e` 的 `output.txt`（完成后才出现）；一直没有就按同样范围重做
+
+**审计结论：距离正式交付还缺什么**
+
+- 已决定延后：D6 配方库、受控自适应工作流、cloud-only、互补型 mixed、本地预处理流水线、前端、ZCode 适配、Flux/Qwen/Seedream 模型档案、`realism ≥ 70` 硬门禁
+- 范围内未完成：D2 输出侧检测（图内 OCR、主色、禁用元素）、负向分档权重、真实感阈值校准、长图排版质量、`spec-table-two-column` 真实验证、D1–D5 的真实桌面实跑、全量基线重冻
+- 审计报告提出、尚未亲自复核：native-session 模式下工具实际是 16 个（含 `get_agent_source_images`），多处文档写 15；`realism < 70` 的样张会报两条重复 issue
+- 测试覆盖缺口，按价值排：`evaluate_agent_publish_readiness` 的工具边界在核心侧零测试，夹具手工构造 readiness 并把 `title.selected` 直接置为 passed（正是它掩盖了上面的循环依赖）；Host 测试全部没有 `ctx.llm`，AI 注入链路只测了回退；详情长图 transform 只在 `demo-real-run.mjs` 里断言；打磨未接受 → 拒绝 passed → 打包阻断没有跨文件测试
+- 审计里的误报：`preferredStyleId` 未知值不会静默回退，`resolveStyle` 会抛错，问题只是抛得太晚（已在上面修掉）
+
+**需要用户决策，未擅自改动**
+
+1. **三个方向样张全部未过阈值是死路**：重采被拒（`Agent task already has committed direction samples`），`direction-overridden` 没有工具暴露且不接受未过阈值的样张，任务停在选择阶段且非终态。建议允许有限次换种子重采，仍阻断则任务以明确代码失败
+2. **交付时的人工确认没有绑定真实用户答案**：`attributeDecisions`、`logistics`、`userFacts` 和标题选择都由模型直接写入，核心不校验是否出自 `ask_agent_user_once`，与 12 月 8 日修过的“模型伪造答案”同类
+3. **已确认的 SKU 计划离开 `sku-confirmation` 后无法更正**：`agent_task_b272cc568274ee24269ab9a5` 现在可读，但会在交付时被阻断
+4. **`ask_agent_user_once` 用户自拟问题的数量没有上限**，SKILL 写的是“最多 2～3 个”
+
+**接手后的步骤**
+
+1. 在最终代码上跑核心关键回归、Host 全量、`npm run typecheck`、`npm run build`。交接时前两组已在后台重跑，结果在 `%TEMP%/xxj-audit/core-key.txt` 和 `host-full.txt`，末行有 `exit=`
+2. 收齐另外三个审计报告，逐条用探针复现后再修，区分真 bug、误报、设计如此
+3. 提交，并同步本文档与技术手册
+4. 向用户提交审计报告：未实现功能、已确认 bug、需决策项
+5. DSH 真实测试。要点：先 `npm run build`；DSH 在 00:45 启动，早于新构建，ESM 模块已缓存，必须在 DSH 插件管理器里重载插件；确认 ComfyUI 在线（`http://127.0.0.1:8188`）；源图用 `dsh-xxj-design-host/.e2e/demo-2026-12-10-d7c/source.jpg`。DSH 会话日志是整段压缩、结束后才落盘，无法实时读，进度看 `C:/Users/lenovo/.dsh/data/dsh-xxj-design-host/state/agent_task_*.json` 的 phase、revision、transitions 和会话的“轨迹”页。新会话默认工作区是 `D:\dsh工作区`（不得修改），发送前把工作区切到别处
+
 ### 仍未接线
 
 - **需求补全/风格派生**：继续由 DSH 会话模型经 `update_agent_requirements` 与方向候选承担，未新建任务级 StyleProfile 注册表

@@ -222,6 +222,7 @@ test('delivery plan gates production and packages copy, specifications, SKU sour
   await assert.rejects(deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision + 1, products }), /revision|changed/i)
   await assert.rejects(deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products: [{ productId: 'product-1', userFacts: [{ key: 'material', value: '合金', source: 'inferred', confidence: 'high', evidenceRefs: [], requiresUserConfirmation: false }] }] }))
   const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products, copyPlans: { 'product-1': aiCopyPlan } })
+  if ('preview' in planned) throw new Error('expected a signed delivery plan')
   assert.equal(planned.phase, 'direction-selection')
   assert.equal(planned.copySources['product-1']?.source, 'ai')
   assert.deepEqual(planned.delivery!.products[0]!.copy.strategy.titleCandidates.map((item) => item.text), aiCopyPlan.titles.map((item) => item.text))
@@ -296,7 +297,10 @@ test('delivery rejects a producer that omits planned asset IDs', async (t) => {
   const samples = createAgentDirectionSampleTools({ stateDirectory, storageKey, anchor, provider: sampleProvider(), providerOutputRoot: fixtureDir, workflowPath, outputDirectory: join(fixtureDir, 'delivery-mismatch-samples'), now: () => now })
   const sampled = await samples.sampleAgentDirections.execute({ taskId: analyzed.taskId, expectedRevision: analyzed.revision, productId: 'product-1' })
   const deliveryTools = createAgentDeliveryTool({ stateDirectory, storageKey, anchor, now: () => now })
-  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products: [{ productId: 'product-1' }] })
+  // This test only checks the producer contract, so it accepts a plan that is still missing
+  // the title, attribute and logistics decisions a person would have to supply.
+  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products: [{ productId: 'product-1' }], acceptUnresolvedChecks: true })
+  if ('preview' in planned) throw new Error('expected a signed delivery plan')
   const outputPath = join(fixtureDir, 'wrong-delivery-asset.png')
   writeFileSync(outputPath, await sharp({ create: { width: 64, height: 64, channels: 3, background: '#ffffff' } }).png().toBuffer())
   const tools = createAgentProductionTools({ stateDirectory, storageKey, anchor, requireDelivery: true, producer: async () => [{ assetId: 'wrong-asset', productId: 'product-1', role: 'hero', path: outputPath, hash: sha256(readFileSync(outputPath)), width: 64, height: 64 }], reviewer: async () => ({ status: 'passed' }), packageDirectory: join(fixtureDir, 'mismatch-packages'), now: () => now })

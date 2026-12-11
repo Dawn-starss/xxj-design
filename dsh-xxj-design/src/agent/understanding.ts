@@ -10,7 +10,7 @@ const nonEmpty = z.string().trim().min(1)
 
 export const userRequirementsSchema = z.object({
   platform: nonEmpty,
-  /** Explicit user style choice; wins over direction-derived styling. Unknown ids fail closed downstream. */
+  /** Explicit user style choice; wins over direction-derived styling. Unknown ids are refused when requirements are recorded. */
   preferredStyleId: nonEmpty.optional(),
   audience: nonEmpty,
   brandTone: nonEmpty,

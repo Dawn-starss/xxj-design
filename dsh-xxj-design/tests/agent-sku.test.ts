@@ -246,6 +246,17 @@ test('SKU tools surface unknown candidate conflicts and leave the pending propos
   assert.deepEqual(persisted.skuPlans['product-1'], proposal.plan)
 })
 
+test('SKU conflict errors name the attribute a person still has to supply', async () => {
+  const { store, tools, state } = await harness(1)
+  const proposal = await tools.proposeAgentSkus.execute(proposeInput(state))
+  const proposedState = await store.load(state.taskId)
+  const candidate = proposal.plan.candidates[0]!
+  await assert.rejects(
+    tools.confirmAgentSkus.execute(confirmInput(proposedState, [{ candidateKey: candidate.candidateKey, action: 'confirm', sourceImageId: candidate.proposedSourceImageIds[0]!, categoryId: categoryId(), attributeValues: {} }])),
+    /SKU plan has conflicts: required-attribute-missing: SKU 分类缺少必填属性：color/,
+  )
+})
+
 test('SKU tools surface duplicate normalized spec conflicts without persisting a failed plan', async () => {
   const { store, tools, state } = await harness(2)
   const proposal = await tools.proposeAgentSkus.execute(proposeInput(state))
