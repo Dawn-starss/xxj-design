@@ -1063,6 +1063,36 @@ interface RecipeObservation {
 
 批次 0～5 的代码与契约已落地；2026-12-09 真实全链已跑通（核心 593/593、Host 212/212）。2026-12-10 的 D7 真实冒烟已通过：`.e2e/demo-2026-12-10-d7c`，phase `completed`，review `passed`，`preferredStyleId=bright-commerce` 生效，终态写入 2 条 `recipe_observations`。
 
+### 9.0 审计轮次（2026-12-12，交付前的缺陷清查）
+
+用户要求：审计插件、报告与正式交付的差距、找出并修复全部 bug、修完在 DSH 里真实测试。五个只读子代理加主代理探针完成审计，报告在 `%TEMP%/xxj-audit/reports/`。结论分三类：
+
+**已确认并修复（`9d3e3fd`、`c513eb0`）**
+
+1. 交付计划循环依赖：计划一次签署不可改，却要求传入签署时才生成的标题候选 id，会话模型不可能满足 → 改为 `preview: true` → 用户决定 → 一次签署；有待人工项时拒绝签署；Host 钉住预览候选（关键回归 `agent-delivery-preview`、`host-delivery-preview`）
+2. AI 模块大纲把白底槽位角色改成 `main-square`，平台合规图被换成生成图 → 类别决定 `assetRole`
+3. 带选项的问题，用户自拟答案被永久拒绝 → 答案不属于选项时去掉该题选项再提交，宿主仍逐字校验
+4. 未知 `preferredStyleId` 到交付规划才报错（此时需求已不可改）→ 写需求时即拒绝
+5. SKU 冲突只报代码、候选 id 不匹配不列可用值 → 报错带字段名与 id 列表
+6. `ask_agent_user_once` 返回数组而提交要映射 → 新增 `answersToSubmit`
+7. 模型可见文案写“五维”实为六维；能力参考文档称 AI 方向未接入 → 已更正
+8. 方向发布恢复错误把本地绝对路径带进模型可见错误 → 改为只报任务与商品
+
+**审计报告但未复现**
+
+- “AI 方向启动生产必崩”：真实 ComfyUI 采样一份纯 AI 方向计划（`ai,ai,ai`）→ 预览 → 签署 → 启动生产全部成功，冷加载 phase=production
+
+**需用户决策（未擅自改）**
+
+1. 三个方向样张全部不过阈值是死路：重采被拒、`direction-overridden` 无工具暴露且不接受未过阈值样张，任务卡在非终态。建议允许有限次换种子重采，仍阻断则以明确代码失败
+2. 交付时的人工确认（`attributeDecisions` / `logistics` / `userFacts` / 标题）不绑定真实用户答案，与 2026-12-08 修过的“模型伪造答案”同类
+3. 已确认 SKU 离开 `sku-confirmation` 后无法更正（`agent_task_b272cc…` 可读但会在交付时被阻断）
+4. `ask_agent_user_once` 对模型自拟问题无数量上限，SKILL 写的是最多 2～3 个
+
+**已知但按决策延后**：D6 配方库、受控自适应工作流、cloud-only、互补型 mixed、本地预处理、前端、ZCode 适配、Flux/Qwen/Seedream 档案、`realism ≥ 70` 硬门槛。
+
+**结构化风险（报告指出，未修）**：Provider 审计的 F-1/F-2 两个 P0——私有 Sharp 运行时按 lockfile 逐字节哈希判复用（npm 重新生成 lockfile 即强制重装，离网机器不可用）；dist 形态下图像子进程静态导入 `sharp` 早于钩子注册，真实 spawn 形态可能启动失败。真实桌面测试前应先核查这两点。
+
 按 2026-12-10 决策，下一步严格按以下顺序推进：
 
 **第 1 步｜修复断裂（D7，已完成 2026-12-10）**

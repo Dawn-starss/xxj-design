@@ -313,29 +313,30 @@ async function readDirectionPublicationReceipt(
     throw error
   }
   if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
-    throw new Error('Direction publication path is not a real directory: ' + directory)
+    throw new Error('Direction publication path is not a real directory for product: ' + productId)
   }
   const receiptPath = directionPublicationReceiptPath(directory)
   let receiptStat
   try {
     receiptStat = await lstat(receiptPath)
   } catch (error) {
-    if (isNotFoundError(error)) throw new Error('Direction publication exists without a recovery receipt: ' + directory)
+    if (isNotFoundError(error)) throw new Error('Direction publication exists without a recovery receipt for product: ' + productId)
     throw error
   }
   if (!receiptStat.isFile() || receiptStat.isSymbolicLink()) {
-    throw new Error('Direction publication receipt is not a regular file: ' + receiptPath)
+    throw new Error('Direction publication receipt is not a regular file for product: ' + productId)
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(await readFile(receiptPath, 'utf8'))
   } catch (error) {
-    throw new AggregateError([error], 'Invalid direction publication receipt: ' + receiptPath)
+    // Local paths stay out of errors the session model can read; the task and product identify the case.
+    throw new AggregateError([error], 'Invalid direction publication receipt for product: ' + productId)
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid direction publication receipt')
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid direction publication receipt for product: ' + productId)
   const receipt = parsed as Partial<DirectionPublicationReceipt>
   if (receipt.version !== 1 || receipt.taskId !== taskId || receipt.productId !== productId || typeof receipt.sampleSetId !== 'string' || receipt.sampleSetId.length === 0) {
-    throw new Error('Direction publication receipt does not match the requested task and product: ' + receiptPath)
+    throw new Error('Direction publication receipt does not match the requested task and product: ' + productId)
   }
   return { version: 1, taskId, productId, sampleSetId: receipt.sampleSetId }
 }

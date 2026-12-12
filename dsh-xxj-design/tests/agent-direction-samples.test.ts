@@ -818,6 +818,40 @@ test('host tool returns committed samples with a warning when staging cleanup fa
   t.after(() => rmSync(directory, { recursive: true, force: true }))
 })
 
+test('direction publication recovery errors name the product but never the local path', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'publication-path-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  const { provider } = fakeProvider()
+  const outputDirectory = join(fixtureDir, 'publication-path-output')
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now,
+  })
+  // Leave a publication directory behind without its recovery receipt: the retry can only
+  // tell the operator what is wrong by naming the task and product.
+  const finalDirectory = join(outputDirectory, state.taskId, sha256('product-1'))
+  mkdirSync(finalDirectory, { recursive: true })
+  await assert.rejects(
+    tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }),
+    (error: unknown) => {
+      const message = String((error as Error).message)
+      assert.match(message, /Direction publication exists without a recovery receipt for product: product-1/)
+      for (const local of [outputDirectory, directory, fixtureDir]) {
+        assert.equal(message.includes(local), false, 'the model-visible error must not carry the local path ' + local)
+      }
+      return true
+    },
+  )
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
 test('host tool serializes concurrent direction publications for the same task and product', async (t) => {
   const state = await samplingState()
   const anchor = new MemoryAgentTaskStateAnchor()

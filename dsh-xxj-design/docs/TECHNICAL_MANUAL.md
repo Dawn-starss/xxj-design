@@ -376,11 +376,20 @@ cloud-only 只表示**最终成品图由云端生成**，不代表整个流程�
 
 ### 10.1 冻结的交付计划
 
-`plan_agent_delivery` 在 direction-selection 阶段冻结：
+`plan_agent_delivery` 在 direction-selection 阶段冻结（2026-12-12 起为两步签署）：
+
+1. 先传 `preview: true`：只构建不签署，返回每个商品的 `titleCandidates`、`sellingPointCandidates`、`attributes`（类目全部重要属性，找不到的标 `missing`）、`requiredLogisticsFields`、`unresolvedChecks`，任务状态不变。
+2. 用户决定后（`ask_agent_user_once` → `submit_agent_user_answers`），不带 `preview` 再调用，并在同一次调用里传入 `selectedTitleCandidateId`、`attributeDecisions`、`logistics`。
+
+原因：标题候选 id（`title_<sha256 前 20 位>`）只在构建计划时生成，而计划一次签署不可改，会话模型在签署前无从得知。Host 把预览时生成的文案与模块计划按任务钉住（指纹取分析、类目版本、需求、选中方向），问答改变 revision 后签署仍复用同一批候选，签署后清除。
+
+仍有待人工决定的检查项（`title.selected`、属性、物流；不含由生产与审稿结算的 `asset.role.*`）时拒绝签署并列出缺项；只有显式 `acceptUnresolvedChecks: true` 才签署，这种计划到不了 publish-ready。
+
+冻结内容：
 
 - 动态主图/详情图角色、数量、尺寸与比例；
 - 每个资产的语义方向 `directionId` 与真实风格 `styleDirectionId`（二者语义分离，候选 ticket id 不等于方向 id）；
-- 可选资产矩阵槽位：`moduleId` / `layoutId` / 源图与分配理由（传入 `assetMatrix` + `platform` 时）；
+- 可选资产矩阵槽位：`moduleId` / `layoutId` / 源图与分配理由（传入 `assetMatrix` + `platform` 时）；槽位 `assetRole` 由类别决定（`white-background` / `selling-point` / `detail-story`），AI 大纲只能换模块，不能把白底合规图换成生成图；
 - 标题候选与卖点，以及 `copySource` / `copyFallbackReason`（AI 直出或规则兜底，便于证据复核）；
 - 已确认属性与拒绝决策；
 - SKU 分类与规格；
