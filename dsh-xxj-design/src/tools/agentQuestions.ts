@@ -27,6 +27,24 @@ export interface AskAgentUserOnceToolInput {
   readonly questions: readonly BlockingQuestion[]
 }
 
+/**
+ * Accepts a submitted question list when it asks the same things the understanding asks.
+ * Wording, order and extra descriptive fields are the model's business; identity, kind,
+ * required flag and any offered choices are not, because answers are keyed by question id.
+ */
+function questionsMatchUnderstanding(actual: readonly BlockingQuestion[], expected: readonly BlockingQuestion[]): boolean {
+  if (actual.length !== expected.length) return false
+  const byId = new Map(actual.map((question) => [question.id, question]))
+  if (byId.size !== actual.length) return false
+  return expected.every((want) => {
+    const got = byId.get(want.id)
+    if (!got) return false
+    if (got.code !== want.code || got.kind !== want.kind || got.required !== want.required) return false
+    if (!want.choices) return true
+    return want.choices.every((choice) => got.choices?.includes(choice))
+  })
+}
+
 export interface SubmitAgentUserAnswersToolInput {
   readonly taskId: string
   readonly expectedRevision: number
@@ -97,10 +115,15 @@ export function createAgentQuestionTools(options: AgentQuestionToolHostOptions) 
       const expectedQuestions = state.understanding && state.phase === 'analysis'
         ? blockingQuestionsFromUnderstanding(state.understanding)
         : undefined
-      if (expectedQuestions !== undefined && JSON.stringify(parsed.questions) !== JSON.stringify(expectedQuestions)) {
-        throw new Error('Blocking questions must exactly match the current product understanding')
+      // The model may clarify the wording or echo the product id, but it must not invent or
+      // drop a question: identity, kind and required-ness have to match the understanding, and
+      // any offered choices must still be offered. Requiring byte-identical questions made the
+      // tool unusable in a real session, because a reworded question is a normal reply.
+      if (expectedQuestions !== undefined && !questionsMatchUnderstanding(parsed.questions, expectedQuestions)) {
+        throw new Error('Blocking questions must cover the current product understanding: expected '
+          + expectedQuestions.map((question) => question.id).join(', '))
       }
-      const asked = askUserOnce(state, [...parsed.questions], options.now?.(), { storageKey: options.storageKey })
+      const asked = askUserOnce(state, expectedQuestions ? [...expectedQuestions] : [...parsed.questions], options.now?.(), { storageKey: options.storageKey })
       await store.save(asked)
       return summarize(asked)
     },

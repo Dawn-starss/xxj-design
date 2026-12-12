@@ -123,3 +123,57 @@ test('question tools aggregate once, validate answers and preserve the SKU gate 
   assert.deepEqual(cold.skuPlans['product-1'], confirmed.plan)
   t.after(() => rmSync(directory, { recursive: true, force: true }))
 })
+
+test('analysis questions may be reworded but must ask the same understanding questions', async (t) => {
+  const sourcePath = join(fixtureDir, 'rewrite-source.png')
+  writeFileSync(sourcePath, sourcePng)
+  const source: AgentSourceImage = { id: 'source-1', path: sourcePath, hash: sha256(sourcePng), width: 24, height: 24 }
+  const initial = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [{ id: 'group-1', productId: 'product-1', sourceImageIds: [source.id], primaryImageId: source.id, status: 'grouped' }] }, now, { storageKey })
+  const requirements = {
+    platform: 'taobao', audience: 'buyers', brandTone: 'clear', scenes: ['product page'], priceBand: 'mid', intendedUse: 'listing',
+    restrictions: [], authorization: { cloudProcessing: false, budgetCny: 0, privacyAcknowledged: true }, assumptions: [],
+  }
+  const withRequirements = transitionAgentTask(grouped, { type: 'requirements-updated', requirements }, now, { storageKey })
+  const understanding = {
+    requirements,
+    observations: [{ productId: 'product-1', productType: '手链', quantity: 1, colors: [], materialClues: [], structuralFeatures: [], accessories: [], packaging: [], skuRelations: [], observations: [{ text: '珍珠链', evidenceRefs: ['source:source-1'] }], uncertainties: [] }],
+    facts: [],
+    grouping: [{ productId: 'product-1', sourceImageIds: ['source-1'], primaryImageId: 'source-1' }],
+    conflicts: [],
+    questions: [{ code: 'product-type', kind: 'product-identity' as const, question: '这条珍珠链在商品里是作为手链还是项链销售？（影响标题与类目）', required: true }],
+    model: 'test/vision', source: 'ai' as const, analyzedSourceHashes: { 'source-1': sha256(sourcePng) }, answersRevision: 0,
+  }
+  const analysis = transitionAgentTask(withRequirements, { type: 'understanding-recorded', understanding }, now, { storageKey })
+  assert.equal(analysis.phase, 'analysis')
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'rewrite-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  await store.save(initial)
+  await store.save(grouped)
+  await store.save(withRequirements)
+  await store.save(analysis)
+  const tools = createAgentQuestionTools({ stateDirectory: directory, storageKey, anchor, now: () => now })
+
+  // A real session model clarified the wording and echoed the product id; that must not be
+  // treated as inventing a question, or the user is asked again forever.
+  const reworded: BlockingQuestion[] = [{
+    id: 'understanding-product-type-0', productId: 'product-1', code: 'product-type', kind: 'product-identity',
+    question: '这条珍珠链在淘宝是作为手链还是项链销售？（影响标题与类目，图中尺寸看起来偏手链）', required: true,
+  }]
+  await assert.rejects(
+    tools.askAgentUserOnce.execute({ taskId: analysis.taskId, expectedRevision: analysis.revision, questions: [{ ...reworded[0]!, code: 'other-code' }] }),
+    /expected understanding-product-type-0/,
+  )
+  await assert.rejects(
+    tools.askAgentUserOnce.execute({ taskId: analysis.taskId, expectedRevision: analysis.revision, questions: [] }),
+    /Too small/,
+  )
+  const asked = await tools.askAgentUserOnce.execute({ taskId: analysis.taskId, expectedRevision: analysis.revision, questions: reworded })
+  assert.equal(asked.phase, 'awaiting-user')
+  // The persisted question is the canonical one, so answers stay bound to the understanding.
+  assert.equal(asked.blockingQuestions.length, 1)
+  assert.equal(asked.blockingQuestions[0]?.id, 'understanding-product-type-0')
+  assert.equal(asked.blockingQuestions[0]?.question, '这条珍珠链在商品里是作为手链还是项链销售？（影响标题与类目）')
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
