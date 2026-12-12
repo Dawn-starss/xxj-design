@@ -117,6 +117,9 @@
 - **AI 模块大纲把白底槽位变成生成图（2026-12-12 02:35，已复现并修）**：`planAssetMatrix` 走 AI 大纲分支时用 `module.assetRole`，白底槽位用的 hero 模块角色是 `main-square` → 平台白底合规图被静默替换成 ComfyUI 生成图。现改为非 `other` 类别一律用 `CATEGORY_ROLE`，`other` 才用模块角色；`tests/module-planning.test.ts`、`tests/delivery-wiring.test.ts` 的预期已改为 `white-background`（原断言写的就是缺陷行为）
 - **用户自拟答案无法提交（2026-12-12 02:40，已复现并修）**：带 `choices` 的问题，用户在桌面端直接输入自己的答案（而不是点选项）时，核心 `answers-submitted` 会以 `Answer is not an allowed choice` 永久拒绝。现在 Host 在该问题答案不属于选项时把 `choices` 整个删掉再提交（宿主仍逐字校验答案来自真实用户）。注意：不能写成 `choices: undefined`，Zod 会保留该键、签名与 JSON 落盘不一致 → `Agent task state signature is invalid`
 - **审计报告称“AI 方向启动生产必崩”，未能复现（2026-12-12 02:30）**：用真实 ComfyUI 采样一份纯 AI 方向计划（来源 `ai,ai,ai`），预览→签署→`start_agent_production` 全部成功，冷加载 phase=production。该 P0 至少在不传 `assetMatrix` 的路径不成立；如后续拿到带 file:line 的复现步骤再查
+- **真实桌面全链首跑（2026-12-12 21:33–21:58，任务 `agent_task_aa192a77c4a878ef8501f1bd`，用户操作 DSH）**：会话模型驱动，走过 intake→分析→提问→SKU→方向采样（选中，六维 465.48）→预览→两轮提问→**签署交付计划**→本机生产 6 张（2 分钟）→审稿 passed→发布就绪 **draft**→卡在打包。**签署这一步首次在真实会话里成功**（标题、材质、颜色、物流均来自用户答案）。两个阻断项均属实：`important-attribute-missing：适用人群`（签署清单只查 required 属性，预检却查全部重要属性，且计划不可改）、`required-asset-missing：main-square`（资产矩阵四类槽位从不产出 main-square）。该任务计划已签署，无法挽救
+- **修复（`8477a5c`）**：交付清单覆盖全部未废弃重要属性，签署前就问；矩阵计划补齐类目必需角色（补槽位并注明“平台必需素材角色”）；预览暴露 `allowedValues`；realism 低分只报一次。回归：核心关键 253/253、Host 239/239
+- **真实桌面复跑仍需一次**：DSH 于 20:00 启动、`dist` 在 22:23 重建，ESM 已缓存旧模块，**必须先重启 DSH** 再跑，否则加载的还是没有上面修复的代码
 
 **证据与报告位置**
 
