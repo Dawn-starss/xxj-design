@@ -11,6 +11,7 @@ import {
   type AgentDirectionExecutionSettings,
 } from '../agent/directionSamples.ts'
 import {
+  AGENT_DIRECTION_SAMPLE_ROUND_LIMIT,
   getNextAgentTaskAction,
   transitionAgentTask,
   verifyDirectionSampleReviews,
@@ -471,7 +472,13 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
           ...(parsed.directionPlan === undefined ? {} : { plan: parsed.directionPlan }),
         })
         const at = options.now?.() ?? new Date().toISOString()
-        const productDirectoryId = sha256(parsed.productId)
+        // Each sampling round publishes into its own directory so a retry never has to
+        // delete the previous draw's evidence.
+        const round = state.transitions.filter((item) => item.event === 'direction-samples-reviewed').length + 1
+        if (round > AGENT_DIRECTION_SAMPLE_ROUND_LIMIT) {
+          throw new Error('Direction sampling already used its ' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT + ' rounds for this task')
+        }
+        const productDirectoryId = sha256(parsed.productId) + (round > 1 ? '-r' + round : '')
         const finalDirectory = join(outputRoot, parsed.taskId, productDirectoryId)
         await assertAgentOutputRootBaseline(outputRoot, outputRootBaseline)
         await mkdir(outputRoot, { recursive: true })

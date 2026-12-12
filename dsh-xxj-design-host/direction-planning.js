@@ -17,6 +17,7 @@ const SYSTEM_INSTRUCTION = [
   '只输出一个 JSON 对象，不要 Markdown、不要解释、不要代码块。',
   '对象形如 {"candidates":[...]}，必须恰好 3 个候选。',
   '每个候选字段固定为：directionId, name, styleId, composition, lighting, backgroundGuidance, palette, narrative, fidelityConstraints, reasoning。',
+  '字段类型（不符合会被整份拒绝并回退到固定方向池）：directionId、name、styleId、composition、lighting、backgroundGuidance、narrative、reasoning 均为非空字符串；palette 为 1 到 6 个 "#RRGGBB" 字符串组成的数组；fidelityConstraints 为至少 1 条非空字符串组成的数组（不是单个字符串，也不是对象）。',
   '可选字段：typography, positiveHint, negativeHint。',
   '硬性约束：',
   '1. 三个方向必须视觉上真正不同：styleId、composition、lighting、backgroundGuidance、palette 组合不得重复；不得只改名字。',

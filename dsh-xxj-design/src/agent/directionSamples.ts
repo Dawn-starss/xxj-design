@@ -151,7 +151,10 @@ export async function produceVerifiedAgentDirectionSampleSet(
   options: ProduceAgentDirectionSamplesOptions,
 ): Promise<VerifiedAgentDirectionSampleSet> {
   assertTrustedAgentTaskState(state)
-  if (state.phase !== 'direction-sampling') throw new Error('Direction samples can only be produced during direction sampling')
+  // A draw where every sample missed the thresholds may be repeated from the selection
+  // phase it landed in; any other phase is still refused.
+  const blockedRetry = state.phase === 'direction-selection' && state.selectedDirections[productId]?.status === 'blocked'
+  if (state.phase !== 'direction-sampling' && !blockedRetry) throw new Error('Direction samples can only be produced during direction sampling')
   const group = state.groups.find((item) => item.productId === productId)
   if (!group) throw new Error('Unknown product group: ' + productId)
   if (group.sourceImageIds.length !== 1 || group.primaryImageId !== group.sourceImageIds[0]) {

@@ -68,6 +68,12 @@ export const LEGACY_AGENT_TASK_SCHEMA_VERSION = 6 as const
 export const PREVIOUS_AGENT_TASK_SCHEMA_VERSION = 7 as const
 export const AGENT_LEARNING_RECEIPT_SCHEMA_VERSION = 8 as const
 export const AGENT_DIRECTION_SAMPLE_COUNT = 3 as const
+/**
+ * How many sampling rounds a product gets when every sample misses the thresholds.
+ * The first round plus two retries: enough to survive a bad draw, few enough that a product
+ * the local workflow cannot render stops early instead of looping.
+ */
+export const AGENT_DIRECTION_SAMPLE_ROUND_LIMIT = 3 as const
 export const AGENT_DIRECTION_MIN_SCORE = 70 as const
 export const AGENT_DIRECTION_MIN_FIDELITY = 80 as const
 
@@ -610,7 +616,10 @@ function allowedTransition(from: string, to: string, event: string, resumePhase?
     || (LEGACY_SKU_VERIFICATION_PHASES.has(from) && to === from)
   if (event === 'skus-confirmed') return (from === 'sku-confirmation' && ['sku-confirmation', 'direction-sampling'].includes(to))
     || (LEGACY_SKU_VERIFICATION_PHASES.has(from) && to === from)
-  if (event === 'direction-samples-reviewed') return from === 'direction-sampling' && ['direction-sampling', 'direction-selection'].includes(to)
+  if (event === 'direction-samples-reviewed') return (from === 'direction-sampling' && ['direction-sampling', 'direction-selection'].includes(to))
+    // A blocked draw may be repeated from the selection phase it landed in; when the rounds
+    // run out the same event ends the task instead of leaving it without an action.
+    || (from === 'direction-selection' && (to === from || to === 'failed'))
   if (event === 'direction-overridden') return ['direction-sampling', 'direction-selection'].includes(from) && ['direction-sampling', 'direction-selection'].includes(to)
   if (event === 'delivery-planned') return from === 'direction-selection' && to === 'direction-selection'
   if (event === 'requirements-updated') return from === to && ['intake', 'analysis'].includes(from)
@@ -1567,10 +1576,13 @@ function assertTransitionAllowed(state: AgentTaskState, event: AgentTaskEvent): 
       if (state.phase !== 'sku-confirmation' && !confirmedProposalReplay && !legacyVerification) throw new Error('SKU plans can only be proposed or confirmed during SKU confirmation')
       break
     }
-    case 'direction-samples-reviewed':
+    case 'direction-samples-reviewed': {
       assertConfirmedSkuPlans(state)
-      if (state.phase !== 'direction-sampling') throw new Error('Directions can only be selected after real sample generation')
+      // A blocked draw may be repeated: the selection phase it landed in accepts a new set.
+      const blockedRetry = state.phase === 'direction-selection' && state.selectedDirections[event.productId]?.status === 'blocked'
+      if (state.phase !== 'direction-sampling' && !blockedRetry) throw new Error('Directions can only be selected after real sample generation')
       break
+    }
     case 'direction-overridden':
       assertConfirmedSkuPlans(state)
       if (!['direction-sampling', 'direction-selection'].includes(state.phase)) throw new Error('Directions can only be overridden after real sample generation')
@@ -1776,7 +1788,10 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
     }
     case 'direction-samples-reviewed': {
       if (!next.groups.some((group) => group.productId === event.productId)) throw new Error('Unknown product group: ' + event.productId)
-      if (next.directionSampleEvidence[event.productId]
+      // Committed evidence is immutable except when the previous draw was blocked: that
+      // attempt produced nothing usable, so a new round replaces it.
+      const retryingBlockedDraw = next.selectedDirections[event.productId]?.status === 'blocked'
+      if (next.directionSampleEvidence[event.productId] && !retryingBlockedDraw
         && canonicalJson(next.directionSampleEvidence[event.productId]) !== canonicalJson(event.evidence)) {
         throw new Error('Direction samples cannot replace committed evidence for product: ' + event.productId)
       }
@@ -1808,7 +1823,19 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       assertVerifiedAgentDirectionSampleEvidence(event.evidence)
       next.directionSampleEvidence = { ...next.directionSampleEvidence, [event.productId]: event.evidence }
       next.selectedDirections = { ...next.selectedDirections, [event.productId]: selection.decision }
-      next.phase = next.groups.every((group) => next.selectedDirections[group.productId]) ? 'direction-selection' : 'direction-sampling'
+      // A draw where every sample misses the thresholds can be repeated with new samples,
+      // but only a bounded number of times: after that the task fails with a reason instead
+      // of sitting in a state nobody can advance.
+      const completedRounds = next.transitions.filter((item) => item.event === 'direction-samples-reviewed').length + 1
+      if (selection.status === 'blocked' && completedRounds >= AGENT_DIRECTION_SAMPLE_ROUND_LIMIT) {
+        next.phase = 'failed'
+        next.failure = {
+          code: 'direction-blocked',
+          message: 'No direction sample passed the dimension thresholds after ' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT + ' sampling rounds',
+        }
+      } else {
+        next.phase = next.groups.every((group) => next.selectedDirections[group.productId]) ? 'direction-selection' : 'direction-sampling'
+      }
       break
     }
     case 'direction-overridden': {
@@ -2091,7 +2118,15 @@ export function getNextAgentTaskAction(state: AgentTaskState, requireDelivery = 
     }
     case 'sku-confirmation': return 'confirm-product-skus'
     case 'direction-sampling': return 'generate-three-real-direction-samples'
-    case 'direction-selection': return requireDelivery && !current.delivery ? 'plan-agent-delivery' : canStartAgentProductionUnsafe(current) ? 'start-production' : 'resolve-blocked-directions'
+    case 'direction-selection': {
+      if (requireDelivery && !current.delivery) return 'plan-agent-delivery'
+      const blocked = Object.values(current.selectedDirections).some((decision) => decision.status === 'blocked')
+      if (blocked) {
+        const rounds = current.transitions.filter((item) => item.event === 'direction-samples-reviewed').length
+        return rounds < AGENT_DIRECTION_SAMPLE_ROUND_LIMIT ? 'resample-direction-samples' : 'resolve-blocked-directions'
+      }
+      return canStartAgentProductionUnsafe(current) ? 'start-production' : 'resolve-blocked-directions'
+    }
     case 'awaiting-user': return 'wait-for-user-answers'
     case 'production': return 'generate-assets'
     case 'review': return 'review-assets'
