@@ -36,7 +36,8 @@ function config() {
   }
 }
 
-async function seedSampledTask(value) {
+async function seedSampledTask(value, options = {}) {
+  const authorization = options.authorization ?? { cloudProcessing: true, budgetCny: 10, privacyAcknowledged: true }
   mkdirSync(value.allowedSourceRoots[0], { recursive: true })
   mkdirSync(value.outputDirectory, { recursive: true })
   const sourcePath = join(value.allowedSourceRoots[0], 'source.png')
@@ -47,11 +48,14 @@ async function seedSampledTask(value) {
   const source = { id: 'source-1', path: sourcePath, hash: sha256(sourceBytes), width: 32, height: 32 }
   const initial = await createAgentTaskState({ sourceImages: [source], now, storageKey: value.storageKey })
   const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [{ id: 'group-1', productId: 'product-1', sourceImageIds: [source.id], primaryImageId: source.id, status: 'grouped' }] }, now, { storageKey: value.storageKey })
-  const analyzed = transitionAgentTask(grouped, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [{ productId: 'product-1', sourceImages: [source], facts: [{ key: 'product_type', value: '发夹', source: 'image', confidence: 'high', evidenceRefs: ['source:source-1'], requiresUserConfirmation: false }], observedVisuals: [], uncertainties: [], forbiddenClaims: [], skuMetadata: [] }] }, now, { storageKey: value.storageKey })
+  // Mixed production may only reach the cloud when the user's own requirements authorize it.
+  const authorized = transitionAgentTask(grouped, { type: 'requirements-updated', requirements: { platform: 'taobao', audience: 'buyers', brandTone: 'clear', scenes: ['product page'], priceBand: 'mid', intendedUse: 'listing', restrictions: [], authorization, assumptions: [] } }, now, { storageKey: value.storageKey })
+  const analyzed = transitionAgentTask(authorized, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [{ productId: 'product-1', sourceImages: [source], facts: [{ key: 'product_type', value: '发夹', source: 'image', confidence: 'high', evidenceRefs: ['source:source-1'], requiresUserConfirmation: false }], observedVisuals: [], uncertainties: [], forbiddenClaims: [], skuMetadata: [] }] }, now, { storageKey: value.storageKey })
   const anchor = new FileAgentTaskStateAnchor({ directory: value.stateDirectory })
   const store = new FileAgentTaskStateStore({ directory: value.stateDirectory, storageKey: value.storageKey, anchor })
   await store.save(initial)
   await store.save(grouped)
+  await store.save(authorized)
   await store.save(analyzed)
   const workflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfyui/product-fidelity-v1.json', import.meta.url))
   const workflow = await loadComfyWorkflow(workflowPath)
@@ -201,6 +205,29 @@ test('mixed production records cloud success and exact asset route evidence', as
     assert.equal(execution.routes[0].cloudCalls, 1)
     assert.equal(execution.routes[0].assetHash, outcome.state.productionRun.assets[0].hash)
     assert.equal(readdirSync(value.outputDirectory).some((name) => name.startsWith('.agent-production-staging-')), false)
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('mixed settings never call the cloud without the user authorizing it', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    // The user said local-only in the requirements even though the execution settings ask
+    // for mixed: the requirements win and no cloud provider is even constructed.
+    seeded = await seedSampledTask(value, { authorization: { cloudProcessing: false, budgetCny: 0, privacyAcknowledged: true } })
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', cloudFails: false })
+    assert.equal(outcome.error, undefined)
+    assert.equal(outcome.cloudCalls, 0)
+    assert.equal(outcome.cloudConstructionCalls, 0, 'an unauthorized task must not construct a cloud provider')
+    assert.equal(outcome.state.productionRun.execution.mode, 'local')
+    assert.equal(outcome.state.productionRun.execution.primaryProvider, 'comfyui')
+    for (const route of outcome.state.productionRun.execution.routes) {
+      assert.deepEqual(route.attempts, ['comfyui'])
+      assert.equal(route.cloudCalls, 0)
+    }
   } finally {
     seeded?.anchor.close()
     rmSync(root, { recursive: true, force: true })

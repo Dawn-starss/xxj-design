@@ -1069,7 +1069,15 @@ export function createAgentHostTools(ctx, config = {}) {
       const productionProvider = createProductionProvider(stagingDirectory, executionSettings)
       let cloudProvider
       let cloudConstructionFailure = false
-      if (executionSettings?.mode === 'mixed') {
+      // The user's own authorization decides whether a cloud provider may be used at all:
+      // execution settings alone must not spend money the user did not allow.
+      const authorization = persisted.requirements?.authorization
+      const cloudAuthorized = authorization?.cloudProcessing === true && Number(authorization?.budgetCny) > 0
+      const cloudRequested = executionSettings?.mode === 'mixed'
+      if (cloudRequested && !cloudAuthorized) {
+        console.warn('[xxj-design] mixed mode requested but requirements authorize no cloud processing or budget; using the local ComfyUI only')
+      }
+      if (cloudRequested && cloudAuthorized) {
         try {
           cloudProvider = await guiService.createCloudProvider(join(stagingDirectory, 'assets'))
         } catch (error) {
@@ -1243,11 +1251,14 @@ export function createAgentHostTools(ctx, config = {}) {
           })
         }
       }
+      // Report the mode that actually ran: a cloud attempt that failed still counts as
+      // mixed, while an unauthorized setting degrades to local.
+      const cloudAttempted = routes.some((route) => route.attempts.includes('openai-compat'))
       return {
         assets,
         execution: {
-          mode: executionSettings?.mode || 'local',
-          primaryProvider: executionSettings?.selectedProvider || 'comfyui',
+          mode: cloudAttempted ? 'mixed' : 'local',
+          primaryProvider: cloudAttempted ? 'openai-compat' : 'comfyui',
           routes,
         },
       }

@@ -134,9 +134,20 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
     groups: [{ productId: 'product-1', sourceImageIds: ['source-a'], primaryImageId: 'source-a' }],
   }, {})
   assert.equal(grouped.phase, 'analysis')
-  const analyzed = await byName.get('analyze_agent_products').execute({
+  // The user authorizes cloud generation with a budget; without it the host stays local.
+  const withRequirements = await byName.get('update_agent_requirements').execute({
     taskId: grouped.taskId,
     expectedRevision: grouped.revision,
+    requirements: {
+      platform: 'taobao', audience: 'buyers', brandTone: 'clear', scenes: ['product page'],
+      priceBand: 'mid', intendedUse: 'listing', restrictions: [],
+      authorization: { cloudProcessing: true, budgetCny: 10, privacyAcknowledged: true }, assumptions: [],
+    },
+  }, {})
+  assert.equal(withRequirements.phase, 'analysis')
+  const analyzed = await byName.get('analyze_agent_products').execute({
+    taskId: withRequirements.taskId,
+    expectedRevision: withRequirements.revision,
   }, {})
   assert.equal(analyzed.phase, 'sku-confirmation')
   assert.equal(analyzed.nextAction, 'confirm-product-skus')
