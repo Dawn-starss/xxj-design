@@ -120,8 +120,10 @@ export function createAgentQuestionTools(options: AgentQuestionToolHostOptions) 
       // any offered choices must still be offered. Requiring byte-identical questions made the
       // tool unusable in a real session, because a reworded question is a normal reply.
       if (expectedQuestions !== undefined && !questionsMatchUnderstanding(parsed.questions, expectedQuestions)) {
+        // Name the ids and options the answer gate will accept, so one retry is enough.
         throw new Error('Blocking questions must cover the current product understanding: expected '
-          + expectedQuestions.map((question) => question.id).join(', '))
+          + expectedQuestions.map((question) => question.id
+            + (question.choices ? ' with choices ' + question.choices.join(' / ') : '')).join('; '))
       }
       const asked = askUserOnce(state, expectedQuestions ? [...expectedQuestions] : [...parsed.questions], options.now?.(), { storageKey: options.storageKey })
       await store.save(asked)
