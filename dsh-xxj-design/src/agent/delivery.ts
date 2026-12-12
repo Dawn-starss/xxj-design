@@ -28,6 +28,7 @@ import { skuMatrixSchema, validateSkuPlan, type SkuConflict, type SkuPlan } from
 import { buildSalesStrategy, type SalesCopyPlan, type SalesStrategy } from '../strategy/salesStrategy.ts'
 import { getSceneVariantForRole } from '../strategy/scenePlan.ts'
 import { planAssetMatrix, type AssetMatrixConfig } from '../strategy/assetMatrix.ts'
+import { resolveDetailModule } from '../strategy/detailModules.ts'
 import type { ModuleOutlineSlot } from '../strategy/modulePlanning.ts'
 import { assertPlatformImageFits, platformSize, type PlatformProfile } from '../strategy/platformProfile.ts'
 import { resolveStyle } from '../strategy/styles.ts'
@@ -35,6 +36,14 @@ import type { DirectionCandidate } from '../strategy/directionCandidates.ts'
 import { canonicalJson } from './stateSigning.ts'
 
 export const AGENT_DELIVERY_CONTRACT_VERSION = 1 as const
+
+/** Module used to render a platform-mandated asset role the slot matrix has no category for. */
+const MODULE_FOR_REQUIRED_ROLE: Readonly<Record<string, 'hero' | 'usage-scene' | 'spec-table' | 'product-detail'>> = {
+  'main-square': 'hero',
+  'detail-story': 'usage-scene',
+  'detail-facts': 'spec-table',
+  'selling-point': 'hero',
+}
 
 const nonEmptyString = z.string().min(1)
 const sha256Hex = z.string().regex(/^[a-f0-9]{64}$/)
@@ -256,8 +265,23 @@ function matrixPlan(input: {
   const confirmedKeys = [...new Set(input.strategy.factsUsed.map((fact) => fact.key))]
   const requiredFacts = confirmedKeys.length > 0 ? confirmedKeys : ['image.width', 'image.height']
   const mainSize = platformSize(input.platform, input.platform.mainRatios[0] ?? '1:1', 'high')
-  return matrix.slots.map((slot, index) => {
-    const kind: 'main' | 'detail' = slot.category === 'white-background' || slot.category === 'selling-point' ? 'main' : 'detail'
+  // The matrix has no slot category for every platform-mandated role (a listing needs a
+  // main-square image whatever the slot counts are). Without this a matrix plan could never
+  // reach publish-ready, because the preflight checks the profile's required roles.
+  const covered = new Set(matrix.slots.map((slot) => slot.assetRole))
+  const extraRoles = input.profile.publishSchema.requiredAssetRoles.filter((role) => !covered.has(role))
+  const extraSlots = extraRoles.length === 0 ? [] : extraRoles.map((role, offset) => ({
+    index: matrix.slots.length + offset + 1,
+    category: 'other' as const,
+    moduleId: MODULE_FOR_REQUIRED_ROLE[role] ?? 'hero' as const,
+    assetRole: role,
+    sourceImageId: matrix.slots[0]?.sourceImageId ?? '',
+    layoutId: resolveDetailModule(MODULE_FOR_REQUIRED_ROLE[role] ?? 'hero').defaultLayoutId,
+    rationale: '平台必需素材角色：' + role,
+  }))
+  const planned = [...matrix.slots, ...extraSlots].map((slot, index) => ({ ...slot, index: index + 1 }))
+  return planned.map((slot, index) => {
+    const kind: 'main' | 'detail' = slot.category === 'white-background' || slot.category === 'selling-point' ? 'main' : slot.assetRole === 'main-square' || slot.assetRole === 'main-portrait' || slot.assetRole === 'selling-point' ? 'main' : 'detail'
     const whiteEdge = input.platform.whiteBackgroundSize ?? 800
     const width = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.width : 1440
     const height = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.height : 1920
@@ -301,7 +325,10 @@ function baseChecks(input: {
     ? { code: 'title.selected', status: 'passed', message: '标题候选已明确选择', field: 'title' }
     : { code: 'title.selected', status: 'needs-human', message: '标题候选已生成，但发布前仍需人工选择', field: 'title' })
   const confirmed = new Map(input.attributes.filter((item) => item.status === 'confirmed').map((item) => [item.key, item.confirmedValue ?? item.value]))
-  for (const definition of input.profile.publishSchema.importantAttributes.filter((item) => item.required)) {
+  // The publish preflight requires every non-deprecated important attribute, so the signed
+  // checklist must ask for the same set: a plan signed without one can never become
+  // publish-ready, and the signed plan cannot be corrected afterwards.
+  for (const definition of input.profile.publishSchema.importantAttributes.filter((item) => !item.deprecated)) {
     const value = confirmed.get(definition.key)
     checks.push(value !== undefined
       ? { code: 'attribute.' + definition.key, status: 'passed', message: definition.label + '已确认', field: definition.key }

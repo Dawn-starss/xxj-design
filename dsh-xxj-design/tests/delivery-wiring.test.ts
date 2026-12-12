@@ -74,11 +74,13 @@ test('the asset matrix plans delivery slots when counts and platform are supplie
     seed: 3,
   }))
   const items = delivery.products[0]!.imagePlan.items
-  assert.equal(items.length, 3)
-  assert.deepEqual(items.map((item) => item.role), ['white-background', 'detail-story', 'detail-facts'])
-  assert.deepEqual(items.map((item) => item.kind), ['main', 'detail', 'detail'])
-  assert.deepEqual(items.map((item) => item.moduleId), ['hero', 'usage-scene', 'product-detail'])
-  assert.deepEqual(items.map((item) => item.layoutId), ['hero-centered', 'scene-full-bleed', 'detail-callout'])
+  // white-background and detail-story come from the matrix; main-square is appended because
+  // the category profile requires it and no matrix slot category produces it.
+  assert.equal(items.length, 4)
+  assert.deepEqual(items.map((item) => item.role), ['white-background', 'detail-story', 'detail-facts', 'main-square'])
+  assert.deepEqual(items.map((item) => item.kind), ['main', 'detail', 'detail', 'main'])
+  assert.deepEqual(items.map((item) => item.moduleId), ['hero', 'usage-scene', 'product-detail', 'hero'])
+  assert.deepEqual(items.map((item) => item.layoutId), ['hero-centered', 'scene-full-bleed', 'detail-callout', 'hero-centered'])
   assert.equal(items[0]!.width, 800)
   assert.equal(items[0]!.height, 800)
   assert.equal(items[0]!.sceneVariant, undefined, 'white background must never carry a scene variant')
@@ -137,11 +139,12 @@ test('an AI module outline controls slot order, modules and layouts in the matri
   }))
   const items = delivery.products[0]!.imagePlan.items
   // The AI may only pick the module; a white-background slot stays a white-background
-  // asset so the platform compliance image is not replaced by a generated scene.
-  assert.deepEqual(items.map((item) => item.role), ['white-background', 'detail-story', 'detail-facts', 'detail-facts'])
-  assert.deepEqual(items.map((item) => item.moduleId), ['hero', 'usage-scene', 'spec-table', 'product-detail'])
-  assert.deepEqual(items.map((item) => item.layoutId), ['hero-centered', 'scene-full-bleed', 'spec-table-two-column', 'detail-callout'])
-  assert.deepEqual(items.map((item) => item.salesTask), ['白底合规主图', '日常佩戴场景', '参数核对', '细节放大'])
+  // asset so the platform compliance image is not replaced by a generated scene. The
+  // platform-required main-square is appended because no matrix category produces it.
+  assert.deepEqual(items.map((item) => item.role), ['white-background', 'detail-story', 'detail-facts', 'detail-facts', 'main-square'])
+  assert.deepEqual(items.map((item) => item.moduleId), ['hero', 'usage-scene', 'spec-table', 'product-detail', 'hero'])
+  assert.deepEqual(items.map((item) => item.layoutId), ['hero-centered', 'scene-full-bleed', 'spec-table-two-column', 'detail-callout', 'hero-centered'])
+  assert.deepEqual(items.map((item) => item.salesTask), ['白底合规主图', '日常佩戴场景', '参数核对', '细节放大', '平台必需素材角色：main-square'])
 })
 
 test('the selected direction reaches the prompt and changes the prompt input hash', async () => {

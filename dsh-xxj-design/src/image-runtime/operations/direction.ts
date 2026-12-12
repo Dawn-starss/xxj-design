@@ -531,7 +531,10 @@ export async function scoreDirectionSampleRpc(input: DirectionSampleRpcInput): P
   }
   const issues: string[] = []
   if (scores.productFidelity < 80) issues.push('Product fidelity is below 80')
+  // Realism is reported once, with its explanation, by the check below; the generic loop
+  // would otherwise repeat the same threshold as a bare "realism is below 70" line.
   for (const [dimension, score] of Object.entries(scores)) {
+    if (dimension === 'realism') continue
     if (score < 70) issues.push(dimension + ' is below 70')
   }
   if (scores.realism !== undefined && scores.realism < 70) {

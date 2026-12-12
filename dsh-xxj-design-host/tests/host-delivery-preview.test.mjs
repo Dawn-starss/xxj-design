@@ -181,7 +181,11 @@ test('delivery planning keeps the candidates a preview showed across the user qu
     products: [{
       productId: 'product-1',
       selectedTitleCandidateId: shownTitle.id,
-      attributeDecisions: [{ key: 'material', status: 'confirmed', value: '合金' }, { key: 'color', status: 'confirmed', value: '黑色' }],
+      // Every attribute the preview left open has to be answered: the publish preflight
+      // checks all important attributes, not only the required ones.
+      attributeDecisions: product.attributes
+        .filter((attribute) => attribute.status !== 'confirmed')
+        .map((attribute) => ({ key: attribute.key, status: 'confirmed', value: '用户确认的' + attribute.label })),
       logistics: { dispatchTime: '48小时内', dispatchLocation: '杭州', deliveryMethod: '快递' },
     }],
   }, exec)

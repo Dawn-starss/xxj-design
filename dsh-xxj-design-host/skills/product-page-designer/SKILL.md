@@ -52,7 +52,7 @@ description: 在 DSH 中根据商品图、用户需求和已确认事实自主�
 6. **探索方向**：对每个商品调用 `sample_agent_directions`，生成三方向真实本机样张并自动选优。返回的 `selectedDirection.status` 为 `blocked` 表示三个样张都没过阈值：此时生产被阻断且无法重采，如实告知用户只能新建任务，不要重复调用，也不要声称已选定方向。固定方向卡只能作为保守起点，不能替代 AI 判断。
 7. **制定交付计划（两步）**：根据销售任务决定素材角色、数量、尺寸、信息优先级和叙事顺序，不机械套用固定张数；用户或 AI 已确定主图/详情图构成时传 `assetMatrix`（白底/卖点/场景/其他槽位数）与 `platform`，由矩阵分配模块与版式；未指定时省略 `assetMatrix`。交付计划签署后不可修改，所以分三步：
    1. 先调用 `plan_agent_delivery` 并传 `preview:true`。它不签署，返回每个商品的 `titleCandidates`、`sellingPointCandidates`、`attributes`、`requiredLogisticsFields` 和 `unresolvedChecks`。
-   2. 把需要用户决定的项用 `ask_agent_user_once` 一次问完：选哪个标题、`required` 为 true 的属性值、必填物流字段。可以合并成少量问题，不要替用户回答。
+   2. 把预览里**所有还没确认的属性**、必填物流字段和标题一起用 `ask_agent_user_once` 一次问完：`attributes` 里 `status` 不是 `confirmed` 的每一项都要问（不论 `required` 是 true 还是 false——发布预检要求全部重要属性，漏一项这份计划就再也到不了 publish-ready）。可以合并成少量问题，不要替用户回答。
    3. `submit_agent_user_answers` 之后，不带 `preview` 再调用一次 `plan_agent_delivery`，在同一次调用里为每个商品传入 `selectedTitleCandidateId`（取预览返回的候选 id）、`attributeDecisions: [{key, status:"confirmed", value}]` 和 `logistics: {dispatchTime, dispatchLocation, deliveryMethod, …}`，值必须来自用户答案。
 
    仍有待人工决定的检查项时工具会拒绝签署。不要传 `acceptUnresolvedChecks:true`，除非用户明确接受拿不到完整交付包。

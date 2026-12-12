@@ -58,7 +58,7 @@ export interface AgentDeliveryPreviewProduct {
   readonly productId: string
   readonly titleCandidates: ReadonlyArray<{ readonly id: string; readonly kind: string; readonly text: string; readonly characterCount: number }>
   readonly sellingPointCandidates: ReadonlyArray<{ readonly id: string; readonly kind: string; readonly headline: string; readonly body: string }>
-  /** Every attribute of the category with the state the plan would freeze; `confirmed` passes its check, `missing` means nothing was found for it. */
+  /** Every attribute of the category with the state the plan would freeze; `confirmed` passes its check, `missing` means nothing was found for it. `allowedValues`, when present, is the only accepted set. */
   readonly attributes: ReadonlyArray<{
     readonly key: string
     readonly label: string
@@ -66,6 +66,7 @@ export interface AgentDeliveryPreviewProduct {
     readonly status: string
     readonly value: string
     readonly confirmedValue?: string | undefined
+    readonly allowedValues?: readonly string[] | undefined
   }>
   /** Logistics fields the category requires before the plan can be publish-ready. */
   readonly requiredLogisticsFields: readonly string[]
@@ -152,7 +153,8 @@ function previewProduct(product: AgentDeliveryProduct, profile: CategoryProfile)
     // a required attribute without a candidate is exactly the one a person has to supply.
     attributes: profile.publishSchema.importantAttributes.filter((definition) => !definition.deprecated).map((definition) => {
       const attribute = byKey.get(definition.key)
-      if (!attribute) return { key: definition.key, label: definition.label, required: definition.required, status: 'missing', value: '' }
+      const allowed = definition.allowedValues ? { allowedValues: [...definition.allowedValues] } : {}
+      if (!attribute) return { key: definition.key, label: definition.label, required: definition.required, status: 'missing', value: '', ...allowed }
       return {
         key: attribute.key,
         label: definition.label,
@@ -160,6 +162,7 @@ function previewProduct(product: AgentDeliveryProduct, profile: CategoryProfile)
         status: attribute.status,
         value: attribute.value,
         ...(attribute.confirmedValue !== undefined ? { confirmedValue: attribute.confirmedValue } : {}),
+        ...allowed,
       }
     }),
     requiredLogisticsFields: [...profile.publishSchema.requiredLogisticsFields],

@@ -85,6 +85,9 @@ test('a delivery preview lists what a person must decide and signs only once tho
   assert.ok(Array.isArray(product.sellingPointCandidates))
   const unresolved = product.unresolvedChecks.map((check) => check.code)
   assert.ok(unresolved.includes('title.selected'), 'an unselected title is a decision a person still owes')
+  // audience is not marked required in the profile, but the publish preflight checks every
+  // important attribute: leaving it open would freeze a plan that can never be publish-ready.
+  assert.ok(unresolved.includes('attribute.audience'), 'a non-required important attribute still has to be settled before signing')
   assert.ok(unresolved.every((code) => !code.startsWith('asset.role.')), 'asset roles settle after production, not before signing')
   assert.equal((await store.load(taskId)).delivery, undefined, 'a preview must not sign anything')
 
@@ -100,8 +103,10 @@ test('a delivery preview lists what a person must decide and signs only once tho
   )
   assert.equal((await store.load(taskId)).delivery, undefined, 'a refused plan must not be signed')
 
+  // Every attribute the preview lists has to be settled: the publish preflight checks all
+  // important attributes, so a plan signed with one still open can never become publish-ready.
   const decisions = product.attributes
-    .filter((attribute) => attribute.required && attribute.status !== 'confirmed')
+    .filter((attribute) => attribute.status !== 'confirmed')
     .map((attribute) => ({ key: attribute.key, status: 'confirmed' as const, value: '用户确认的' + attribute.label }))
   const logistics = Object.fromEntries(product.requiredLogisticsFields.map((field) => [field, '用户确认的' + field]))
   await assert.rejects(
