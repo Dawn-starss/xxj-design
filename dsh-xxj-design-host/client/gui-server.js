@@ -79,6 +79,9 @@ export async function registerAgentGui(ctx, config = {}, dependencies = {}) {
   const service = dependencies.service || createAgentGuiService({
     settingsPath: resolve(config.stateDirectory || '.', 'gui-settings.json'),
     workflowPath: config.workflowPath,
+    cloudCostPerImageCny: config.cloudCostPerImageCny,
+    cloudDownloadHosts: config.cloudDownloadHosts,
+    cloudMaxDownloadBytes: config.cloudMaxDownloadBytes,
     fetchImpl: dependencies.fetchImpl,
     readSecret,
     setSecret: typeof credentials?.set === 'function' ? async (ref, value) => { await credentials.set(ref, value) } : undefined,

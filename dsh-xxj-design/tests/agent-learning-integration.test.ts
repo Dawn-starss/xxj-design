@@ -709,6 +709,33 @@ test('recovery closes a committed-state-without-outbox crash, retries pending an
   assert.equal(fixture.learningStore.getLearningSummary().preferences, 0)
 })
 
+test('recovery supersedes an unapplied sample event after signed direction evidence advances', async (t) => {
+  const fixture = await createAnalyzedFixture('superseded-sample-recovery')
+  t.after(() => closeStore(fixture.learningStore))
+  await sampleDirections(fixture)
+  const current = await fixture.stateStore.load(fixture.analyzed.taskId)
+  const currentEvent = deriveAgentLearningEvents(current).find((event) => event.eventType === 'direction-samples-reviewed')!
+  const oldSampleSetId = 'direction_samples_superseded_fixture'
+  const oldEvent = {
+    ...currentEvent,
+    id: sha256(stableJson([current.taskId, 'direction-samples-reviewed', oldSampleSetId])),
+    sourceStateHash: sha256('old-direction-sample-state'),
+    payload: {
+      ...currentEvent.payload,
+      evidence: { ...currentEvent.payload.evidence, sampleSetId: oldSampleSetId },
+    },
+  }
+  fixture.learningStore.prepareAgentLearningEvent(oldEvent)
+
+  const recovered = recoverAgentLearningProjection(fixture.learningStore, current, now, storageKey)
+  assert.ok(recovered >= 1, 'recovery must supersede the old pending sample event')
+  const oldRecord = fixture.learningStore.getAgentLearningEvent(oldEvent.id)
+  assert.equal(oldRecord?.status, 'superseded')
+  assert.equal(oldRecord?.supersededBy, currentEvent.id)
+  assert.equal(fixture.learningStore.getAgentLearningEvent(currentEvent.id)?.status, 'applied')
+  assert.equal(fixture.learningStore.listAgentLearningEvents(current.taskId).some((event) => event.id === oldEvent.id), true, 'superseded evidence remains auditable')
+})
+
 test('learning context fails closed when a strong direction source payload was tampered with', async (t) => {
   const fixture = await createAnalyzedFixture('context-payload-tamper')
   t.after(() => closeStore(fixture.learningStore))

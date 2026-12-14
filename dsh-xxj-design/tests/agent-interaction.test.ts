@@ -318,7 +318,7 @@ async function failedReviewState(prefix: string, dir: string, status: 'failed' |
   state = transitionAgentTask(state, { type: 'production-started' }, now, { storageKey })
   const productionRun = await runAgentProduction(state, async () => assetsForDelivery(state, dir))
   state = transitionAgentTask(state, { type: 'production-completed', productionRun }, now, { storageKey })
-  state = transitionAgentTask(state, { type: 'review-completed', status, reason: status === 'failed' ? 'revise assets' : 'human review required' }, now, { storageKey })
+  state = transitionAgentTask(state, { type: 'review-completed', status, assetReports: passedAssetReportsForTest(state, now).map((report) => ({ ...report, status })), reason: status === 'failed' ? 'revise assets' : 'human review required' }, now, { storageKey })
   return { state, storageKey, candidates }
 }
 
@@ -544,7 +544,7 @@ test('review-failed production restart archives immutable attempts and supports 
   const secondRun = await runAgentProduction(state, async () => assetsForDelivery(state, dir))
   assert.equal(secondRun.attempt, 2)
   state = transitionAgentTask(state, { type: 'production-completed', productionRun: secondRun }, now, { storageKey })
-  state = transitionAgentTask(state, { type: 'review-completed', status: 'failed', reason: 'revise again' }, now, { storageKey })
+  state = transitionAgentTask(state, { type: 'review-completed', status: 'failed', assetReports: passedAssetReportsForTest(state, now).map((report) => ({ ...report, status: 'failed' as const })), reason: 'revise again' }, now, { storageKey })
   state = transitionAgentTask(state, { type: 'production-restarted' }, now, { storageKey })
   assert.equal(state.productionAttempt, 3)
   assert.throws(() => transitionAgentTask(state, { type: 'production-completed', productionRun: secondRun }, now, { storageKey }), /attempt does not match/)
@@ -656,7 +656,7 @@ test('forged parsed states and incomplete review evidence cannot bypass trusted 
   assert.throws(() => transitionAgentTask(state, { type: 'production-completed', productionRun: { taskId: state.taskId, productIds: ['product-1'], directions: { 'product-1': candidates[0]!.id }, assets: arbitraryAssets } as never }, now, { storageKey }), /verified agent production run/)
   const productionRun = await runAgentProduction(state, async () => assetsForDelivery(state, dir))
   state = transitionAgentTask(state, { type: 'production-completed', productionRun }, now, { storageKey })
-  state = transitionAgentTask(state, { type: 'review-completed', status: 'passed' }, now, { storageKey })
+  state = transitionAgentTask(state, { type: 'review-completed', status: 'passed', assetReports: passedAssetReportsForTest(state, now) }, now, { storageKey })
   const parsed = agentTaskStateSchema.parse(JSON.parse(JSON.stringify(state)))
   assert.throws(() => transitionAgentTask(parsed as never, { type: 'package-created', manifest: {} as never, learningReceipt: testLearningReceipt() }, now, { storageKey }), /trusted API/)
   await assert.rejects(() => buildAgentPackageManifest(parsed as never, 'C:/out/package.zip', now), /trusted API/)
@@ -1469,7 +1469,7 @@ test('file state store rejects a signed alternate-branch intent that does not ex
   assert.equal(existsSync(join(dir, initial.taskId + '.intent.json')), true)
 })
 
-test('file state store quarantines an intent with a tampered signature', async (t) => {
+test('file state store preserves an intent with a tampered signature for the correct storage key', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-agent-state-intent-signature-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const storageKey = 'test-storage-key-with-at-least-32-chars'
@@ -1490,10 +1490,11 @@ test('file state store quarantines an intent with a tampered signature', async (
     serializedState: serialized,
   }
   const tampered = { ...unsignedIntent, baseRevision: 1, signature: signCanonicalPayload(unsignedIntent, storageKey) }
-  writeFileSync(join(dir, initial.taskId + '.intent.json'), JSON.stringify(tampered))
-  assert.equal((await store.load(initial.taskId)).revision, 0)
-  assert.equal(existsSync(join(dir, initial.taskId + '.intent.json')), false)
-  assert.equal(readdirSync(dir).some((name) => name.includes('.intent.json.corrupt.')), true)
+  const intent = join(dir, initial.taskId + '.intent.json')
+  writeFileSync(intent, JSON.stringify(tampered))
+  await assert.rejects(() => store.load(initial.taskId), /signature is invalid/)
+  assert.equal(existsSync(intent), true)
+  assert.equal(readdirSync(dir).some((name) => name.includes('.intent.json.corrupt.')), false)
 })
 
 test('file state store quarantines corrupt embedded state only when persisted state is consistent', async (t) => {

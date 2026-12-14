@@ -85,7 +85,7 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
     getExecutionSettings: async () => executionSettings,
     createCloudProvider: async (outputDirectory) => ({
       id: 'openai-compat',
-      capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: false, costPerImage: 1 },
+      capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: false, costPerImage: 1, costPerImageCny: 1 },
       healthcheck: async () => ({ ok: true }),
       generate: async (request) => {
         const spec = request.assetSpec

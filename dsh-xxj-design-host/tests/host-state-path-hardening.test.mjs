@@ -1172,6 +1172,7 @@ test('host publishAssets preserves a pending receipt from a different attempt', 
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
     definitions.taskStore.load = async () => ({
+      taskId: fixture.taskId,
       phase: 'production',
       revision: fixture.initial.revision,
       productionRun: { attempt: 3 },

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -126,7 +126,7 @@ async function fixture(t, options = {}) {
   assert.deepEqual(byName.get('analyze_agent_products').parameters.properties.candidate.required, ['observations', 'facts', 'grouping', 'conflicts', 'questions'])
   const call = (name, args, context = {}) => byName.get(name).execute(args, { agent, ...context })
   assert.equal(typeof definitions.taskStore.load, 'function')
-  return { bytes, hash, attachment, attachmentPath, counters, forbiddenCalls, asked, byName, call, taskStore: definitions.taskStore }
+  return { agent, stateDirectory, bytes, hash, attachment, attachmentPath, counters, forbiddenCalls, asked, byName, call, taskStore: definitions.taskStore }
 }
 
 async function prepareTask(f, candidateOptions = {}) {
@@ -191,7 +191,7 @@ test('native attachment intake records the real source hash and renders original
 
   const sourceTool = f.byName.get('get_agent_source_images')
   const args = { taskId, expectedRevision: revision }
-  const value = await sourceTool.execute(args, {})
+  const value = await sourceTool.execute(args, { agent: f.agent })
   const rendered = sourceTool.output.render(args, value)
   assert.equal(value.phase, 'analysis')
   assert.equal(value.nextAction, 'analyze-product-groups')
@@ -216,6 +216,70 @@ test('native attachment intake records the real source hash and renders original
   assert.equal(f.counters.imageHostPath, 2)
   assert.equal(JSON.stringify(rendered).includes(f.attachmentPath), false)
   assertNoLegacyImageCalls(f)
+})
+
+test('native intake rejects mixed local paths and attachments before import or task creation', async (t) => {
+  const f = await fixture(t)
+  const stateBefore = await readdir(f.stateDirectory)
+  await assert.rejects(
+    f.call('intake_agent_images', {
+      images: [
+        { id: 'source-image', attachmentId: f.attachment.attachmentId },
+        { id: 'local-image', path: f.attachmentPath },
+      ],
+    }),
+    (error) => error?.code === 'UNSUPPORTED' && /mixing local paths and native attachments/.test(error.message),
+  )
+  assert.equal(f.counters.deriveMessages, 0, 'mixed input must be rejected before reading session attachments')
+  assert.equal(f.counters.imageHostPath, 0, 'mixed input must be rejected before resolving any attachment path')
+  assert.deepEqual(await readdir(f.stateDirectory), stateBefore, 'mixed input must not create a task or provenance directory')
+})
+
+test('existing task intake retry restores missing native provenance and keeps original source accessible', async (t) => {
+  const f = await fixture(t)
+  const input = { images: [{ id: 'source-image', attachmentId: f.attachment.attachmentId }] }
+  const created = await f.call('intake_agent_images', input)
+  assert.equal(created.status, 'created')
+  const provenanceDirectory = join(f.stateDirectory, 'session-source-provenance')
+  const taskProofFiles = (await readdir(provenanceDirectory)).filter((name) => name.startsWith(created.taskId + '-'))
+  assert.equal(taskProofFiles.length, 1)
+  await unlink(join(provenanceDirectory, taskProofFiles[0]))
+
+  const recovered = await f.call('intake_agent_images', input)
+  assert.equal(recovered.status, 'exists')
+  assert.equal(recovered.taskId, created.taskId)
+  const restoredProofs = (await readdir(provenanceDirectory)).filter((name) => name.startsWith(recovered.taskId + '-'))
+  assert.equal(restoredProofs.length, 1)
+
+  const sourceTool = f.byName.get('get_agent_source_images')
+  const value = await sourceTool.execute({ taskId: recovered.taskId, expectedRevision: recovered.revision }, { agent: f.agent })
+  assert.equal(value.images.length, 1)
+  assert.equal(value.images[0].id, 'source-image')
+})
+
+test('native intake retry completes provenance after a post-creation proof-write failure', async (t) => {
+  const f = await fixture(t)
+  const input = { images: [{ id: 'source-image', attachmentId: f.attachment.attachmentId }] }
+  const taskHash = sha256(Buffer.from(JSON.stringify([{ id: 'source-image', hash: f.hash }])))
+  const taskId = 'agent_task_' + taskHash.slice(0, 24)
+  const provenanceDirectory = join(f.stateDirectory, 'session-source-provenance')
+  await mkdir(provenanceDirectory, { recursive: true })
+  const blockerPath = join(provenanceDirectory, taskId + '-blocked.json')
+  await writeFile(blockerPath, '{invalid provenance')
+  await assert.rejects(f.call('intake_agent_images', input))
+  assert.equal(f.counters.deriveMessages, 1, 'first attempt must import and commit the task before proof persistence fails')
+  assert.equal((await f.taskStore.load(taskId)).taskId, taskId, 'the task state must remain committed for retry')
+
+  await unlink(blockerPath)
+  const recovered = await f.call('intake_agent_images', input)
+  assert.equal(recovered.status, 'exists')
+  assert.equal(f.counters.deriveMessages, 2)
+  const proofs = (await readdir(provenanceDirectory)).filter((name) => name.startsWith(taskId + '-'))
+  assert.equal(proofs.length, 1)
+  const sourceTool = f.byName.get('get_agent_source_images')
+  const value = await sourceTool.execute({ taskId: recovered.taskId, expectedRevision: recovered.revision }, { agent: f.agent })
+  assert.equal(value.images.length, 1)
+  assert.equal(value.images[0].id, 'source-image')
 })
 
 test('Host forwards forged candidate trusted fields to strict core parsing and rejects each without mutation', async (t) => {

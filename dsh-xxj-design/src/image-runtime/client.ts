@@ -51,6 +51,7 @@ export class ImageRuntimeError extends Error {
 
 interface PendingRequest {
   request: ImageRuntimeRequest
+  state: ChildProcess
   resolve: (value: JsonValue) => void
   reject: (error: unknown) => void
   timer?: NodeJS.Timeout
@@ -64,6 +65,11 @@ interface ChildProcess {
   startupTimer?: NodeJS.Timeout
   stopping: boolean
   buffer: string
+}
+
+interface ImageRuntimeClientDependencies {
+  spawnChild?: typeof spawn
+  installRuntime?: typeof installImageRuntime
 }
 
 const MODULE_DIRECTORY = dirname(fileURLToPath(import.meta.url))
@@ -112,9 +118,15 @@ export class ImageRuntimeClient {
   private respawns = 0
   private disposed = false
   private readyVersion?: string
+  private startupController: AbortController | undefined
+  private disposePromise?: Promise<void>
+  private readonly spawnChild: typeof spawn
+  private readonly installRuntime: typeof installImageRuntime
 
-  constructor(options: ImageRuntimeClientOptions = {}) {
+  constructor(options: ImageRuntimeClientOptions = {}, dependencies: ImageRuntimeClientDependencies = {}) {
     this.runtimeRoot = runtimeRootFromOptions(options)
+    this.spawnChild = dependencies.spawnChild ?? spawn
+    this.installRuntime = dependencies.installRuntime ?? installImageRuntime
     this.options = {
       requestTimeoutMs: options.requestTimeoutMs ?? 60_000,
       startupTimeoutMs: options.startupTimeoutMs ?? 30_000,
@@ -194,6 +206,7 @@ export class ImageRuntimeClient {
         const result = await new Promise<T>((resolvePromise, reject) => {
           const pending: PendingRequest = {
             request: { protocolVersion: IMAGE_RUNTIME_PROTOCOL_VERSION, requestId: id, method, params },
+            state: child,
             resolve: (value) => resolvePromise(value as T),
             reject,
           }
@@ -202,7 +215,7 @@ export class ImageRuntimeClient {
             this.clearPending(pending)
             reject(new ImageRuntimeError('timeout', 'Image runtime request timed out after ' + timeoutMs + 'ms', { retryable: false, requestId: id }))
             // A timed-out native operation may still be running; never reuse it.
-            void this.killChild('SIGKILL')
+            void this.killChild('SIGKILL', child)
           }, Math.max(1, deadlineAt - Date.now()))
           if (signal) {
             pending.abort = signal
@@ -212,7 +225,7 @@ export class ImageRuntimeClient {
               reject(this.abortError(signal, timedOut, id))
               // The child cannot be interrupted safely mid-native-call, so hard
               // terminate it and let the next serialized request respawn.
-              void this.killChild('SIGKILL')
+              void this.killChild('SIGKILL', child)
             }
             signal.addEventListener('abort', pending.onAbort, { once: true })
             if (signal.aborted) pending.onAbort()
@@ -257,8 +270,14 @@ export class ImageRuntimeClient {
     if (this.disposed) throw new ImageRuntimeError('disposed', 'Image runtime client has been disposed')
     if (this.process && !this.process.stopping) return this.process
     if (!this.startup) {
-      const startup = this.startChild(signal, timeoutMs).finally(() => {
-        if (this.startup === startup) this.startup = undefined
+      const controller = new AbortController()
+      const startupSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
+      this.startupController = controller
+      const startup = this.startChild(startupSignal, timeoutMs).finally(() => {
+        if (this.startup === startup) {
+          this.startup = undefined
+          this.startupController = undefined
+        }
       })
       this.startup = startup
     }
@@ -281,15 +300,17 @@ export class ImageRuntimeClient {
 
   private async startChild(signal?: AbortSignal, timeoutMs = this.options.startupTimeoutMs): Promise<ImageRuntimeReady> {
     if (this.options.autoInstall) {
-      await installImageRuntime({
+      await this.installRuntime({
         runtimeRoot: this.runtimeRoot,
         packageManager: this.options.packageManager,
         installTimeoutMs: this.options.installTimeoutMs,
         ...(signal ?? this.options.signal ? { signal: signal ?? this.options.signal } : {}),
       })
     }
+    if (this.disposed) throw new ImageRuntimeError('disposed', 'Image runtime client has been disposed')
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new ImageRuntimeError('aborted', 'Image runtime startup was aborted')
     const { entry, args } = resolveImageRuntimeChildEntry()
-    const child = spawn(this.options.electronPath ?? process.execPath, [...args, entry], {
+    const child = this.spawnChild(this.options.electronPath ?? process.execPath, [...args, entry], {
       env: {
         ...process.env,
         ELECTRON_RUN_AS_NODE: '1',
@@ -304,15 +325,21 @@ export class ImageRuntimeClient {
     state.ready = new Promise<ImageRuntimeReady>((resolveReady, rejectReady) => {
       state.startupTimer = setTimeout(() => {
         rejectReady(new ImageRuntimeError('startup_failed', 'Image runtime startup timed out: ' + stderr.trim(), { retryable: true }))
-        void this.killChild('SIGKILL')
+        void this.killChild('SIGKILL', state)
       }, Math.min(this.options.startupTimeoutMs, Math.max(1, timeoutMs)))
       state.startupTimer.unref()
+      const abortStartup = (): void => { child.kill('SIGKILL') }
+      const clearStartupAbort = (): void => signal?.removeEventListener('abort', abortStartup)
+      signal?.addEventListener('abort', abortStartup, { once: true })
+      if (signal?.aborted) abortStartup()
       child.once('error', (error) => {
+        clearStartupAbort()
         state.stopping = true
         if (state.startupTimer) clearTimeout(state.startupTimer)
         rejectReady(new ImageRuntimeError('startup_failed', 'Unable to start image runtime: ' + error.message, { cause: error }))
       })
       child.once('exit', (code, signal) => {
+        clearStartupAbort()
         state.stopping = true
         if (state.startupTimer) clearTimeout(state.startupTimer)
         rejectReady(new ImageRuntimeError('startup_failed', 'Image runtime exited before ready (' + (signal ?? code) + '): ' + stderr.trim(), { retryable: true }))
@@ -321,7 +348,7 @@ export class ImageRuntimeClient {
         state.buffer += chunk.toString('utf8')
         if (Buffer.byteLength(state.buffer, 'utf8') > IMAGE_RUNTIME_MAX_MESSAGE_BYTES) {
           rejectReady(new ImageRuntimeError('invalid_response', 'Image runtime response exceeds the 64 MiB message limit'))
-          void this.killChild('SIGKILL')
+          void this.killChild('SIGKILL', state)
           return
         }
         let newline: number
@@ -343,14 +370,15 @@ export class ImageRuntimeClient {
             if (ready.protocolVersion !== IMAGE_RUNTIME_PROTOCOL_VERSION || ready.sharpVersion !== IMAGE_RUNTIME_SHARP_VERSION) {
               if (state.startupTimer) clearTimeout(state.startupTimer)
               rejectReady(new ImageRuntimeError('startup_failed', 'Image runtime version handshake failed'))
-              void this.killChild('SIGKILL')
+              void this.killChild('SIGKILL', state)
               return
             }
             if (state.startupTimer) clearTimeout(state.startupTimer)
+            clearStartupAbort()
             this.readyVersion = ready.sharpVersion
             resolveReady(ready)
           } else {
-            this.handleResponse(message as ImageRuntimeResponse)
+            this.handleResponse(state, message as ImageRuntimeResponse)
           }
         }
       })
@@ -361,6 +389,7 @@ export class ImageRuntimeClient {
       if (this.process === state) delete this.process
       const error = new ImageRuntimeError('runtime_unavailable', 'Image runtime child exited unexpectedly: ' + stderr.trim(), { retryable: true })
       for (const pending of [...this.pending.values()]) {
+        if (pending.state !== state) continue
         this.clearPending(pending)
         pending.reject(error)
       }
@@ -368,10 +397,10 @@ export class ImageRuntimeClient {
     return await state.ready
   }
 
-  private handleResponse(message: ImageRuntimeResponse): void {
+  private handleResponse(state: ChildProcess, message: ImageRuntimeResponse): void {
     if (message.protocolVersion !== IMAGE_RUNTIME_PROTOCOL_VERSION || typeof message.requestId !== 'string') return
     const pending = this.pending.get(message.requestId)
-    if (!pending) return
+    if (!pending || pending.state !== state) return
     this.clearPending(pending)
     if (message.type === 'result') pending.resolve(message.result)
     else {
@@ -399,11 +428,10 @@ export class ImageRuntimeClient {
     this.idleTimer.unref()
   }
 
-  private async killChild(signal: NodeJS.Signals): Promise<void> {
-    const state = this.process
-    if (!state || state.stopping) return
-    state.stopping = true
-    state.child.kill(signal)
+  private async killChild(signal: NodeJS.Signals, target: ChildProcess | undefined = this.process): Promise<void> {
+    if (!target || target.stopping) return
+    target.stopping = true
+    target.child.kill(signal)
   }
 
   private async stopChild(): Promise<void> {
@@ -431,17 +459,24 @@ export class ImageRuntimeClient {
   }
 
   /** Hard-stops the child immediately and rejects queued/in-flight work. */
-  async dispose(): Promise<void> {
-    if (this.disposed) return
+  dispose(): Promise<void> {
+    if (this.disposePromise) return this.disposePromise
     this.disposed = true
+    this.disposePromise = this.disposeClient()
+    return this.disposePromise
+  }
+
+  private async disposeClient(): Promise<void> {
     if (this.idleTimer) clearTimeout(this.idleTimer)
+    this.startupController?.abort(new ImageRuntimeError('disposed', 'Image runtime client has been disposed'))
     const pending = [...this.pending.values()]
     for (const item of pending) {
       this.clearPending(item)
       item.reject(new ImageRuntimeError('disposed', 'Image runtime client has been disposed'))
     }
+    await this.startup?.catch(() => undefined)
     const state = this.process
-    if (!state || state.stopping) return
+    if (!state) return
     state.stopping = true
     delete this.process
     const child = state.child

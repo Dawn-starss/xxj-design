@@ -239,6 +239,7 @@ export const providerCapabilitiesSchema = z.object({
   supportedRatios: stringList.min(1),
   localOnly: z.boolean(),
   costPerImage: z.number().nonnegative().optional(),
+  costPerImageCny: z.number().nonnegative().optional(),
 }).strict()
 
 export const generationRequestSchema = z.object({

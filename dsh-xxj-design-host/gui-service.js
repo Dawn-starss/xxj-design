@@ -974,6 +974,7 @@ export function createAgentGuiService(options = {}) {
     return new CloudProvider({
       id: 'openai-compat',
       model: execution.cloudModel,
+      ...(Number.isFinite(options.cloudCostPerImageCny) && options.cloudCostPerImageCny > 0 ? { costPerImageCny: options.cloudCostPerImageCny } : {}),
       transport: new SeedreamImagesTransport({
         baseUrl: execution.cloudBaseUrl.replace(/\/+$/, ''),
         apiKey: secret,
@@ -981,6 +982,8 @@ export function createAgentGuiService(options = {}) {
         outputDirectory,
         fetchImpl,
         requestTimeoutMs: 120_000,
+        ...(options.cloudDownloadHosts ? { allowedDownloadHosts: options.cloudDownloadHosts } : {}),
+        ...(options.cloudMaxDownloadBytes !== undefined ? { maxDownloadBytes: options.cloudMaxDownloadBytes } : {}),
         now,
       }),
     })

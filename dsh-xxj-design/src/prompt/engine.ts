@@ -45,6 +45,16 @@ function validationError(messages: string[]): Error {
   return new Error(messages.join('; '))
 }
 
+function isNonFallbackControlError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { name?: unknown; code?: unknown }
+  return candidate.name === 'AbortError' || candidate.name === 'TimeoutError' || candidate.code === 'ABORTED'
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  signal?.throwIfAborted()
+}
+
 function adapterSafeInput(input: PromptBuildInput): PromptBuildInput {
   return structuredClone({
     ...input,
@@ -90,6 +100,7 @@ function applyAIField(base: StructuredPrompt, patch: AIStructuredPromptPatch, fi
 export async function buildPrompt(
   rawInput: PromptBuildInput, options: PromptBuildOptions = {},
 ): Promise<PromptBuildResult> {
+  throwIfAborted(options.signal)
   const input = promptBuildInputSchema.parse({
     ...rawInput,
     productFacts: productFactsSchema.parse(rawInput.productFacts),
@@ -112,7 +123,9 @@ export async function buildPrompt(
   } else {
     adapterId = adapter.id
     try {
+      throwIfAborted(options.signal)
       const response = await adapter.build(adapterSafeInput(input), { now, signal: options.signal })
+      throwIfAborted(options.signal)
       const parsedPatch = aiStructuredPromptPatchSchema.safeParse(response)
       if (!parsedPatch.success) throw validationError(parsedPatch.error.issues.map((issue) => issue.path.join('.') + ': ' + issue.message))
       const patch = parsedPatch.data as AIStructuredPromptPatch
@@ -148,6 +161,7 @@ export async function buildPrompt(
         warnings.push(fallbackReason + '；' + rejectedFields.map((item) => item.field + '：' + item.reason).join(' | '))
       }
     } catch (error) {
+      if (options.signal?.aborted || isNonFallbackControlError(error)) throw error
       const detail = error instanceof Error ? error.message : String(error)
       fallbackReason = rejectedFields.length > 0
         ? 'AI 输出字段未通过校验，已回退本地规则：' + detail

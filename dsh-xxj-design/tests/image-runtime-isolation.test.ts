@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import test from 'node:test'
+import { existsSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { configureImageRuntime, disposeImageRuntime, getImageRuntimeDiagnostics, inspectImageBytes, retainImageRuntime, sharpVersion } from '../src/image-runtime/index.ts'
 
@@ -56,6 +57,38 @@ test('core image facade never loads Sharp into the calling process', async () =>
   } finally {
     await rm(dataRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
+})
+
+test('built dist image runtime starts its private Sharp child without loading Sharp in the caller', {
+  timeout: 30_000,
+  skip: !existsSync(fileURLToPath(new URL('../dist/image-runtime/client.js', import.meta.url)))
+    || !process.env['DSH_XXJ_IMAGE_RUNTIME_PREINSTALLED_ROOT'],
+}, async () => {
+  const projectRoot = fileURLToPath(new URL('..', import.meta.url))
+  const runtimeRoot = process.env['DSH_XXJ_IMAGE_RUNTIME_PREINSTALLED_ROOT']!
+  assert.ok(existsSync(join(runtimeRoot, '.runtime-install.json')), 'the supplied runtime root must already be installed')
+  const source = [
+    "import { createImageRuntimeClient } from './dist/image-runtime/index.js';",
+    "const before=process.moduleLoadList.filter(x=>/sharp|libvips/i.test(x));",
+    "const client=createImageRuntimeClient({runtimeRoot:process.argv[1],autoInstall:false});",
+    "const result=await client.request('ping');",
+    "const after=process.moduleLoadList.filter(x=>/sharp|libvips/i.test(x));",
+    "const diagnostics=client.getDiagnostics();",
+    "await client.dispose();",
+    "console.log(JSON.stringify({before,after,result,childPid:diagnostics.childPid,pid:process.pid}));",
+  ].join('\n')
+  const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', source, runtimeRoot], {
+    cwd: projectRoot,
+    timeout: 25_000,
+    maxBuffer: 1024 * 1024,
+    env: process.env,
+  })
+  const result = JSON.parse(stdout.trim()) as { before: string[]; after: string[]; result: { pong: boolean }; childPid: number; pid: number }
+  assert.deepEqual(result.before, [])
+  assert.deepEqual(result.after, [])
+  assert.deepEqual(result.result, { pong: true })
+  assert.ok(result.childPid)
+  assert.notEqual(result.childPid, result.pid)
 })
 
 test('runtime child PID is separate and retained leases dispose idempotently', { timeout: 180_000 }, async () => {

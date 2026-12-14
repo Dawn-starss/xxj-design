@@ -53,6 +53,8 @@ export interface LearningStore {
   applyAgentLearningEvent(id: string): AgentLearningEventRecord
   listAgentLearningEvents(taskId?: string): AgentLearningEventRecord[]
   getAgentLearningEvent(id: string): AgentLearningEventRecord | undefined
+  /** Supersede an unapplied event while retaining its immutable evidence row. */
+  supersedeAgentLearningEvent(id: string, supersededBy: string): boolean
   /** Remove an uncommitted package projection and its outbox row in one transaction. */
   discardAgentPackageLearningEvent(id: string): boolean
   getAgentLearningContext(categoryId?: string, productIds?: readonly string[]): {
@@ -327,6 +329,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
       ...(row.last_error_code == null ? {} : {
         lastErrorCode: row.last_error_code as NonNullable<AgentLearningEventRecord['lastErrorCode']>,
       }),
+      ...(row.superseded_by == null ? {} : { supersededBy: String(row.superseded_by) }),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       ...(row.applied_at == null ? {} : { appliedAt: String(row.applied_at) }),
@@ -361,8 +364,8 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
       const createdAt = parsed.createdAt ?? new Date().toISOString()
       database.prepare(`INSERT INTO agent_learning_outbox
         (event_id, task_id, event_type, source_revision, source_state_hash, payload_json, payload_hash,
-         status, attempt_count, last_error_code, created_at, updated_at, applied_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?, NULL)`)
+         status, attempt_count, last_error_code, superseded_by, created_at, updated_at, applied_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, ?, ?, NULL)`)
         .run(parsed.id, parsed.taskId, parsed.eventType, parsed.sourceRevision, parsed.sourceStateHash,
           canonical.payloadJson, canonical.payloadHash, createdAt, createdAt)
       return requireAgentLearningEvent(parsed.id)
@@ -373,6 +376,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
     const initial = getAgentLearningEvent(id)
     if (!initial) throw new Error('Agent learning event not found: ' + id)
     if (initial.status === 'applied') return initial
+    if (initial.status === 'superseded') throw new Error('Superseded agent learning events cannot be applied: ' + id)
     let errorCode: NonNullable<AgentLearningEventRecord['lastErrorCode']> = 'projection-failed'
     try {
       return transaction(() => {
@@ -585,6 +589,41 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
     }
   }
 
+  function supersedeAgentLearningEvent(id: string, supersededBy: string): boolean {
+    if (supersededBy.length === 0) throw new Error('supersededBy must be non-empty')
+    return transaction(() => {
+      const event = getAgentLearningEvent(id)
+      if (!event) return false
+      if (event.eventType !== 'direction-samples-reviewed') {
+        throw new Error('Only direction sample learning events may be superseded: ' + id)
+      }
+      if (event.status === 'applied') return false
+      if (event.status === 'superseded') {
+        if (event.supersededBy !== supersededBy) throw new Error('Agent learning event supersede identity conflict: ' + id)
+        return false
+      }
+      const superseder = getAgentLearningEvent(supersededBy)
+      if (!superseder || superseder.taskId !== event.taskId || superseder.eventType !== event.eventType) {
+        throw new Error('Replacement direction sample event must belong to the same task: ' + supersededBy)
+      }
+      const oldSampleSetId = event.payload.evidence.sampleSetId
+      const newSampleSetId = superseder.payload.evidence.sampleSetId
+      const oldProducts = event.payload.productIds
+      const newProducts = superseder.payload.productIds
+      if (oldProducts.length !== 1 || newProducts.length !== 1
+        || oldProducts[0] !== newProducts[0]
+        || typeof oldSampleSetId !== 'string' || typeof newSampleSetId !== 'string'
+        || oldSampleSetId === newSampleSetId) {
+        throw new Error('Replacement direction sample event must supersede a different sample set for the same product: ' + id)
+      }
+      database.prepare(`UPDATE agent_learning_outbox
+        SET status = 'superseded', superseded_by = ?, last_error_code = NULL, updated_at = ?
+        WHERE event_id = ? AND status IN ('pending', 'failed')`)
+        .run(supersededBy, new Date().toISOString(), id)
+      return true
+    })
+  }
+
   function discardAgentPackageLearningEvent(id: string): boolean {
     return transaction(() => {
       const row = database.prepare('SELECT event_type FROM agent_learning_outbox WHERE event_id = ?').get(id) as { event_type: string } | undefined
@@ -793,6 +832,7 @@ export function openLearningStore(options?: { dataDir?: string; databasePath?: s
       return (rows as Record<string, unknown>[]).map(agentLearningEventFromRow)
     },
     getAgentLearningEvent,
+    supersedeAgentLearningEvent,
     discardAgentPackageLearningEvent,
     getAgentLearningContext,
     getAgentSkuLearningContext,

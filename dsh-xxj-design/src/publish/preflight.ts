@@ -18,7 +18,7 @@ export interface BuildPublishPreflightInput {
   skuMetadata: SkuMetadata[]
   skuClassifications: SkuClassification[]
   assets: AssetSpec[]
-  reviews: ReviewReport[]
+  reviews: Array<ReviewReport & { assetId?: string | undefined }>
   title?: string | undefined
   logistics?: PublishLogistics | undefined
   checkedAt?: string | undefined
@@ -65,15 +65,49 @@ export function buildPublishPreflight(input: BuildPublishPreflightInput): Publis
     return { code: 'required-field-unsupported', status: 'needs-human', message: '尚不能自动校验必填字段：' + field, field }
   })
 
-  const assetChecks: PreflightCheck[] = schema.requiredAssetRoles.map((role) => {
-    const asset = input.assets.find((item) => item.role === role)
-    if (!asset) return { code: 'required-asset-missing', status: 'needs-human', message: '缺少必需素材角色：' + role, field: role }
-    const review = input.reviews[input.assets.indexOf(asset)]
-    if (!review) return { code: 'required-asset-review-missing', status: 'needs-human', message: '素材尚未审查：' + role, field: role }
-    if (review.status === 'failed') return { code: 'required-asset-review-failed', status: 'failed', message: '素材审查失败：' + role, field: role }
-    if (review.status !== 'passed') return { code: 'required-asset-review-pending', status: 'needs-human', message: '素材审查需人工处理：' + role, field: role }
-    return { code: 'required-asset-ready', status: 'passed', message: '必需素材已生成并通过本地审查：' + role, field: role }
-  })
+  const assetIds = input.assets.map((asset) => asset.id)
+  const reviewIds = input.reviews.map((review) => review.assetId)
+  const hasIdentifiedReviews = reviewIds.some((assetId) => assetId !== undefined)
+  const reviewCoverageChecks: PreflightCheck[] = []
+  if (new Set(assetIds).size !== assetIds.length) {
+    reviewCoverageChecks.push({ code: 'asset-id-duplicate', status: 'failed', message: '素材 ID 必须唯一' })
+  }
+  if (hasIdentifiedReviews) {
+    if (reviewIds.some((assetId) => assetId === undefined)) {
+      reviewCoverageChecks.push({ code: 'asset-review-id-missing', status: 'failed', message: '素材审核报告必须全部关联素材 ID' })
+    }
+    const identifiedIds = reviewIds.filter((assetId): assetId is string => assetId !== undefined)
+    if (new Set(identifiedIds).size !== identifiedIds.length) {
+      reviewCoverageChecks.push({ code: 'asset-review-id-duplicate', status: 'failed', message: '素材审核报告 ID 必须唯一' })
+    }
+    if (identifiedIds.some((assetId) => !assetIds.includes(assetId))) {
+      reviewCoverageChecks.push({ code: 'asset-review-id-unknown', status: 'failed', message: '素材审核报告引用了未知素材' })
+    }
+    if (identifiedIds.length !== assetIds.length || assetIds.some((assetId) => !identifiedIds.includes(assetId))) {
+      reviewCoverageChecks.push({ code: 'asset-review-coverage-incomplete', status: 'needs-human', message: '素材审核报告必须精确覆盖全部素材' })
+    }
+  } else if (input.assets.length !== 1 || input.reviews.length !== 1) {
+    reviewCoverageChecks.push({ code: 'asset-review-id-required', status: 'needs-human', message: '多素材预检需要带素材 ID 的审核报告' })
+  }
+  const reviewsByAssetId = hasIdentifiedReviews
+    ? new Map(input.reviews.filter((review) => review.assetId !== undefined).map((review) => [review.assetId!, review]))
+    : new Map(input.assets.length === 1 && input.reviews.length === 1 ? [[input.assets[0]!.id, input.reviews[0]!]] : [])
+  const assetChecks: PreflightCheck[] = [
+    ...schema.requiredAssetRoles.map((role): PreflightCheck => {
+      const matchingAssets = input.assets.filter((item) => item.role === role)
+      const asset = matchingAssets[0]
+      if (!asset) return { code: 'required-asset-missing', status: 'needs-human', message: '缺少必需素材角色：' + role, field: role }
+      const reviews = matchingAssets.map((asset) => reviewsByAssetId.get(asset.id))
+      if (reviews.some((review) => !review)) return { code: 'required-asset-review-missing', status: 'needs-human', message: '素材尚未审查：' + role, field: role }
+      if (reviews.some((review) => review!.status === 'failed')) return { code: 'required-asset-review-failed', status: 'failed', message: '素材审查失败：' + role, field: role }
+      if (reviews.some((review) => review!.status !== 'passed')) return { code: 'required-asset-review-pending', status: 'needs-human', message: '素材审查需人工处理：' + role, field: role }
+      return { code: 'required-asset-ready', status: 'passed', message: '必需素材已生成并通过本地审查：' + role, field: role }
+    }),
+    ...input.reviews.filter((review) => review.status !== 'passed').map((review): PreflightCheck => ({
+      code: 'asset-review-not-passed', status: review.status, message: '素材审核尚未通过', ...(review.assetId ? { field: review.assetId } : {}),
+    })),
+    ...reviewCoverageChecks,
+  ]
 
   const logisticsKeys: Array<keyof PublishLogistics> = ['dispatchTime', 'dispatchLocation', 'deliveryMethod', 'returnService']
   const logisticsChecks: PreflightCheck[] = schema.requiredLogisticsFields.map((field) => {

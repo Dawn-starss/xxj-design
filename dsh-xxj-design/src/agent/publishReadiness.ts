@@ -114,12 +114,12 @@ function selectedTitle(product: AgentDeliveryProduct): string | undefined {
   return product.copy.strategy.titleCandidates.find((candidate) => candidate.id === product.copy.selectedTitleCandidateId)?.text
 }
 
-function reviewsForProduct(product: AgentDeliveryProduct, review: AgentPublishReadinessReview): ReviewReport[] {
+function reviewsForProduct(product: AgentDeliveryProduct, review: AgentPublishReadinessReview): Array<ReviewReport & { assetId: string }> {
   const reportsByAssetId = new Map((review.assetReports ?? []).map((report) => [report.assetId, report]))
   return product.imagePlan.items.map((item) => {
     const report = reportsByAssetId.get(item.id)
     if (!report) throw new Error('Agent publish readiness requires a review report for planned asset ' + item.id)
-    return { status: report.status, issues: report.issues, checkedAt: report.checkedAt, reviewer: report.reviewer }
+    return { assetId: item.id, status: report.status, issues: report.issues, checkedAt: report.checkedAt, reviewer: report.reviewer }
   })
 }
 

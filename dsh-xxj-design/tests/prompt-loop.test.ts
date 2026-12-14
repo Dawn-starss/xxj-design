@@ -205,6 +205,32 @@ test('adapter exceptions and malformed output both fall back without API depende
   }
 })
 
+test('adapter AbortError propagates instead of becoming a local fallback', async () => {
+  const abortError = new DOMException('adapter cancelled', 'AbortError')
+  const adapter: PromptAIAdapter = { id: 'aborted-adapter', build: async () => { throw abortError } }
+  await assert.rejects(buildPrompt(input(), { adapter, now: fixedNow }), (error: unknown) => error === abortError)
+})
+
+test('adapter ABORTED and TimeoutError control errors propagate instead of becoming fallbacks', async () => {
+  for (const error of [
+    Object.assign(new Error('host cancelled'), { code: 'ABORTED' }),
+    Object.assign(new Error('adapter timed out'), { name: 'TimeoutError' }),
+  ]) {
+    const adapter: PromptAIAdapter = { id: 'control-error-adapter', build: async () => { throw error } }
+    await assert.rejects(buildPrompt(input(), { adapter, now: fixedNow }), (received: unknown) => received === error)
+  }
+})
+
+test('adapter cancellation signal prevents accepting a response after cancellation', async () => {
+  const controller = new AbortController()
+  const adapter: PromptAIAdapter = { id: 'late-adapter', build: async () => {
+    controller.abort(new Error('prompt cancelled'))
+    return { positivePrompt: 'good light; 轻盈项链; 日常搭配', negativePrompt: '', sceneBrief: 'x', lightingBrief: 'x',
+      compositionBrief: 'x', colorBrief: 'neutral', controlHints: [], reasoningSummary: 'late response' }
+  } }
+  await assert.rejects(buildPrompt(input(), { adapter, now: fixedNow, signal: controller.signal }), /prompt cancelled/)
+})
+
 test('observed visuals cannot authorize unsupported category or numeric claims', () => {
   const value = input()
   value.productFacts.facts = []

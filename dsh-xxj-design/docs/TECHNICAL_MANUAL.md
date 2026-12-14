@@ -1,12 +1,12 @@
 # dsh-xxj-design 技术手册
 
-> 文档基线：2026-12-10。适用于 `D:/xxj-design` 工作区内的 `dsh-xxj-design` 核心包与 `dsh-xxj-design-host` 宿主包当前代码。“云朵配置台”仅指桌面 GUI 工作台的设计代号，不是插件包名。
+> 文档原始基线为 2026-12-10。2026-12-14 补充 Bug 修复口径，当前回归结果与待验收边界见根目录 `BUG-REPORT.md` 的修复进展。后文保留的旧测试计数属于历史证据。适用于 `D:/xxj-design` 工作区内的核心、宿主与 preset 包。“云朵配置台”是桌面 GUI 工作台的设计代号。
 > 本文描述实现与契约，不替代运行验收。未实现、未运行、未人工确认的事项均单独标注。
 > 当前开发阶段：用户已明确取消 GUI 制作，先完成并冻结后端，再由另一个 Agent 单独制作前端。现有 GUI 代码冻结保留，不再继续修改；后端验收不依赖 GUI。主交互以 DSH 会话为中心，侧边栏只作为辅助。执行计划以根目录 `IMPLEMENTATION_PLAN.md` 为准，交接与基线以 `NEXT_SESSION_HANDOFF.md` 为准，本文是技术契约；阶段级路线见根目录 `WORK_PLAN.md`。历史交接与旧说明已归档到 `docs/archive/2026-12-10-superseded/`，不再作为开发入口。
 
 ## 1. 项目定位
 
-本项目由两个包组成：
+本项目由三个包组成。
 
 | 包 | 路径 | 职责 |
 | --- | --- | --- |
@@ -26,7 +26,7 @@
 - 任务列表、任务详情与经鉴权的源媒体读取。
 - 设置、模型发现、工作流校验与保存。
 - 商品分组、商品分析、阻断问题一次性提问与答案恢复。
-- 每商品恰好 3 份真实方向样张、五维确定性评分、保真门槛与自动选优。
+- 每商品每轮恰好 3 份真实方向样张、六维确定性评分、保真门槛与自动选优。重采轮次按商品独立计数。
 - 不可变的完整交付计划：动态主图/详情图、标题候选、卖点、属性、SKU、物流、发布检查与 SKU 源图映射。
 - local 生产、配置级云授权、逐资产路由证据；现有 mixed 仍为“云端失败后暂停或回退本地”，正在按用户新决策重构为本地预处理→云端最终生成→本地后处理的互补流水线。
 - 资产审查、交付文件夹、目录成员与字节复验、已完成任务冷恢复。
@@ -71,7 +71,7 @@
 
 ### 2.4 图像运行时隔离
 
-Sharp/libvips 原生模块不再加载到 DSH Host 进程。核心通过 `src/image-runtime/` 的 JSON RPC 客户端调用独立子进程；子进程使用宿主 `process.execPath` 与 `ELECTRON_RUN_AS_NODE=1`，从插件私有 runtime 加载精确版本的 Sharp。父进程保留路径校验、哈希、状态签名、可信品牌、审稿与发布门禁。
+Sharp/libvips 原生模块不再加载到 DSH Host 进程。核心通过 `src/image-runtime/` 的 JSON RPC 客户端调用独立子进程；子进程使用宿主 `process.execPath` 与 `ELECTRON_RUN_AS_NODE=1`，从插件私有 runtime 加载精确版本的 Sharp。子进程依赖 `module.registerHooks`，缺失时返回 `startup_failed`。目标 Electron 冷启动仍待桌面验收。父进程保留路径校验、哈希、状态签名、可信品牌、审稿与发布门禁。
 
 - 私有 runtime 默认位于 `~/.dsh/data/dsh-xxj-design-host/image-runtime`，可通过 `imageRuntimeDirectory` 或 `DSH_XXJ_DESIGN_DATA_ROOT` 调整。
 - 子进程惰性启动、复用、空闲回收；Host 关闭时按 lease 引用计数释放。

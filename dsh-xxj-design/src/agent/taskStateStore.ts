@@ -997,8 +997,7 @@ export class FileAgentTaskStateStore {
       return undefined
     }
     if (!verifyCanonicalPayloadSignature(agentTaskStateIntentSignaturePayload(parsed), parsed.signature, this.storageKey)) {
-      await this.handleCorruptIntent(taskId, new Error('Agent task state intent signature is invalid'), quarantineIntent)
-      return undefined
+      throw new Error('Agent task state intent signature is invalid')
     }
     return parsed
   }
@@ -1019,10 +1018,13 @@ export class FileAgentTaskStateStore {
         const stateExists = await this.pathExists(statePath(this.directory, taskId))
         return !headExists && !stateExists
       }
+      if (anchor.schemaVersion !== AGENT_TASK_SCHEMA_VERSION) return false
       const head = await this.readHead(taskId)
-      if (head.revision !== anchor.revision || head.stateHash !== anchor.stateHash) return false
+      if (head.schemaVersion !== anchor.schemaVersion || head.revision !== anchor.revision || head.stateHash !== anchor.stateHash) return false
       const serialized = await readRegularUtf8(statePath(this.directory, taskId), this.directory, 'Agent task state')
-      return sha256(serialized) === anchor.stateHash
+      if (sha256(serialized) !== anchor.stateHash) return false
+      const state = await restoreAgentTaskState(JSON.parse(serialized) as unknown, { storageKey: this.storageKey, minimumRevision: anchor.revision })
+      return state.taskId === taskId && state.revision === anchor.revision
     } catch {
       return false
     }

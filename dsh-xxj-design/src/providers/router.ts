@@ -28,6 +28,28 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function isCancellation(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { name?: unknown; code?: unknown }
+  return candidate.name === 'AbortError' || candidate.name === 'TimeoutError' || candidate.code === 'ABORTED'
+}
+
+async function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  signal.throwIfAborted()
+  let onAbort: (() => void) | undefined
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new DOMException('The operation was aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    return await Promise.race([promise, aborted])
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort)
+  }
+}
+
 export class RoutedProvider implements ImageProvider {
   readonly id = 'router'
   readonly capabilities: ProviderCapabilities
@@ -50,11 +72,17 @@ export class RoutedProvider implements ImageProvider {
     }
   }
 
-  async healthcheck(): Promise<ProviderHealth> {
-    const [primary, fallback] = await Promise.all([
-      this.options.primary.healthcheck().catch((error: unknown) => ({ ok: false, detail: errorMessage(error) })),
-      this.options.fallback.healthcheck().catch((error: unknown) => ({ ok: false, detail: errorMessage(error) })),
-    ])
+  async healthcheck(context?: ProviderContext): Promise<ProviderHealth> {
+    context?.signal?.throwIfAborted()
+    const check = (provider: ImageProvider) => {
+      context?.signal?.throwIfAborted()
+      return withAbort(provider.healthcheck(context), context?.signal).catch((error: unknown) => {
+        if (isCancellation(error, context?.signal)) throw error
+        return { ok: false, detail: errorMessage(error) }
+      })
+    }
+    const [primary, fallback] = await Promise.all([check(this.options.primary), check(this.options.fallback)])
+    context?.signal?.throwIfAborted()
     return {
       ok: primary.ok || fallback.ok,
       detail: 'primary=' + (primary.detail ?? (primary.ok ? 'ok' : 'unavailable')) + '; fallback=' + (fallback.detail ?? (fallback.ok ? 'ok' : 'unavailable')),
@@ -101,6 +129,7 @@ export class RoutedProvider implements ImageProvider {
     try {
       result = await this.options.fallback.generate(fallbackRequest, context)
     } catch (error) {
+      if (isCancellation(error, context.signal)) throw error
       throw new ProviderGenerationError(reason + '; fallback provider ' + this.options.fallback.id + ' failed: ' + errorMessage(error), {
         attempts: failedAttempts + 1,
         cloudCalls: 0,
@@ -120,6 +149,7 @@ export class RoutedProvider implements ImageProvider {
   }
 
   async generate(request: GenerationRequest, context: ProviderContext): Promise<GenerationResult> {
+    context.signal?.throwIfAborted()
     if (request.providerId !== this.id) throw new Error('RoutedProvider only accepts providerId=router')
     if (request.budget.maxTotalCalls < 1) throw new Error('Generation budget allows no total calls')
     const cached = this.cache.get(request.idempotencyKey)
@@ -133,7 +163,11 @@ export class RoutedProvider implements ImageProvider {
       return this.fallbackResult(request, context, 'white-background is routed to the deterministic local compositor', 0)
     }
 
-    const health = await this.options.primary.healthcheck().catch((error: unknown) => ({ ok: false, detail: errorMessage(error) }))
+    const health = await withAbort(this.options.primary.healthcheck(context), context.signal).catch((error: unknown) => {
+      if (isCancellation(error, context.signal)) throw error
+      return { ok: false, detail: errorMessage(error) }
+    })
+    context.signal?.throwIfAborted()
     if (!health.ok) {
       const reason = 'primary provider ' + this.options.primary.id + ' healthcheck failed: ' + (health.detail ?? 'unavailable')
       if (!(this.options.fallbackEnabled ?? true)) throw new Error(reason)
@@ -145,9 +179,11 @@ export class RoutedProvider implements ImageProvider {
     const primaryRequest = this.requestFor(this.options.primary, request, request.workflowId ?? 'product-fidelity-v1')
     try {
       const result = await this.options.primary.generate(primaryRequest, context)
+      context.signal?.throwIfAborted()
       this.cache.set(request.idempotencyKey, structuredClone(result))
       return result
     } catch (error) {
+      if (isCancellation(error, context.signal)) throw error
       const reason = 'primary provider ' + this.options.primary.id + ' failed: ' + errorMessage(error)
       if (!(this.options.fallbackEnabled ?? true)) {
         throw new ProviderGenerationError(reason, { attempts: 1, cloudCalls: 0 })

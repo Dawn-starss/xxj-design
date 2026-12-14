@@ -407,7 +407,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
     const generations: GenerationResult[] = []
     const generationAttempts: GenerationResult[] = []
     const generationAttemptRecords: RecordGenerationAttemptInput[] = []
-    const reviews: ReviewReport[] = []
+    const reviews: Array<ReviewReport & { assetId: string }> = []
     const sourceHash = analysis.sourceImage.hash
     const maxPromptRevisions = Math.max(0, Math.min(2, input.maxPromptRevisions ?? (input.promptAdapter ? 1 : 0)))
     const idempotencyPrefix = providerMode === 'sharp' ? 'sharp_' : providerMode === 'seedream' ? 'seedream_' : 'routed_'
@@ -558,7 +558,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
         const outputPath = generation.outputPaths[0]
         if (!outputPath) throw new Error('Provider returned no output path for ' + asset.id)
         generations.push(generation)
-        reviews.push(await reviewAsset(asset, outputPath))
+        reviews.push({ ...await reviewAsset(asset, outputPath), assetId: asset.id })
       }
       if (errors.length > 0) throw new Error('Batch generation failed: ' + errors.join('; '))
       if (generations.length !== assets.length) throw new Error('Batch generation stopped before all assets completed')
@@ -679,7 +679,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
       }
       prompts.push(prompt)
       generations.push(generation)
-      reviews.push(review)
+      reviews.push({ ...review, assetId: asset.id })
     }
     }
 

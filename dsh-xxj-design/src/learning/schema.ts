@@ -339,6 +339,46 @@ export const learningMigrations: readonly LearningMigration[] = [
       `)
     },
   },
+  {
+    version: 10,
+    name: 'agent-learning-superseded-events',
+    up(database) {
+      database.exec(`
+        CREATE TABLE agent_learning_outbox_new (
+          event_id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          event_type TEXT NOT NULL CHECK (event_type IN (
+            'direction-samples-reviewed', 'direction-selected', 'production-completed',
+            'review-completed', 'package-created', 'sku-confirmed', 'sku-corrected'
+          )),
+          source_revision INTEGER NOT NULL CHECK (source_revision >= 0),
+          source_state_hash TEXT NOT NULL,
+          payload_json TEXT NOT NULL,
+          payload_hash TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'applied', 'failed', 'superseded')),
+          attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+          last_error_code TEXT CHECK (last_error_code IN ('projection-failed', 'invalid-payload')),
+          superseded_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          applied_at TEXT
+        );
+        INSERT INTO agent_learning_outbox_new (
+          event_id, task_id, event_type, source_revision, source_state_hash,
+          payload_json, payload_hash, status, attempt_count, last_error_code,
+          superseded_by, created_at, updated_at, applied_at
+        )
+        SELECT event_id, task_id, event_type, source_revision, source_state_hash,
+          payload_json, payload_hash, status, attempt_count, last_error_code,
+          NULL, created_at, updated_at, applied_at
+        FROM agent_learning_outbox;
+        DROP TABLE agent_learning_outbox;
+        ALTER TABLE agent_learning_outbox_new RENAME TO agent_learning_outbox;
+        CREATE INDEX agent_learning_outbox_task_status_idx
+          ON agent_learning_outbox(task_id, status);
+      `)
+    },
+  },
 ]
 
 export function applyLearningSchema(database: DatabaseSync): void {

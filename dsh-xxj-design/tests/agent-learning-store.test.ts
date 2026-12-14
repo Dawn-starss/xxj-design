@@ -107,6 +107,35 @@ test('prepare fails closed on every identity mismatch', () => withStore(store =>
   assert.equal(store.getAgentLearningEvent(input.id)?.sourceRevision, 1)
 }))
 
+test('superseding a pending sample event retains its immutable row and never supersedes applied history', () => withStore(store => {
+  const reviewed = (id: string, sampleSetId: string): AgentLearningEventInput => directionInput({
+    id,
+    eventType: 'direction-samples-reviewed',
+    payload: {
+      schemaVersion: 1,
+      categoryId: 'earrings',
+      productIds: ['p1'],
+      evidence: { sampleSetId },
+    },
+  })
+  const first = reviewed('sample-round-1', 'sample-set-1')
+  const second = reviewed('sample-round-2', 'sample-set-2')
+  store.prepareAgentLearningEvent(first)
+  store.prepareAgentLearningEvent(second)
+  assert.equal(store.supersedeAgentLearningEvent(first.id, second.id), true)
+  const superseded = store.getAgentLearningEvent(first.id)
+  assert.equal(superseded?.status, 'superseded')
+  assert.equal(superseded?.supersededBy, second.id)
+  assert.deepEqual(store.listAgentLearningEvents('task-1').map((event) => event.id), [first.id, second.id])
+  assert.equal(store.getLearningSummary().events, 0, 'superseding a pending projection has no learning side effect')
+  assert.throws(() => store.applyAgentLearningEvent(first.id), /Superseded agent learning events cannot be applied/)
+
+  assert.equal(store.applyAgentLearningEvent(second.id).status, 'applied')
+  assert.equal(store.supersedeAgentLearningEvent(second.id, first.id), false, 'applied learning evidence remains immutable')
+  assert.equal(store.getAgentLearningEvent(second.id)?.status, 'applied')
+  assert.equal(store.getLearningSummary().events, 1)
+}))
+
 test('apply rejects missing events and mismatched direction pairs atomically', () => withStore(store => {
   assert.throws(() => store.applyAgentLearningEvent('missing'), /Agent learning event not found/)
   const input = directionInput({

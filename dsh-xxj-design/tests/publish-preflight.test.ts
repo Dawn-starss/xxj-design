@@ -19,8 +19,8 @@ function facts(): ProductFacts {
   }
 }
 
-function passedReviews(assets: ReturnType<typeof planAssets>): ReviewReport[] {
-  return assets.map(() => ({ status: 'passed', issues: [], checkedAt: new Date().toISOString(), reviewer: 'local-rules' }))
+function passedReviews(assets: ReturnType<typeof planAssets>): Array<ReviewReport & { assetId: string }> {
+  return assets.map((asset) => ({ assetId: asset.id, status: 'passed', issues: [], checkedAt: new Date().toISOString(), reviewer: 'local-rules' }))
 }
 
 test('attribute candidates require explicit decisions and expose only confirmed values', () => {
@@ -73,6 +73,57 @@ test('complete confirmed publish context passes preflight with zero cloud depend
   assert.equal(report.canAutoPublish, true)
   assert.ok(report.importantAttributeChecks.every((check) => check.status === 'passed'))
   assert.ok(report.skuClassificationChecks.every((check) => check.status === 'passed'))
+})
+
+test('asset review coverage is ID-based, order-independent and never auto-publishes incomplete multi-asset evidence', () => {
+  const profile = getCategoryProfile('necklace')
+  const productFacts = facts()
+  productFacts.skuMetadata = [{ skuId: 'sku-coverage', name: '银色 42cm', specs: { color: '银色', size: '42cm' }, imagePath: 'source.png' }]
+  const assets = planAssets(productFacts, profile)
+  assert.ok(assets.length > 1, 'coverage fixture must exercise multiple assets')
+  const attributeCandidates = confirmAttributes(buildAttributeCandidates({ categoryProfile: profile, productFacts }), profile.publishSchema.importantAttributes.map((definition) => ({
+    key: definition.key,
+    status: 'confirmed' as const,
+    value: definition.key === 'material' ? '银' : definition.key === 'color' ? '银色' : '已确认',
+  })))
+  const skuClassifications = buildSkuClassifications({
+    categoryProfile: profile,
+    skuMetadata: productFacts.skuMetadata,
+    decisions: [{ skuId: 'sku-coverage', categoryId: 'standard', attributeValues: { color: '银色', size: '42cm' } }],
+  })
+  const completeReports = passedReviews(assets)
+  const base = {
+    categoryProfile: profile,
+    attributeCandidates,
+    skuMetadata: productFacts.skuMetadata,
+    skuClassifications,
+    assets,
+    title: '示例品牌 银色项链',
+    logistics: { dispatchTime: '24小时内', dispatchLocation: '浙江杭州', deliveryMethod: '物流配送' },
+  }
+  const reordered = buildPublishPreflight({ ...base, reviews: [...completeReports].reverse() })
+  assert.equal(reordered.status, 'passed')
+  assert.equal(reordered.canAutoPublish, true, 'review order must not affect asset association')
+
+  const missing = buildPublishPreflight({ ...base, reviews: completeReports.slice(1) })
+  assert.equal(missing.canAutoPublish, false)
+  assert.ok(missing.assetChecks.some((check) => check.code === 'asset-review-coverage-incomplete'))
+
+  const duplicate = buildPublishPreflight({ ...base, reviews: [...completeReports.slice(1), completeReports[0]!, completeReports[0]!] })
+  assert.equal(duplicate.canAutoPublish, false)
+  assert.ok(duplicate.assetChecks.some((check) => check.code === 'asset-review-id-duplicate'))
+
+  const extra = buildPublishPreflight({ ...base, reviews: [...completeReports, { ...completeReports[0]!, assetId: 'unknown-asset' }] })
+  assert.equal(extra.canAutoPublish, false)
+  assert.ok(extra.assetChecks.some((check) => check.code === 'asset-review-id-unknown'))
+
+  const missingId = buildPublishPreflight({ ...base, reviews: completeReports.map((review, index) => index === 0 ? (({ assetId: _assetId, ...legacy }) => legacy)(review) : review) })
+  assert.equal(missingId.canAutoPublish, false)
+  assert.ok(missingId.assetChecks.some((check) => check.code === 'asset-review-id-missing'))
+
+  const legacy = buildPublishPreflight({ ...base, reviews: completeReports.map(({ assetId: _assetId, ...report }) => report) })
+  assert.equal(legacy.canAutoPublish, false)
+  assert.ok(legacy.assetChecks.some((check) => check.code === 'asset-review-id-required'))
 })
 
 test('missing required publish data needs human action and invalid values fail', () => {

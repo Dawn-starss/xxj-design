@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test, { after } from 'node:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -31,6 +31,8 @@ import { completeAnalysisForTest, evaluateReadinessForTest, passedAssetReportsFo
 import { buildCompleteAgentPackageEntries } from '../src/agent/packageArchive.ts'
 import { createAgentPackageDirectory } from '../src/agent/packageDirectory.ts'
 import { applyAgentLearningProjection, deriveAgentPackageLearningEvent } from '../src/agent/learningProjection.ts'
+import { createAgentProductionTools } from '../src/tools/agentProduction.ts'
+import * as fsPromises from 'node:fs/promises'
 import { openLearningStore } from '../src/learning/store.ts'
 
 const now = '2026-12-03T00:00:00.000Z'
@@ -39,6 +41,7 @@ const fixtureDir = mkdtempSync(join(tmpdir(), 'dsh-agent-production-execution-')
 const workflowPath = fileURLToPath(new URL('../workflows/comfyui/product-fidelity-v1.json', import.meta.url))
 const workflow = await loadComfyWorkflow(workflowPath)
 const workflowHash = sha256(stableJson(workflow))
+const productionStateContexts = new Map<string, { anchor: MemoryAgentTaskStateAnchor; stateDirectory: string; store: FileAgentTaskStateStore }>()
 after(() => rmSync(fixtureDir, { recursive: true, force: true }))
 
 async function productPng(width: number, height: number, background: string): Promise<Buffer> {
@@ -125,7 +128,11 @@ async function productionState(prefix: string) {
   const sampled = await sampleTools.sampleAgentDirections.execute({ taskId: analyzed.taskId, expectedRevision: analyzed.revision, productId: 'product-1' })
   const sampledState = await store.load(sampled.taskId)
   const planned = planPublishReadyDeliveryForTest(sampledState, now, { storageKey })
-  return transitionAgentTask(planned, { type: 'production-started' }, now, { storageKey })
+  await store.save(planned)
+  const started = transitionAgentTask(planned, { type: 'production-started' }, now, { storageKey })
+  await store.save(started)
+  productionStateContexts.set(started.taskId, { anchor, stateDirectory, store })
+  return started
 }
 
 async function stageProductionAsset(context: AgentProductionContext): Promise<{ assets: AgentAssetReference[]; execution: AgentProductionExecution }> {
@@ -146,15 +153,119 @@ async function stageProductionAsset(context: AgentProductionContext): Promise<{ 
   return { assets, execution }
 }
 
-test('mixed fallback evidence must include the failed cloud call', () => {
+test('review requires exact per-asset reports with an aggregate status that matches before allowing retry', async (t) => {
+  const production = await productionState('review-contract')
+  const { stateDirectory, store } = productionStateContexts.get(production.taskId)!
+  const completedRun = await runAgentProduction(production, async (context) => stageProductionAsset(context))
+  const completed = transitionAgentTask(production, { type: 'production-completed', productionRun: completedRun }, now, { storageKey })
+  await store.save(completed)
+  assert.ok(completed.assets.length > 1, 'review contract fixture must cover multiple assets')
+
+  const completeReports = passedAssetReportsForTest(completed, now)
+  const invalidDecisions = [
+    { status: 'passed' as const, assetReports: completeReports.slice(1) },
+    { status: 'passed' as const, assetReports: [...completeReports, completeReports[0]!] },
+    { status: 'passed' as const, assetReports: [...completeReports.slice(1), { ...completeReports[0]!, assetId: 'unknown-asset' }] },
+    { status: 'passed' as const, assetReports: completeReports.map((report, index) => index === 0 ? { ...report, status: 'failed' as const } : report) },
+  ]
+  for (const decision of invalidDecisions) {
+    assert.throws(
+      () => transitionAgentTask(completed, { type: 'review-completed', ...decision }, now, { storageKey }),
+      /Review reports must cover every produced asset exactly once|Aggregate review status must match all asset reports/,
+    )
+  }
+  const reviewed = transitionAgentTask(completed, { type: 'review-completed', status: 'passed', assetReports: completeReports }, now, { storageKey })
+  assert.equal(reviewed.phase, 'packaging', 'valid review must still succeed after each rejected attempt')
+  assert.equal(reviewed.review.assetReports?.length, completed.assets.length)
+})
+
+test('production publication lease serializes concurrent task progression and preserves published files', async (t) => {
+  const production = await productionState('publish-lease')
+  const context = productionStateContexts.get(production.taskId)!
+  const { anchor, stateDirectory, store } = context
+  let enteredPublish!: () => void
+  const publishEntered = new Promise<void>((resolve) => { enteredPublish = resolve })
+  let releasePublish!: () => void
+  const publishGate = new Promise<void>((resolve) => { releasePublish = resolve })
+  let rollbackCalls = 0
+  const finalDirectory = join(fixtureDir, 'publish-lease-final')
+  const polish = {
+    polishRounds: 2,
+    polishFindings: [{ round: 2, assetId: production.delivery!.products[0]!.imagePlan.items[0]!.id, issue: '背景干扰', instruction: 'clean the background' }],
+    polishAccepted: false,
+  }
+  const tools = createAgentProductionTools({
+    stateDirectory, storageKey, anchor, requireDelivery: false,
+    producer: async (context) => ({ ...await stageProductionAsset(context), polish }),
+    publishAssets: async (assets, context) => {
+      assert.equal(context?.state.phase, 'production')
+      mkdirSync(finalDirectory, { recursive: true })
+      const publishedAssets = await Promise.all(assets.map(async (asset) => {
+        const path = join(finalDirectory, asset.assetId + '.png')
+        await fsPromises.copyFile(asset.path, path)
+        return { ...asset, path }
+      }))
+      enteredPublish()
+      await publishGate
+      return {
+        assets: publishedAssets,
+        rollback: async (context) => {
+          rollbackCalls += 1
+          assert.equal(context?.state.phase, 'failed')
+          await fsPromises.rm(finalDirectory, { recursive: true, force: true })
+        },
+      }
+    },
+    reviewer: async () => ({ status: 'passed', assetReports: passedAssetReportsForTest(production, now) }),
+    packageDirectory: join(fixtureDir, 'publish-lease-packages'), now: () => now,
+  })
+  const completion = tools.completeAgentProduction.execute({ taskId: production.taskId, expectedRevision: production.revision })
+  await publishEntered
+  let concurrentSawPhase: string | undefined
+  const concurrentAdvance = store.withTaskLease(production.taskId, async (latest, saveLeased) => {
+    concurrentSawPhase = latest.phase
+    assert.deepEqual(latest.polish, polish)
+    assert.deepEqual(latest.productionRun?.polish, polish)
+    assert.throws(() => transitionAgentTask(latest, {
+      type: 'review-completed', status: 'passed', assetReports: passedAssetReportsForTest(latest, now),
+    }, now, { storageKey }), /visual polish findings remain/)
+    const failed = transitionAgentTask(latest, { type: 'failed', code: 'concurrent-publish-test', message: 'serialized after publication' }, now, { storageKey })
+    await saveLeased(failed)
+  })
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(concurrentSawPhase, undefined, 'task lease must remain held while assets are being published')
+  releasePublish()
+  const completed = await completion
+  await concurrentAdvance
+  assert.equal(completed.phase, 'review')
+  assert.equal(concurrentSawPhase, 'review', 'concurrent transition must load the state committed after publication')
+  assert.equal((await store.load(production.taskId)).phase, 'failed')
+  assert.equal(rollbackCalls, 0, 'a serialized later transition must not roll back committed publication')
+  assert.equal(existsSync(finalDirectory), true)
+  assert.ok(readdirSync(finalDirectory).length > 0)
+  t.after(() => rmSync(stateDirectory, { recursive: true, force: true }))
+})
+
+ test('mixed fallback evidence must include the failed cloud call', () => {
   const asset: AgentAssetReference = { assetId: 'asset-1', productId: 'product-1', role: 'main-square', path: '/tmp/asset-1.png', hash: 'a'.repeat(64), width: 1024, height: 1024 }
   const route: AgentProductionExecution = {
     mode: 'mixed',
     primaryProvider: 'openai-compat',
     routes: [{ assetId: asset.assetId, assetHash: asset.hash, providerId: 'comfyui', attempts: ['openai-compat', 'comfyui'], fallbackUsed: true, cloudCalls: 0 }],
   }
-  assert.throws(() => verifyAgentProductionExecution(route, [asset]), /requires a cloud call/)
+  assert.throws(() => verifyAgentProductionExecution(route, [asset]), /cloud call evidence does not match actual cloud generation attempts/)
   assert.equal(verifyAgentProductionExecution({ ...route, routes: [{ ...route.routes[0]!, cloudCalls: 1 }] }, [asset]).routes[0]!.cloudCalls, 1)
+  assert.throws(() => verifyAgentProductionExecution({
+    mode: 'local', primaryProvider: 'comfyui',
+    routes: [
+      { assetId: asset.assetId, assetHash: asset.hash, providerId: 'comfyui', attempts: ['comfyui'], fallbackUsed: false, cloudCalls: 0 },
+      { assetId: asset.assetId, assetHash: asset.hash, providerId: 'comfyui', attempts: ['comfyui'], fallbackUsed: false, cloudCalls: 0 },
+    ],
+  }, [asset]), /cover every asset exactly once/)
+  assert.throws(() => verifyAgentProductionExecution({
+    mode: 'local', primaryProvider: 'comfyui',
+    routes: [{ assetId: 'unknown-asset', assetHash: asset.hash, providerId: 'comfyui', attempts: ['comfyui'], fallbackUsed: false, cloudCalls: 0 }],
+  }, [asset]), /cover every asset exactly once/)
 })
 
 test('runAgentProduction keeps attempt 1 in context and execution', async () => {
@@ -173,7 +284,7 @@ test('restarted production uses attempt 2 in context and execution', async () =>
   let state = await productionState('attempt-2')
   const firstRun = await runAgentProduction(state, async (context) => stageProductionAsset(context))
   state = transitionAgentTask(state, { type: 'production-completed', productionRun: firstRun }, now, { storageKey })
-  state = transitionAgentTask(state, { type: 'review-completed', status: 'failed', reason: 'revise' }, now, { storageKey })
+  state = transitionAgentTask(state, { type: 'review-completed', status: 'failed', reason: 'revise', assetReports: passedAssetReportsForTest(state, now).map((report) => ({ ...report, status: 'failed' as const, issues: [{ severity: 'error' as const, code: 'injected-review-failure', message: 'revise production' }] })) }, now, { storageKey })
   state = transitionAgentTask(state, { type: 'production-restarted' }, now, { storageKey })
   const secondRun = await runAgentProduction(state, async (context) => {
     assert.equal(context.productionAttempt, 2)

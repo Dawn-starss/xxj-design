@@ -50,7 +50,7 @@ export interface AgentReviewDecision {
 
 export interface AgentAssetPublication {
   readonly assets: readonly AgentAssetReference[]
-  readonly rollback: () => Promise<void> | void
+  readonly rollback: (context?: { readonly state: AgentTaskState }) => Promise<void> | void
   readonly commit?: (() => Promise<void> | void) | undefined
   readonly warnings?: readonly string[]
 }
@@ -60,7 +60,7 @@ export interface AgentProductionToolHostOptions {
   readonly storageKey: Uint8Array | string
   readonly anchor: AgentTaskStateAnchor
   readonly producer: AgentAssetProducer
-  readonly publishAssets?: ((assets: readonly AgentAssetReference[], context: { readonly taskId: string; readonly productionAttempt: number }) => Promise<AgentAssetPublication> | AgentAssetPublication) | undefined
+  readonly publishAssets?: ((assets: readonly AgentAssetReference[], context: { readonly taskId: string; readonly productionAttempt: number; readonly state: AgentTaskState }) => Promise<AgentAssetPublication> | AgentAssetPublication) | undefined
   readonly discardAssets?: ((assets: readonly AgentAssetReference[]) => Promise<void> | void) | undefined
   readonly reviewer: (state: AgentTaskState) => Promise<AgentReviewDecision> | AgentReviewDecision
   readonly packageDirectory: string
@@ -170,7 +170,7 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
 
   const completeAgentProduction: ToolDefinition<AgentTaskMutationToolInput, Promise<AgentProductionToolResult>> = {
     name: 'complete_agent_production',
-    description: 'Generate and atomically commit assets using host execution settings: local mode uses on-device ComfyUI; mixed mode may use explicitly enabled cloud providers with upload permission and budget; single-asset budget enforced',
+    description: 'Generate and atomically commit assets using host execution settings; cloud production requires upload permission and a persisted task-wide CNY reservation',
     sideEffects: 'injected-side-effect',
     execute: async (input, context) => {
       context?.signal?.throwIfAborted()
@@ -182,38 +182,41 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
       let saveAttempted = false
       try {
         stagedRun = await runAgentProduction(state, options.producer)
-        const latest = await store.load(state.taskId)
-        if (latest.revision !== state.revision || stateHash(latest) !== baseHash) throw new Error('Agent task changed while production assets were generated; production was not committed')
-        context?.signal?.throwIfAborted()
-        if (options.publishAssets) publication = await options.publishAssets(stagedRun.assets, { taskId: latest.taskId, productionAttempt: latest.productionAttempt })
-        const run = publication ? await runAgentProduction(latest, async () => [...publication!.assets], stagedRun.execution) : stagedRun
-        context?.signal?.throwIfAborted()
-        const completed = transitionAgentTask(latest, { type: 'production-completed', productionRun: run }, options.now?.(), { storageKey: options.storageKey })
-        saveAttempted = true
-        await store.save(completed)
-        applyAgentLearningProjection(learningStore, completed, options.now?.() ?? new Date().toISOString(), options.storageKey)
-        const warnings = [...(publication?.warnings ?? [])]
-        if (publication?.commit) {
-          try { await publication.commit() } catch (error) { warnings.push('Production assets were committed, but publication finalization failed: ' + (error instanceof Error ? error.message : String(error))) }
-        }
-        return deepFreeze({ ...summarize(completed), ...(warnings.length > 0 ? { warnings } : {}) })
+        return await store.withTaskLease(state.taskId, async (latest, saveLeased) => {
+          if (latest.revision !== state.revision || stateHash(latest) !== baseHash) throw new Error('Agent task changed while production assets were generated; production was not committed')
+          context?.signal?.throwIfAborted()
+          if (options.publishAssets) publication = await options.publishAssets(stagedRun!.assets, { taskId: latest.taskId, productionAttempt: latest.productionAttempt, state: latest })
+          const run = publication ? await runAgentProduction(latest, async () => ({
+            assets: [...publication!.assets],
+            ...(stagedRun!.execution ? { execution: stagedRun!.execution } : {}),
+            ...(stagedRun!.polish ? { polish: stagedRun!.polish } : {}),
+          })) : stagedRun!
+          context?.signal?.throwIfAborted()
+          const completed = transitionAgentTask(latest, { type: 'production-completed', productionRun: run }, options.now?.(), { storageKey: options.storageKey })
+          saveAttempted = true
+          await saveLeased(completed)
+          applyAgentLearningProjection(learningStore, completed, options.now?.() ?? new Date().toISOString(), options.storageKey)
+          const warnings = [...(publication?.warnings ?? [])]
+          if (publication?.commit) {
+            try { await publication.commit() } catch (error) { warnings.push('Production assets were committed, but publication finalization failed: ' + (error instanceof Error ? error.message : String(error))) }
+          }
+          return deepFreeze({ ...summarize(completed), ...(warnings.length > 0 ? { warnings } : {}) })
+        })
       } catch (error) {
         const recoveryErrors: unknown[] = []
         if (publication) {
-          let committed: boolean | undefined = false
-          if (saveAttempted) {
-            try {
-              const cold = await store.load(state.taskId)
-              committed = cold.phase === 'review' && publication.assets.every((asset) => cold.assets.some((saved) => saved.assetId === asset.assetId && saved.hash === asset.hash && saved.path === asset.path))
-            } catch (coldError) {
-              committed = undefined
-              recoveryErrors.push(coldError)
-            }
-          }
-          if (committed === true) {
-            try { if (publication.commit) await publication.commit() } catch (commitError) { recoveryErrors.push(commitError) }
-          } else if (committed === false) {
-            try { await publication.rollback() } catch (rollbackError) { recoveryErrors.push(rollbackError) }
+          try {
+            await store.withTaskLease(state.taskId, async (cold) => {
+              const committed = saveAttempted && cold.productionAttempt === state.productionAttempt
+                && publication!.assets.every((asset) => cold.assets.some((saved) => saved.assetId === asset.assetId && saved.hash === asset.hash && saved.path === asset.path))
+              if (committed) {
+                if (publication!.commit) await publication!.commit()
+              } else {
+                await publication!.rollback({ state: cold })
+              }
+            })
+          } catch (recoveryError) {
+            recoveryErrors.push(recoveryError)
           }
         } else if (stagedRun && options.discardAssets) {
           try { await options.discardAssets(stagedRun.assets) } catch (discardError) { recoveryErrors.push(discardError) }

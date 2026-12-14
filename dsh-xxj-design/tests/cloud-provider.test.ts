@@ -22,10 +22,34 @@ const generated: GenerationResult = {
   provenance: { inputHashes: [], promptVersion: 'cloud-v1', createdAt: new Date(0).toISOString() },
 }
 
+test('CloudProvider forwards cancellation context to the transport healthcheck', async () => {
+  const controller = new AbortController()
+  let receivedSignal: AbortSignal | undefined
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test', transport: {
+    healthcheck: async (context) => {
+      receivedSignal = context?.signal
+      return { ok: true }
+    },
+    generate: async () => generated,
+  } })
+  await provider.healthcheck({ signal: controller.signal })
+  assert.equal(receivedSignal, controller.signal)
+})
+
 test('CloudProvider is disabled by default and never performs implicit network calls', async () => {
   const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test' })
   assert.equal((await provider.healthcheck()).ok, false)
   await assert.rejects(provider.generate(request(), {}), /disabled/)
+})
+
+test('CloudProvider forwards a trusted CNY call-cost upper bound without reinterpreting legacy cost', () => {
+  const provider = new CloudProvider({
+    id: 'seedream', model: 'seedream-test', costPerImage: 0.25, costPerImageCny: 1.5,
+  })
+  assert.equal(provider.capabilities.costPerImage, 0.25)
+  assert.equal(provider.capabilities.costPerImageCny, 1.5)
+  const legacyProvider = new CloudProvider({ id: 'legacy', model: 'legacy-model', costPerImage: 0.25 })
+  assert.equal(legacyProvider.capabilities.costPerImageCny, undefined)
 })
 
 test('CloudProvider enforces cloud budget and upload permission before transport', async () => {
@@ -36,6 +60,18 @@ test('CloudProvider enforces cloud budget and upload permission before transport
   const noUpload = request(); noUpload.privacy = { allowUpload: false }
   await assert.rejects(provider.generate(noUpload, {}), /upload permission/)
   assert.equal(calls, 0)
+})
+
+test('CloudProvider cancellation before transport records no attempt or call', async () => {
+  const controller = new AbortController()
+  controller.abort(new Error('cancel before request'))
+  let calls = 0
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test', transport: {
+    generate: async () => { calls += 1; return generated },
+  } })
+  await assert.rejects(provider.generate(request(), { signal: controller.signal }), /cancel before request/)
+  assert.equal(calls, 0)
+  assert.equal(provider.getCallCount(), 0)
 })
 
 test('CloudProvider preserves structured usage for failed and retried transport calls', async () => {
@@ -53,6 +89,34 @@ test('CloudProvider preserves structured usage for failed and retried transport 
   })
   assert.equal(calls, 2)
   assert.equal(provider.getCallCount(), 2)
+})
+
+test('CloudProvider propagates AbortError from an in-flight transport without fallback wrapping', async () => {
+  const abortError = new DOMException('transport cancelled', 'AbortError')
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test', transport: {
+    generate: async () => { throw abortError },
+  } })
+  await assert.rejects(provider.generate(request(), {}), (error: unknown) => error === abortError)
+  assert.equal(provider.getCallCount(), 1)
+})
+
+test('CloudProvider rejects a reused idempotency key when request inputs change', async () => {
+  let calls = 0
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test', transport: {
+    generate: async () => { calls += 1; return generated },
+  } })
+  await provider.generate(request(), {})
+  for (const mutate of [
+    (value: GenerationRequest) => { value.prompt = { ...value.prompt, positivePrompt: 'different prompt' } },
+    (value: GenerationRequest) => { value.sourceImages = ['other.png'] },
+    (value: GenerationRequest) => { value.assetSpec = { ...value.assetSpec, width: 200 } },
+    (value: GenerationRequest) => { value.budget = { ...value.budget, maxTotalCalls: 2 } },
+  ]) {
+    const changed = request()
+    mutate(changed)
+    await assert.rejects(provider.generate(changed, {}), /idempotency key.*different request/i)
+  }
+  assert.equal(calls, 1)
 })
 
 test('CloudProvider counts cloud usage and caches by idempotency key', async () => {

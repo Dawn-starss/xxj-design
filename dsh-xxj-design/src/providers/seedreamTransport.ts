@@ -51,6 +51,8 @@ export interface SeedreamImagesTransportOptions {
   outputDirectory: string
   requestTimeoutMs?: number | undefined
   fetchImpl?: typeof fetch | undefined
+  allowedDownloadHosts?: string[] | undefined
+  maxDownloadBytes?: number | undefined
   now?: (() => Date) | undefined
 }
 
@@ -149,6 +151,82 @@ function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
+function isPrivateAddress(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) return true
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (ipv4) {
+    const octets = ipv4.slice(1).map(Number)
+    if (octets.some((octet) => octet > 255)) return true
+    const [first, second] = octets as [number, number, number, number]
+    return first === 0 || first === 10 || first === 127 || first >= 224
+      || (first === 169 && second === 254) || (first === 172 && second >= 16 && second <= 31)
+      || (first === 192 && second === 168)
+  }
+  if (!host.includes(':')) return false
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice('::ffff:'.length)
+    if (mapped.includes('.')) return isPrivateAddress(mapped)
+    const groups = mapped.split(':').map((group) => Number.parseInt(group || '0', 16))
+    if (groups.length === 2 && groups.every(Number.isFinite)) {
+      const [high, low] = groups as [number, number]
+      return isPrivateAddress([(high >> 8) & 255, high & 255, (low >> 8) & 255, low & 255].join('.'))
+    }
+  }
+  if (host === '::' || host === '::1' || host.startsWith('fc') || host.startsWith('fd') || /^fe[89ab]/.test(host)) return true
+  return false
+}
+
+function parseDownloadUrl(rawUrl: string, allowedHosts: ReadonlySet<string>): URL {
+  let url: URL
+  try {
+    url = new URL(rawUrl)
+  } catch {
+    throw new Error('Seedream image URL is invalid')
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || !allowedHosts.has(url.hostname.toLowerCase())
+    || isPrivateAddress(url.hostname)) {
+    throw new Error('Seedream image URL must use HTTPS on a configured trusted host')
+  }
+  return url
+}
+
+function responseMime(response: Response): string {
+  return (response.headers.get('content-type') ?? '').split(';', 1)[0]?.trim().toLowerCase() ?? ''
+}
+
+async function readBoundedImage(response: Response, maxBytes: number): Promise<Buffer> {
+  const mime = responseMime(response)
+  if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
+    throw new Error('Seedream image download returned an unsupported MIME type')
+  }
+  const declaredLength = response.headers.get('content-length')
+  if (declaredLength && (!/^\d+$/.test(declaredLength) || Number(declaredLength) > maxBytes)) {
+    throw new Error('Seedream image download exceeds the configured size limit')
+  }
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('Seedream image download returned an empty body')
+  const chunks: Buffer[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel()
+        throw new Error('Seedream image download exceeds the configured size limit')
+      }
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (total === 0) throw new Error('Seedream image download returned an empty body')
+  return Buffer.concat(chunks, total)
+}
+
 function errorDetail(error: { code?: string | undefined; message?: string | undefined } | undefined): string {
   return [error?.code, error?.message].filter((value): value is string => Boolean(value)).join(' ').trim()
 }
@@ -178,6 +256,9 @@ async function requestSeedreamImage(input: {
   imagePath: string
   requestTimeoutMs: number
   fetchImpl: typeof fetch
+  allowedDownloadHosts: ReadonlySet<string>
+  maxDownloadBytes: number
+  onRequestStarted: () => void
   signal?: AbortSignal | undefined
 }): Promise<SeedreamImageResult> {
   if (!isSeedream4Model(input.model)) {
@@ -202,6 +283,7 @@ async function requestSeedreamImage(input: {
     image: 'data:' + mime + ';base64,' + imageBytes.toString('base64'),
   }
   const baseUrl = input.baseUrl.replace(/\/+$/, '')
+  input.onRequestStarted()
   const response = await input.fetchImpl(baseUrl + '/images/generations', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + input.apiKey },
@@ -218,16 +300,32 @@ async function requestSeedreamImage(input: {
   if (!first) throw new Error('Seedream image API returned no image data')
   if (first.error) throw new Error('Seedream image generation failed: ' + errorDetail(first.error))
   let bytes: Buffer
+  let downloadMime: string | undefined
   if (first.b64_json) {
     bytes = Buffer.from(first.b64_json, 'base64')
+    if (bytes.length > input.maxDownloadBytes) throw new Error('Seedream image data exceeds the configured size limit')
   } else if (first.url) {
-    const download = await input.fetchImpl(first.url, { signal: input.signal ?? null })
+    let downloadUrl = parseDownloadUrl(first.url, input.allowedDownloadHosts)
+    let download: Response | undefined
+    for (let redirects = 0; redirects <= 5; redirects += 1) {
+      download = await input.fetchImpl(downloadUrl, { signal: input.signal ?? null, redirect: 'manual' })
+      if (download.status < 300 || download.status >= 400) break
+      const location = download.headers.get('location')
+      if (!location || redirects === 5) throw new Error('Seedream image download returned an invalid or excessive redirect')
+      downloadUrl = parseDownloadUrl(new URL(location, downloadUrl).toString(), input.allowedDownloadHosts)
+    }
+    if (!download) throw new Error('Seedream image download did not return a response')
     if (!download.ok) return responseError(download, 'Seedream image download')
-    bytes = Buffer.from(await download.arrayBuffer())
+    downloadMime = responseMime(download)
+    bytes = await readBoundedImage(download, input.maxDownloadBytes)
   } else {
     throw new Error('Seedream image API returned no image data')
   }
   if (bytes.length === 0) throw new Error('Seedream image API returned empty image data')
+  const extension = outputExtension(bytes)
+  if (downloadMime && downloadMime !== (extension === '.jpg' ? 'image/jpeg' : 'image/' + extension.slice(1))) {
+    throw new Error('Seedream image download MIME does not match its image data')
+  }
   return {
     bytes,
     model: input.model,
@@ -247,6 +345,8 @@ async function requestSeedreamImage(input: {
 export class SeedreamImagesTransport implements CloudTransport {
   private readonly fetchImpl: typeof fetch
   private readonly requestTimeoutMs: number
+  private readonly maxDownloadBytes: number
+  private readonly allowedDownloadHosts: ReadonlySet<string>
   private readonly now: () => Date
 
   constructor(private readonly options: SeedreamImagesTransportOptions) {
@@ -258,14 +358,22 @@ export class SeedreamImagesTransport implements CloudTransport {
     if (!options.outputDirectory) throw new Error('Seedream output directory is required')
     this.fetchImpl = options.fetchImpl ?? fetch
     this.requestTimeoutMs = options.requestTimeoutMs ?? 180_000
+    this.maxDownloadBytes = options.maxDownloadBytes ?? 25 * 1024 * 1024
+    if (!Number.isSafeInteger(this.maxDownloadBytes) || this.maxDownloadBytes < 1) {
+      throw new Error('Seedream maxDownloadBytes must be a positive safe integer')
+    }
+    const apiHost = new URL(options.baseUrl).hostname.toLowerCase()
+    this.allowedDownloadHosts = new Set([apiHost, ...(options.allowedDownloadHosts ?? []).map((host) => host.toLowerCase())])
     this.now = options.now ?? (() => new Date())
   }
 
-  async healthcheck(): Promise<ProviderHealth> {
+  async healthcheck(context?: ProviderContext): Promise<ProviderHealth> {
+    context?.signal?.throwIfAborted()
     return { ok: true, detail: 'Seedream 4.0 transport configured; no network health probe performed' }
   }
 
   async generate(request: GenerationRequest, context: ProviderContext): Promise<GenerationResult> {
+    context.signal?.throwIfAborted()
     if (request.sourceImages.length !== 1) {
       throw new ProviderGenerationError('SeedreamImagesTransport requires exactly one source image', { attempts: 0, cloudCalls: 0 })
     }
@@ -273,6 +381,7 @@ export class SeedreamImagesTransport implements CloudTransport {
     if (!sourceImage) throw new ProviderGenerationError('Seedream source image is required', { attempts: 0, cloudCalls: 0 })
     const prompt = renderSeedreamPrompt(request.prompt)
     const signal = requestSignal(context, this.requestTimeoutMs)
+    let requestStarted = false
     try {
       const generated = await requestSeedreamImage({
         baseUrl: this.options.baseUrl,
@@ -284,6 +393,9 @@ export class SeedreamImagesTransport implements CloudTransport {
         imagePath: sourceImage,
         requestTimeoutMs: this.requestTimeoutMs,
         fetchImpl: this.fetchImpl,
+        allowedDownloadHosts: this.allowedDownloadHosts,
+        maxDownloadBytes: this.maxDownloadBytes,
+        onRequestStarted: () => { requestStarted = true },
         signal,
       })
       const extension = outputExtension(generated.bytes)
@@ -323,8 +435,13 @@ export class SeedreamImagesTransport implements CloudTransport {
         },
       }
     } catch (error) {
+      if (signal.aborted) throw signal.reason ?? error
       if (error instanceof ProviderGenerationError) throw error
-      throw new ProviderGenerationError(error instanceof Error ? error.message : String(error), { attempts: 1, cloudCalls: 1, retry: false })
+      throw new ProviderGenerationError(error instanceof Error ? error.message : String(error), {
+        attempts: requestStarted ? 1 : 0,
+        cloudCalls: requestStarted ? 1 : 0,
+        retry: false,
+      })
     }
   }
 }

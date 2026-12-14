@@ -143,13 +143,22 @@ export const agentLearningEventRecordSchema = z.object({
   sourceStateHash: nonEmptyString,
   payload: agentLearningPayloadSchema,
   payloadHash: nonEmptyString,
-  status: z.enum(['pending', 'applied', 'failed']),
+  status: z.enum(['pending', 'applied', 'failed', 'superseded']),
   attemptCount: z.number().int().nonnegative(),
   lastErrorCode: z.enum(['projection-failed', 'invalid-payload']).optional(),
+  supersededBy: nonEmptyString.optional(),
   createdAt: nonEmptyString,
   updatedAt: nonEmptyString,
   appliedAt: nonEmptyString.optional(),
-}).strict().superRefine(validateEventPayload)
+}).strict().superRefine((record, context) => {
+  validateEventPayload(record, context)
+  if (record.status === 'superseded' && record.supersededBy === undefined) {
+    context.addIssue({ code: 'custom', path: ['supersededBy'], message: 'Superseded agent learning events require a replacement event ID' })
+  }
+  if (record.status !== 'superseded' && record.supersededBy !== undefined) {
+    context.addIssue({ code: 'custom', path: ['supersededBy'], message: 'Only superseded agent learning events may reference a replacement event' })
+  }
+})
 
 export type AgentLearningEventType = z.infer<typeof agentLearningEventTypeSchema>
 export type AgentLearningPayload = z.infer<typeof agentLearningPayloadSchema>

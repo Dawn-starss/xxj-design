@@ -34,15 +34,17 @@ export function createNativeSessionSourceImageTools({ store, stateDirectory, att
         ...value.images.map((image) => ({ type: 'image', attachment: image.attachment })),
       ],
     },
-    execute: async ({ taskId: rawTaskId, expectedRevision }) => {
+    execute: async ({ taskId: rawTaskId, expectedRevision }, exec = {}) => {
       const id = taskId(rawTaskId)
       if (typeof attachments?.imageHostPath !== 'function') throw new HostToolError('SERVICE_UNAVAILABLE', 'DSH imageHostPath is unavailable')
       if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) throw new HostToolError('INVALID_INPUT', 'expectedRevision must be a non-negative integer')
       const state = await store.load(id)
       if (state.revision !== expectedRevision) throw new HostToolError('REVISION_CONFLICT', 'Agent task revision conflict: expected ' + expectedRevision + ', found ' + state.revision)
+      const sessionId = exec.agent?.sessionId ?? exec.agent?.session?.id ?? exec.agent?.session?.sessionId
+      if (typeof sessionId !== 'string' || !sessionId) throw new HostToolError('INVALID_INPUT', 'Native source images require the current DSH session identity')
       const images = []
       for (const source of state.sourceImages) {
-        const ref = await loadNativeImageReference({ stateDirectory, taskId: id, sourceHash: source.hash })
+        const ref = await loadNativeImageReference({ stateDirectory, taskId: id, sourceHash: source.hash, sessionId, signal: exec.signal })
         if (ref.mediaType === 'image/gif') throw new HostToolError('UNSUPPORTED', 'Animated native attachments are not supported for product understanding')
         const attachment = {
           attachmentId: ref.attachmentId,

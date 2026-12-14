@@ -145,7 +145,10 @@ test('agent closes the loop from grouped analysis to verified delivery folder an
     reviewer: async (state) => {
       assert.equal(state.phase, 'review')
       assert.equal(state.assets.length, 1)
-      return { status: 'passed' }
+      return {
+        status: 'passed',
+        assetReports: state.assets.map((asset) => ({ assetId: asset.assetId, status: 'passed', issues: [], checkedAt: now, reviewer: 'local-rules' as const })),
+      }
     },
     packageDirectory: join(fixtureDir, 'packages'),
     now: () => now,
@@ -639,19 +642,20 @@ test('unknown production commit status preserves the publication receipt', async
     packageDirectory: join(fixtureDir, 'unknown-production-packages'), now: () => now,
   })
   const started = await tools.startAgentProduction.execute({ taskId: fixture.analyzed.taskId, expectedRevision: fixture.planned.revision })
-  const originalSave = FileAgentTaskStateStore.prototype.save
-  const originalLoad = FileAgentTaskStateStore.prototype.load
-  let failReads = false
-  FileAgentTaskStateStore.prototype.save = async function (saved) {
-    await originalSave.call(this, saved)
-    if (saved.revision === started.revision + 1) {
-      failReads = true
-      throw new Error('injected-production-post-save-failure')
-    }
-  }
-  FileAgentTaskStateStore.prototype.load = async function (taskId) {
-    if (failReads) throw new Error('injected-production-cold-read-failure')
-    return originalLoad.call(this, taskId)
+  const originalLease = FileAgentTaskStateStore.prototype.withTaskLease
+  let failRecoveryLease = false
+  FileAgentTaskStateStore.prototype.withTaskLease = async function <T>(
+    taskId: string,
+    work: (state: AgentTaskState, saveLeased: (next: AgentTaskState) => Promise<void>) => Promise<T>,
+  ): Promise<T> {
+    if (failRecoveryLease) throw new Error('injected-production-cold-read-failure')
+    return originalLease.call(this, taskId, async (state, saveLeased) => work(state, async (next) => {
+      await saveLeased(next)
+      if (next.revision === started.revision + 1) {
+        failRecoveryLease = true
+        throw new Error('injected-production-post-save-failure')
+      }
+    })) as Promise<T>
   }
   try {
     await assert.rejects(tools.completeAgentProduction.execute({ taskId: fixture.analyzed.taskId, expectedRevision: started.revision }), (error: unknown) => {
@@ -665,11 +669,10 @@ test('unknown production commit status preserves the publication receipt', async
     assert.equal(commitCalls, 0)
     assert.equal(rollbackCalls, 0)
     assert.equal(discardCalls, 0)
-    const cold = await originalLoad.call(fixture.store, fixture.analyzed.taskId)
+    const cold = await originalLease.call(fixture.store, fixture.analyzed.taskId, async (state: AgentTaskState) => state) as AgentTaskState
     assert.equal(cold.phase, 'review')
   } finally {
-    FileAgentTaskStateStore.prototype.save = originalSave
-    FileAgentTaskStateStore.prototype.load = originalLoad
+    FileAgentTaskStateStore.prototype.withTaskLease = originalLease
   }
 })
 
@@ -691,25 +694,30 @@ test('production rollback failure preserves the original CAS rejection reason', 
     packageDirectory: join(fixtureDir, 'rollback-production-packages'), now: () => now,
   })
   const started = await tools.startAgentProduction.execute({ taskId: fixture.analyzed.taskId, expectedRevision: fixture.planned.revision })
-  const originalSave = FileAgentTaskStateStore.prototype.save
-  FileAgentTaskStateStore.prototype.save = async function (saved) {
-    if (saved.revision === started.revision + 1) throw new Error('Agent task changed while production assets were generated; production was not committed')
-    return originalSave.call(this, saved)
+  const originalLease = FileAgentTaskStateStore.prototype.withTaskLease
+  FileAgentTaskStateStore.prototype.withTaskLease = async function <T>(
+    taskId: string,
+    work: (state: AgentTaskState, saveLeased: (next: AgentTaskState) => Promise<void>) => Promise<T>,
+  ): Promise<T> {
+    return originalLease.call(this, taskId, async (state, saveLeased) => work(state, async (next) => {
+      if (next.revision === started.revision + 1) throw new Error('Agent task changed while production assets were generated; production was not committed')
+      return saveLeased(next)
+    })) as Promise<T>
   }
   try {
     await assert.rejects(tools.completeAgentProduction.execute({ taskId: fixture.analyzed.taskId, expectedRevision: started.revision }), (error: unknown) => {
-    assert.ok(error instanceof AggregateError)
-    assert.match(String(error.errors[0]), /changed while production assets were generated/)
-    assert.match(String(error.errors[1]), /injected-rollback-failure/)
-    return true
-  })
-  assert.equal(commitCalls, 0)
-  assert.equal(rollbackCalls, 1)
-  assert.equal(discardCalls, 0)
-  assert.equal(existsSync(join(fixture.outputDirectory, 'production', 'assets')), true, 'a failed rollback must preserve published evidence')
-  assert.ok(readdirSync(join(fixture.outputDirectory, 'production', 'assets')).length > 0)
+      assert.ok(error instanceof AggregateError)
+      assert.match(String(error.errors[0]), /changed while production assets were generated/)
+      assert.match(String(error.errors[1]), /injected-rollback-failure/)
+      return true
+    })
+    assert.equal(commitCalls, 0)
+    assert.equal(rollbackCalls, 1)
+    assert.equal(discardCalls, 0)
+    assert.equal(existsSync(join(fixture.outputDirectory, 'production', 'assets')), true, 'a failed rollback must preserve published evidence')
+    assert.ok(readdirSync(join(fixture.outputDirectory, 'production', 'assets')).length > 0)
   } finally {
-    FileAgentTaskStateStore.prototype.save = originalSave
+    FileAgentTaskStateStore.prototype.withTaskLease = originalLease
   }
 })
 

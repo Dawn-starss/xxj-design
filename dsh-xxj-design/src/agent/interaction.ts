@@ -356,6 +356,7 @@ export const agentProductionExecutionSchema = z.object({
     attempts: z.array(z.enum(['comfyui', 'openai-compat', 'sharp'])).min(1),
     fallbackUsed: z.boolean(),
     cloudCalls: z.number().int().nonnegative(),
+    fallbackReason: nonEmptyString.optional(),
     model: nonEmptyString.optional(),
     // Optional provenance for the write-only recipe observation layer. Old states
     // and providers that cannot report it remain valid; the observation layer skips
@@ -379,6 +380,14 @@ export function verifyAgentProductionExecution(execution: AgentProductionExecuti
   if (parsed.routes.length !== assets.length) throw new Error('Production execution routes must cover every asset exactly once')
   const byId = new Map(assets.map((asset) => [asset.assetId, asset]))
   if (byId.size !== assets.length) throw new Error('Production asset IDs must be unique')
+  const routeIds = new Set(parsed.routes.map((route) => route.assetId))
+  if (routeIds.size !== parsed.routes.length || [...routeIds].some((assetId) => !byId.has(assetId))) {
+    throw new Error('Production execution routes must cover every asset exactly once')
+  }
+  const hasCloudGeneration = parsed.routes.some((route) => route.attempts.includes('openai-compat'))
+  if ((parsed.mode === 'mixed') !== hasCloudGeneration) {
+    throw new Error('Production execution mode must match actual provider attempts')
+  }
   for (const route of parsed.routes) {
     const asset = byId.get(route.assetId)
     if (!asset || asset.hash !== route.assetHash) throw new Error('Production execution route does not match the verified asset: ' + route.assetId)
@@ -387,15 +396,19 @@ export function verifyAgentProductionExecution(execution: AgentProductionExecuti
       // Deterministic local composite: no generation attempt, no cloud call, and only
       // the white-background role may claim it.
       if (asset.role !== 'white-background') throw new Error('Only white-background assets may be produced by Sharp: ' + route.assetId)
-      if (route.attempts.length !== 1 || route.attempts[0] !== 'sharp' || route.fallbackUsed || route.cloudCalls !== 0) {
+      if (route.attempts.length !== 1 || route.attempts[0] !== 'sharp' || route.fallbackUsed || route.cloudCalls !== 0 || route.fallbackReason) {
         throw new Error('Sharp production evidence must be a single zero-cloud attempt')
       }
       continue
     }
-    if (route.attempts[0] !== parsed.primaryProvider || route.attempts.at(-1) !== route.providerId) throw new Error('Production execution route attempts do not match its providers')
+    if ((!route.fallbackReason && route.attempts[0] !== parsed.primaryProvider) || route.attempts.at(-1) !== route.providerId) throw new Error('Production execution route attempts do not match its providers')
     if (route.fallbackUsed !== (route.attempts.length > 1)) throw new Error('Production fallback evidence does not match its attempts')
-    if ((route.providerId === 'openai-compat' || (parsed.mode === 'mixed' && route.attempts[0] === 'openai-compat')) && route.cloudCalls < 1) {
-      throw new Error('Cloud production evidence requires a cloud call for every attempted cloud provider')
+    const attemptedCloud = route.attempts.includes('openai-compat')
+    if (route.cloudCalls < (attemptedCloud ? 1 : 0) || (!attemptedCloud && route.cloudCalls !== 0)) {
+      throw new Error('Production cloud call evidence does not match actual cloud generation attempts')
+    }
+    if (route.fallbackReason && (route.attempts.length !== 1 || route.attempts[0] !== 'comfyui' || route.providerId !== 'comfyui' || route.cloudCalls !== 0)) {
+      throw new Error('A provider construction fallback reason must describe a zero-cloud ComfyUI route')
     }
     if (parsed.mode === 'local' && (route.providerId !== 'comfyui' || route.attempts.length !== 1 || route.cloudCalls !== 0)) throw new Error('Local production evidence must contain exactly one zero-cloud ComfyUI attempt')
   }
@@ -472,6 +485,9 @@ export const agentTransitionSchema = z.object({
   event: nonEmptyString,
   at: nonEmptyString,
   resumePhase: agentResumePhaseSchema.optional(),
+  // Added for per-product direction sampling. Missing IDs remain readable in
+  // signed historical transitions and are interpreted conservatively below.
+  productId: nonEmptyString.optional(),
 }).strict()
 
 const directionCandidateSchema = z.object({
@@ -616,10 +632,8 @@ function allowedTransition(from: string, to: string, event: string, resumePhase?
     || (LEGACY_SKU_VERIFICATION_PHASES.has(from) && to === from)
   if (event === 'skus-confirmed') return (from === 'sku-confirmation' && ['sku-confirmation', 'direction-sampling'].includes(to))
     || (LEGACY_SKU_VERIFICATION_PHASES.has(from) && to === from)
-  if (event === 'direction-samples-reviewed') return (from === 'direction-sampling' && ['direction-sampling', 'direction-selection'].includes(to))
-    // A blocked draw may be repeated from the selection phase it landed in; when the rounds
-    // run out the same event ends the task instead of leaving it without an action.
-    || (from === 'direction-selection' && (to === from || to === 'failed'))
+  if (event === 'direction-samples-reviewed') return ['direction-sampling', 'direction-selection'].includes(from)
+    && ['direction-sampling', 'direction-selection', 'failed'].includes(to)
   if (event === 'direction-overridden') return ['direction-sampling', 'direction-selection'].includes(from) && ['direction-sampling', 'direction-selection'].includes(to)
   if (event === 'delivery-planned') return from === 'direction-selection' && to === 'direction-selection'
   if (event === 'requirements-updated') return from === to && ['intake', 'analysis'].includes(from)
@@ -1083,6 +1097,21 @@ export type AgentAssetReference = z.infer<typeof agentAssetReferenceSchema>
 export type AgentReviewState = z.infer<typeof agentReviewStateSchema>
 export type AgentTransition = z.infer<typeof agentTransitionSchema>
 export type AgentTaskState = z.infer<typeof agentTaskStateSchema> & { readonly [taskStateBrand]: true }
+
+export interface AgentDirectionSampleRoundHistory {
+  readonly rounds: number
+  readonly legacyAmbiguous: boolean
+}
+
+/** Counts only rounds that can be attributed to a product without guessing. */
+export function getAgentDirectionSampleRoundHistory(state: AgentTaskState, productId: string): AgentDirectionSampleRoundHistory {
+  const sampleTransitions = state.transitions.filter((transition) => transition.event === 'direction-samples-reviewed')
+  const legacyAmbiguous = state.groups.length > 1 && sampleTransitions.some((transition) => transition.productId === undefined)
+  const rounds = sampleTransitions.filter((transition) => transition.productId === productId
+    || (transition.productId === undefined && state.groups.length === 1 && state.groups[0]?.productId === productId)).length
+  return { rounds, legacyAmbiguous }
+}
+
 export type VerifiedDirectionSampleReviews = readonly DirectionSampleReview[] & { readonly [verifiedReviewsBrand]: true }
 export type VerifiedAgentAssetReferences = readonly AgentAssetReference[] & { readonly [verifiedAssetsBrand]: true }
 export type VerifiedAgentProductionRun = Readonly<{
@@ -1616,9 +1645,21 @@ function assertTransitionAllowed(state: AgentTaskState, event: AgentTaskEvent): 
     case 'production-completed':
       if (state.phase !== 'production') throw new Error('Assets can only complete during production')
       break
-    case 'review-completed':
+    case 'review-completed': {
       if (state.phase !== 'review') throw new Error('Review can only complete after production')
+      if (event.assetReports === undefined) throw new Error('Review requires one report for every produced asset')
+      const reportIds = event.assetReports.map((report) => report.assetId)
+      const assetIds = state.assets.map((asset) => asset.assetId)
+      if (new Set(reportIds).size !== reportIds.length || reportIds.length !== assetIds.length
+        || assetIds.some((assetId) => !reportIds.includes(assetId))) {
+        throw new Error('Review reports must cover every produced asset exactly once')
+      }
+      const aggregateStatus = event.assetReports.some((report) => report.status === 'failed')
+        ? 'failed'
+        : event.assetReports.some((report) => report.status === 'needs-human') ? 'needs-human' : 'passed'
+      if (event.status !== aggregateStatus) throw new Error('Aggregate review status must match all asset reports')
       break
+    }
     case 'readiness-evaluated':
       if (state.phase !== 'packaging') throw new Error('Publish readiness can only be evaluated during packaging')
       if (!state.delivery) throw new Error('Publish readiness requires a frozen delivery plan')
@@ -1826,7 +1867,10 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       // A draw where every sample misses the thresholds can be repeated with new samples,
       // but only a bounded number of times: after that the task fails with a reason instead
       // of sitting in a state nobody can advance.
-      const completedRounds = next.transitions.filter((item) => item.event === 'direction-samples-reviewed').length + 1
+      if (retryingBlockedDraw && getAgentDirectionSampleRoundHistory(current, event.productId).legacyAmbiguous) {
+        throw new Error('Legacy multi-product direction sample history is ambiguous; this product cannot be resampled safely')
+      }
+      const completedRounds = getAgentDirectionSampleRoundHistory(current, event.productId).rounds + 1
       if (selection.status === 'blocked' && completedRounds >= AGENT_DIRECTION_SAMPLE_ROUND_LIMIT) {
         next.phase = 'failed'
         next.failure = {
@@ -2089,6 +2133,7 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
     event: event.type,
     at: now,
     ...(event.type === 'answers-submitted' ? { resumePhase: current.resumePhase } : {}),
+    ...(event.type === 'direction-samples-reviewed' ? { productId: event.productId } : {}),
   })
   const parsed = deepFreeze(agentTaskStateSchema.parse(next)) as AgentTaskState
   const trusted = current.stateSignature || options.storageKey
@@ -2119,12 +2164,15 @@ export function getNextAgentTaskAction(state: AgentTaskState, requireDelivery = 
     case 'sku-confirmation': return 'confirm-product-skus'
     case 'direction-sampling': return 'generate-three-real-direction-samples'
     case 'direction-selection': {
-      if (requireDelivery && !current.delivery) return 'plan-agent-delivery'
-      const blocked = Object.values(current.selectedDirections).some((decision) => decision.status === 'blocked')
-      if (blocked) {
-        const rounds = current.transitions.filter((item) => item.event === 'direction-samples-reviewed').length
-        return rounds < AGENT_DIRECTION_SAMPLE_ROUND_LIMIT ? 'resample-direction-samples' : 'resolve-blocked-directions'
+      const blockedProducts = Object.entries(current.selectedDirections).filter(([, decision]) => decision.status === 'blocked')
+      if (blockedProducts.length > 0) {
+        const retryable = blockedProducts.every(([productId]) => {
+          const history = getAgentDirectionSampleRoundHistory(current, productId)
+          return !history.legacyAmbiguous && history.rounds < AGENT_DIRECTION_SAMPLE_ROUND_LIMIT
+        })
+        return retryable ? 'resample-direction-samples' : 'resolve-blocked-directions'
       }
+      if (requireDelivery && !current.delivery) return 'plan-agent-delivery'
       return canStartAgentProductionUnsafe(current) ? 'start-production' : 'resolve-blocked-directions'
     }
     case 'awaiting-user': return 'wait-for-user-answers'

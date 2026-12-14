@@ -8,6 +8,7 @@ import { createRequire } from 'node:module'
 import {
   FileAgentTaskStateAnchor,
   FileAgentTaskStateStore,
+  ProviderGenerationError,
   createAgentTaskState,
   getCategoryProfile,
   loadComfyWorkflow,
@@ -126,13 +127,16 @@ function executionSettings(workflow, workflowPath, fallbackPolicy) {
   }
 }
 
-async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cloudConstructionFails = false }) {
+async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cloudPreflightFails = false, cloudConstructionFails = false, costPerImageCny = 1, actualCostCny, cancelDuringPrompt = false, polish = false }) {
   const nativeFetch = globalThis.fetch
   let localCalls = 0
   let cloudCalls = 0
   let cloudConstructionCalls = 0
   let requestedDimensions
+  let polishReviewCalls = 0
+  let polishReviewRequestText = ''
   let definitions
+  const controller = new AbortController()
   try {
     const settings = executionSettings(seeded.workflow, seeded.workflowPath, fallbackPolicy)
     const guiService = {
@@ -142,9 +146,10 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
         if (cloudConstructionFails) throw new Error('injected-cloud-construction-failure')
         return {
           id: 'openai-compat',
-          capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: false, costPerImage: 1 },
+          capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: false, costPerImage: 1, ...(costPerImageCny === null ? {} : { costPerImageCny }) },
           healthcheck: async () => ({ ok: true }),
           generate: async (request) => {
+            if (cloudPreflightFails) throw new ProviderGenerationError('injected-cloud-preflight-failure', { attempts: 0, cloudCalls: 0 })
             cloudCalls += 1
             assert.equal(request.providerId, 'openai-compat')
             assert.equal(request.budget.allowCloud, true)
@@ -155,7 +160,7 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
             const outputPath = join(outputDirectory, 'cloud.png')
             mkdirSync(outputDirectory, { recursive: true })
             writeFileSync(outputPath, await sharp({ create: { width: request.assetSpec.width, height: request.assetSpec.height, channels: 3, background: '#b8c4d8' } }).png().toBuffer())
-            return { assetId: request.assetSpec.id, providerId: 'openai-compat', outputPaths: [outputPath], editableLayers: [], usage: { attempts: 1, successes: 1, cloudCalls: 1 }, warnings: [], model: 'image-test-model' }
+            return { assetId: request.assetSpec.id, providerId: 'openai-compat', outputPaths: [outputPath], editableLayers: [], usage: { attempts: 1, successes: 1, cloudCalls: 1, ...(actualCostCny === undefined ? {} : { actualCostCny }) }, warnings: [], model: 'image-test-model' }
           },
         }
       },
@@ -170,18 +175,52 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
       if (url.pathname === '/view') return new Response(new Uint8Array(await sharp({ create: { width: requestedDimensions?.width || 1024, height: requestedDimensions?.height || 1024, channels: 3, background: '#b8c4d8' } }).png().toBuffer()), { headers: { 'content-type': 'image/png' } })
       throw new Error('Unexpected route: ' + url.pathname)
     }
-    definitions = createAgentHostTools({ userQuestions: { ask: async () => ({ answers: [] }) } }, { ...value, workflowPath: seeded.workflowPath, getGuiService: () => guiService })
+    const ctx = { userQuestions: { ask: async () => ({ answers: [] }) } }
+    if (cancelDuringPrompt) {
+      ctx.llm = {
+        resolveModelInfo: async () => ({ inputModalities: ['text'] }),
+        prepareCall: async () => {
+          controller.abort(new DOMException('injected-prompt-cancellation', 'AbortError'))
+          throw controller.signal.reason
+        },
+      }
+    }
+    if (polish) {
+      ctx.attachments = { saveImage: async () => ({ id: 'polish-image' }) }
+      ctx.llm = {
+        resolveModelInfo: async () => ({ inputModalities: ['image', 'text'] }),
+        prepareCall: async () => ({
+          async stream(request) {
+            let reply = {}
+            const reviewText = request.messages[0].content.find((part) => part.type === 'text').text
+            if (reviewText.includes('请审这张商品页生成图')) {
+              polishReviewCalls += 1
+              polishReviewRequestText = reviewText
+              const assetId = reviewText.match(/资产：([^\n]+)/)?.[1]?.trim() ?? 'missing-asset-id'
+              reply = { findings: polishReviewCalls === 1 ? [{ assetId, issue: '背景干扰', instruction: 'clean the background' }] : [] }
+            }
+            return (async function * () {
+              yield { type: 'text-delta', text: JSON.stringify(reply) }
+              yield { type: 'finish', reason: { kind: 'stop' } }
+            })()
+          },
+        }),
+      }
+    }
+    definitions = createAgentHostTools(ctx, { ...value, workflowPath: seeded.workflowPath, getGuiService: () => guiService })
     const byName = new Map(definitions.map((definition) => [definition.name, definition]))
-    const started = await byName.get('start_agent_production').execute({ taskId: seeded.taskId, expectedRevision: seeded.sampled.revision }, {})
+    const current = await seeded.store.load(seeded.taskId)
+    const started = current.phase === 'production' ? current : await byName.get('start_agent_production').execute({ taskId: seeded.taskId, expectedRevision: current.revision }, {})
     let result
     let error
-    try { result = await byName.get('complete_agent_production').execute({ taskId: seeded.taskId, expectedRevision: started.revision }, {}) }
+    const exec = { signal: controller.signal, agent: { sessionId: 'mixed-test', model: { current: async () => ({ provider: 'test', model: 'test' }) } } }
+    try { result = await byName.get('complete_agent_production').execute({ taskId: seeded.taskId, expectedRevision: started.revision }, exec) }
     catch (caught) { error = caught }
     const state = await seeded.store.load(seeded.taskId)
-    return { result, error, state, localCalls, cloudCalls, cloudConstructionCalls }
+    return { result, error, state, localCalls, cloudCalls, cloudConstructionCalls, polishReviewCalls, polishReviewRequestText }
   } finally {
     globalThis.fetch = nativeFetch
-    definitions?.close()
+    await definitions?.close()
   }
 }
 
@@ -286,11 +325,167 @@ test('mixed production uses authorized local fallback when cloud provider constr
     assert.equal(outcome.cloudConstructionCalls, 1)
     assert.equal(outcome.cloudCalls, 0)
     assert.ok(outcome.localCalls > 0)
-    const route = outcome.state.productionRun.execution.routes[0]
-    assert.deepEqual(route.attempts, ['openai-compat', 'comfyui'])
+    const execution = outcome.state.productionRun.execution
+    const route = execution.routes[0]
+    assert.equal(execution.mode, 'local')
+    assert.equal(execution.primaryProvider, 'comfyui')
+    assert.deepEqual(route.attempts, ['comfyui'])
     assert.equal(route.providerId, 'comfyui')
-    assert.equal(route.fallbackUsed, true)
-    assert.equal(route.cloudCalls, 1)
+    assert.equal(route.fallbackUsed, false)
+    assert.match(route.fallbackReason, /construction failed/)
+    assert.equal(route.cloudCalls, 0)
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('mixed production blocks an unknown CNY price before any cloud request', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value)
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', costPerImageCny: null })
+    assert.match(String(outcome.error), /price|cost|CNY|人民币/i)
+    assert.equal(outcome.cloudCalls, 0)
+    assert.equal(outcome.localCalls, 0)
+    assert.equal(outcome.state.phase, 'production')
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a cloud request cannot reserve more than the task CNY budget', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value, { authorization: { cloudProcessing: true, budgetCny: 0.01, privacyAcknowledged: true } })
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', costPerImageCny: 1 })
+    assert.match(String(outcome.error), /budget|预算/i)
+    assert.equal(outcome.cloudCalls, 0)
+    assert.equal(outcome.localCalls, 0)
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('budget exhaustion after a failed request survives a new Host instance', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value, { authorization: { cloudProcessing: true, budgetCny: 1, privacyAcknowledged: true } })
+    const first = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', cloudFails: true })
+    assert.match(String(first.error), /injected-cloud-failure/)
+    assert.equal(first.cloudCalls, 1)
+    const second = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', cloudFails: false })
+    assert.match(String(second.error), /budget|预算/i)
+    assert.equal(second.cloudCalls, 0)
+    assert.equal(second.localCalls, 0)
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('unknown CNY pricing uses an authorized local fallback with zero cloud calls', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value)
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'local', costPerImageCny: null })
+    assert.equal(outcome.error, undefined)
+    assert.equal(outcome.cloudCalls, 0)
+    assert.ok(outcome.localCalls > 0)
+    assert.equal(outcome.state.productionRun.execution.mode, 'local')
+    const route = outcome.state.productionRun.execution.routes[0]
+    assert.deepEqual(route.attempts, ['comfyui'])
+    assert.equal(route.cloudCalls, 0)
+    assert.match(route.fallbackReason, /budget/)
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('polish regeneration shares the base task budget and recomputes final execution mode', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value, { authorization: { cloudProcessing: true, budgetCny: 1, privacyAcknowledged: true } })
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'local', polish: true })
+    assert.equal(outcome.error, undefined)
+    assert.equal(outcome.cloudCalls, 1, 'the base request consumed the whole cloud allowance')
+    assert.ok(outcome.localCalls > 0, 'regeneration uses the authorized local fallback')
+    assert.ok(outcome.polishReviewCalls > 0, 'the session vision adapter should review produced assets')
+    assert.ok(outcome.state.polish, 'the polish loop should persist visual review evidence; review text: ' + outcome.polishReviewRequestText)
+    assert.equal(outcome.state.polish.polishRounds, 2)
+    assert.equal(outcome.state.polish.polishAccepted, true)
+    assert.equal(outcome.state.productionRun.execution.mode, 'local')
+    assert.equal(outcome.state.productionRun.execution.primaryProvider, 'comfyui')
+    assert.deepEqual(outcome.state.productionRun.execution.routes[0].attempts, ['comfyui'])
+    assert.equal(outcome.state.productionRun.execution.routes[0].cloudCalls, 0)
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('verified failure before a cloud request releases its reservation and records a local route', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value)
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'local', cloudPreflightFails: true })
+    assert.equal(outcome.error, undefined)
+    assert.equal(outcome.cloudCalls, 0)
+    assert.ok(outcome.localCalls > 0)
+    assert.equal(outcome.state.productionRun.execution.mode, 'local')
+    assert.deepEqual(outcome.state.productionRun.execution.routes[0].attempts, ['comfyui'])
+    const ledgerName = readdirSync(value.stateDirectory).find((name) => name.startsWith('cloud-budget-'))
+    const ledger = JSON.parse(readFileSync(join(value.stateDirectory, ledgerName), 'utf8')).payload
+    assert.equal(ledger.reservations.length, 1)
+    assert.equal(ledger.reservations[0].status, 'settled')
+    assert.equal(ledger.reservations[0].chargedMicros, '0')
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('polish regeneration uses reconciled actual CNY costs from the task ledger', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value, { authorization: { cloudProcessing: true, budgetCny: 1.5, privacyAcknowledged: true } })
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', actualCostCny: 0.4, polish: true })
+    assert.equal(outcome.error, undefined)
+    assert.equal(outcome.cloudCalls, 2)
+    assert.equal(outcome.localCalls, 0)
+    assert.equal(outcome.state.polish.polishRounds, 2)
+    const ledgerName = readdirSync(value.stateDirectory).find((name) => name.startsWith('cloud-budget-'))
+    const ledger = JSON.parse(readFileSync(join(value.stateDirectory, ledgerName), 'utf8')).payload
+    assert.equal(ledger.reservations.length, 2)
+    assert.ok(ledger.reservations.every((entry) => entry.status === 'settled' && entry.chargedMicros === '400000'))
+  } finally {
+    seeded?.anchor.close()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('cancelling the prompt adapter starts neither cloud nor local generation', async () => {
+  const { root, value } = config()
+  let seeded
+  try {
+    seeded = await seedSampledTask(value)
+    const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'local', cancelDuringPrompt: true })
+    assert.ok(outcome.error)
+    assert.match(String(outcome.error), /cancel|abort/i)
+    assert.equal(outcome.cloudCalls, 0)
+    assert.equal(outcome.localCalls, 0)
+    assert.equal(outcome.state.phase, 'production')
+    assert.equal(outcome.state.assets.length, 0)
   } finally {
     seeded?.anchor.close()
     rmSync(root, { recursive: true, force: true })

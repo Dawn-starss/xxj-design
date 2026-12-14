@@ -3,7 +3,7 @@ import test from 'node:test'
 import { existsSync, lstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { AGENT_TASK_SCHEMA_VERSION, createAgentTaskState } from '../src/agent/interaction.ts'
+import { AGENT_TASK_SCHEMA_VERSION, createAgentTaskState, transitionAgentTask } from '../src/agent/interaction.ts'
 import { FileAgentTaskStateAnchor } from '../src/agent/fileAgentTaskStateAnchor.ts'
 import { FileAgentTaskStateStore } from '../src/agent/taskStateStore.ts'
 import { sha256 } from '../src/core/hash.ts'
@@ -259,4 +259,41 @@ test('file anchor rejects a hard-linked temporary record replacement before rena
   await assert.rejects(replacing.advance(taskId, { ...record, revision: 1, stateHash: sha256('anchor-one') }), /regular single-link file/)
   assert.equal(readFileSync(sentinel, 'utf8'), 'external anchor must survive')
   assert.equal(JSON.parse(readFileSync(join(directory, taskId + '.anchor.json'), 'utf8')).revision, 0)
+})
+
+class IntentCrashAfterStageStore extends FileAgentTaskStateStore {
+  protected override onCommitFileWritten(path: string): void {
+    if (path.endsWith('.intent.json')) throw new Error('simulated crash after intent staging')
+  }
+}
+
+test('an invalid intent key leaves pending evidence untouched for a later correct-key recovery', async (t) => {
+  const container = mkdtempSync(join(tmpdir(), 'dsh-state-intent-wrong-key-'))
+  const directory = join(container, 'state')
+  const anchor = new FileAgentTaskStateAnchor({ directory: join(container, 'anchor'), lockTimeoutMs: 0 })
+  t.after(() => { anchor.close(); rmSync(container, { recursive: true, force: true }) })
+  const original = await taskState(container)
+  const committed = new FileAgentTaskStateStore({ directory, storageKey, anchor, lockTimeoutMs: 0 })
+  await committed.save(original)
+  const next = transitionAgentTask(original, { type: 'failed', code: 'test', message: 'pending recovery' }, '2026-12-05T00:01:00.000Z', { storageKey })
+  const crashing = new IntentCrashAfterStageStore({ directory, storageKey, anchor, lockTimeoutMs: 0 })
+  await assert.rejects(crashing.save(next), /simulated crash after intent staging/)
+
+  const taskFiles = [
+    join(directory, original.taskId + '.intent.json'),
+    join(directory, original.taskId + '.json'),
+    join(directory, original.taskId + '.head.json'),
+    join(join(container, 'anchor'), original.taskId + '.anchor.json'),
+  ]
+  const beforeWrongKey = taskFiles.map((path) => readFileSync(path))
+  const wrongKeyStore = new FileAgentTaskStateStore({ directory, storageKey: 'incorrect-storage-key-that-is-long-enough', anchor, lockTimeoutMs: 0 })
+  await assert.rejects(wrongKeyStore.load(original.taskId), /signature is invalid/)
+  assert.deepEqual(taskFiles.map((path) => readFileSync(path)), beforeWrongKey)
+  assert.equal(readdirSync(directory).some((name) => name.includes('.corrupt.')), false)
+
+  const recovered = await new FileAgentTaskStateStore({ directory, storageKey, anchor, lockTimeoutMs: 0 }).load(original.taskId)
+  assert.equal(recovered.revision, next.revision)
+  assert.deepEqual(recovered.transitions, next.transitions)
+  assert.equal(existsSync(taskFiles[0]!), false)
+  assert.equal(readFileSync(taskFiles[1]!, 'utf8'), JSON.stringify(recovered, null, 2) + '\n')
 })

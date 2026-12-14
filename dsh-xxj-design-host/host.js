@@ -9,6 +9,7 @@ import { createSessionCopyPlanningAdapter } from './copy-planning.js'
 import { createSessionModulePlanningAdapter } from './module-planning.js'
 import { createSessionPolishReviewAdapter } from './polish-review.js'
 import { runPolishLoop } from './polish-loop.js'
+import { createTaskCloudBudget } from './cloud-budget.js'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -610,10 +611,9 @@ function createPublicationReceipt(record, stateDirectory, outputDirectory, rollb
       validatePublicationReceipt(validated, outputDirectory, validated.taskId)
       let statusKnown = false
       try {
-        await ensureCurrentSchema?.(validated.taskId)
-        await store.withTaskLease(validated.taskId, async (state) => {
+        const rollbackWithState = async (state) => {
           statusKnown = true
-          if (guard && (state.revision !== guard.expectedRevision || state.phase !== guard.expectedPhase)) {
+          if (guard?.expectedRevision !== undefined && (state.revision !== guard.expectedRevision || state.phase !== guard.expectedPhase)) {
             throw new Error('Production publication rollback state changed; receipt and assets were preserved')
           }
           const currentAttempt = state.productionRun?.attempt ?? state.productionAttempt
@@ -647,7 +647,14 @@ function createPublicationReceipt(record, stateDirectory, outputDirectory, rollb
           removePublicationReceipt(validated, stateDirectory, publicationFiles)
           published = false
           if (pendingPublications.get(validated.taskId) === receipt) pendingPublications.delete(validated.taskId)
-        })
+        }
+        if (guard?.state) {
+          if (guard.state.taskId !== validated.taskId) throw new Error('Production rollback lease belongs to a different task')
+          await rollbackWithState(guard.state)
+        } else {
+          await ensureCurrentSchema?.(validated.taskId)
+          await store.withTaskLease(validated.taskId, rollbackWithState)
+        }
       } catch (error) {
         if (!statusKnown) {
           throw new AggregateError([error], 'Production publication commit status is unknown; receipt and assets were preserved')
@@ -867,7 +874,7 @@ function wrapTool(name, description, parameters, timeoutMs, tool, options = {}) 
           error.name = 'AbortError'
           throw error
         }
-        const value = await tool.execute(prepared.args, { signal: exec.signal, ...(exec.agent !== undefined ? { agent: exec.agent } : {}) })
+        const value = prepared.persisted ?? await tool.execute(prepared.args, { signal: exec.signal, ...(exec.agent !== undefined ? { agent: exec.agent } : {}) })
         // Cancellation is cooperative inside the operation. Once it returns,
         // report its real outcome instead of relabelling a committed result as
         // aborted merely because the caller's signal fired during the commit.
@@ -913,8 +920,12 @@ function checkSubmittedAnswersMatchAsk(pendingUserAnswers, args) {
       throw new Error('answer for ' + key + ' must be exactly the value the user provided: ' + expected[key])
     }
   }
-  pendingUserAnswers.delete(args.taskId)
-  return { args }
+  return { args, pending }
+}
+
+function assertNotCancelled(signal, error) {
+  signal?.throwIfAborted()
+  if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.code === 'ABORTED') throw error
 }
 
 function plannedSpecs(facts, profile, direction) {
@@ -937,6 +948,7 @@ export function createAgentHostTools(ctx, config = {}) {
     anchor,
     learningStore,
   })
+  const cloudBudget = createTaskCloudBudget({ store, stateDirectory: resolved.stateDirectory, storageKey: resolved.storageKey })
   const understanding = resolved.productUnderstandingMode === 'dsh-llm'
     && typeof ctx.llm?.prepareCall === 'function' && typeof ctx.attachments?.saveImage === 'function'
     ? createDshProductUnderstandingAdapter(ctx)
@@ -1079,13 +1091,17 @@ export function createAgentHostTools(ctx, config = {}) {
       }
       if (cloudRequested && cloudAuthorized) {
         try {
+          assertNotCancelled(signal)
           cloudProvider = await guiService.createCloudProvider(join(stagingDirectory, 'assets'))
+          assertNotCancelled(signal)
         } catch (error) {
+          assertNotCancelled(signal, error)
           if (executionSettings.fallbackPolicy !== 'local') throw error
           cloudConstructionFailure = true
         }
       }
       for (const facts of context.productAnalyses) {
+        assertNotCancelled(signal)
         const direction = context.selectedDirections[facts.productId]
         if (!direction || direction.status !== 'selected' || !direction.candidateId) {
           throw new Error('Production requires a selected verified direction: ' + facts.productId)
@@ -1095,6 +1111,7 @@ export function createAgentHostTools(ctx, config = {}) {
         const plannedItems = planned?.imagePlan.items.map(({ slotId: _slotId, sequence: _sequence, ...spec }) => spec)
           ?? plannedSpecs(facts, context.categoryProfile, direction.candidateId)
         for (const spec of plannedItems) {
+          assertNotCancelled(signal)
           if (polishRun.only && !polishRun.only.has(spec.id)) continue
           let source = facts.sourceImages.find((image) => image.id === spec.sourceImageId)
           if (!planned && !source) source = facts.sourceImages[0]
@@ -1180,10 +1197,12 @@ export function createAgentHostTools(ctx, config = {}) {
               structuredPrompt = built.prompt
               promptSource = built.generation.mode === 'ai' ? 'ai' : 'fallback'
               promptVersion = built.audit.version
-            } catch {
-              // buildPrompt already stamped an explicit fallback flag into uncertaintyFlags.
+            } catch (error) {
+              assertNotCancelled(signal, error)
+              // Invalid model descriptions may use the deterministic prompt.
             }
           }
+          assertNotCancelled(signal)
           // Hash only; the observation layer never stores prompt text.
           const promptHash = sha256(stableJson(structuredPrompt))
           const request = {
@@ -1197,28 +1216,61 @@ export function createAgentHostTools(ctx, config = {}) {
             privacy: { allowUpload: false },
           }
           let result
-          let attempts
-          let failedCloudCalls = cloudConstructionFailure ? 1 : 0
+          let attempts = ['comfyui']
+          let failedCloudCalls = 0
+          let fallbackReason = cloudConstructionFailure ? 'Cloud provider construction failed before any generation request' : undefined
+          let reservation
           if (cloudProvider) {
-            attempts = ['openai-compat']
             try {
+              reservation = await cloudBudget.reserve({
+                taskId: context.taskId,
+                productionAttempt,
+                idempotencyKey: request.idempotencyKey,
+                costPerCallCny: cloudProvider.capabilities?.costPerImageCny,
+                signal,
+              })
+            } catch (error) {
+              assertNotCancelled(signal, error)
+              if (executionSettings?.fallbackPolicy !== 'local' || error?.fallbackAllowed !== true) throw error
+              fallbackReason = 'Cloud generation was blocked by the task budget before any generation request'
+            }
+          }
+          if (reservation) {
+            attempts = ['openai-compat']
+            let cloudFailure
+            let settledUsage
+            let cloudRequestInvoked = false
+            try {
+              assertNotCancelled(signal)
+              cloudRequestInvoked = true
               result = await cloudProvider.generate({
                 ...request,
                 providerId: 'openai-compat',
                 budget: { allowCloud: true, maxCloudCalls: 1, maxTotalCalls: 1 },
                 privacy: { allowUpload: true },
               }, { signal })
+              if (result.usage?.actualCostCny !== undefined) settledUsage = { actualCostCny: result.usage.actualCostCny }
             } catch (error) {
-              if (executionSettings?.fallbackPolicy !== 'local') throw error
-              failedCloudCalls = error instanceof ProviderGenerationError ? Math.max(0, Number(error.usage?.cloudCalls) || 0) : 1
-              attempts.push('comfyui')
+              cloudFailure = error
+              if (!cloudRequestInvoked || (error instanceof ProviderGenerationError && error.usage.attempts === 0 && error.usage.cloudCalls === 0)) {
+                settledUsage = { actualCostCny: 0 }
+              }
+            }
+            await cloudBudget.settle({ taskId: context.taskId, reservation, ...(settledUsage ? { usage: settledUsage } : {}) })
+            if (cloudFailure) {
+              assertNotCancelled(signal, cloudFailure)
+              if (executionSettings?.fallbackPolicy !== 'local') throw cloudFailure
+              failedCloudCalls = cloudFailure instanceof ProviderGenerationError ? Math.max(0, Number(cloudFailure.usage?.cloudCalls) || 0) : 1
+              if (failedCloudCalls > 0) attempts.push('comfyui')
+              else {
+                attempts = ['comfyui']
+                fallbackReason = 'Cloud provider failed before any generation request'
+              }
+              assertNotCancelled(signal)
               result = await productionProvider.generate(request, { signal })
             }
-          } else if (cloudConstructionFailure) {
-            attempts = ['openai-compat', 'comfyui']
-            result = await productionProvider.generate(request, { signal })
           } else {
-            attempts = ['comfyui']
+            assertNotCancelled(signal)
             result = await productionProvider.generate(request, { signal })
           }
           const outputPath = result.outputPaths[0]
@@ -1240,6 +1292,7 @@ export function createAgentHostTools(ctx, config = {}) {
             providerId: result.providerId,
             attempts,
             fallbackUsed: attempts.length > 1,
+            ...(fallbackReason ? { fallbackReason } : {}),
             cloudCalls: failedCloudCalls + (result.providerId === 'openai-compat' ? Math.max(1, Number(result.usage?.cloudCalls) || 0) : Number(result.usage?.cloudCalls) || 0),
             ...(result.model ? { model: result.model } : {}),
             workflowId: result.workflowId || request.workflowId,
@@ -1328,11 +1381,17 @@ export function createAgentHostTools(ctx, config = {}) {
         return { assets: revised.assets, routes: revised.execution?.routes ?? [] }
       },
     })
+    assertNotCancelled(executionContext.getStore()?.signal)
     if (!result.polish) return base
+    const cloudAttempted = result.routes.some((route) => route.attempts.includes('openai-compat'))
     return {
       ...base,
       assets: result.assets,
-      execution: base.execution ? { ...base.execution, routes: result.routes } : undefined,
+      execution: base.execution ? {
+        mode: cloudAttempted ? 'mixed' : 'local',
+        primaryProvider: cloudAttempted ? 'openai-compat' : 'comfyui',
+        routes: result.routes,
+      } : undefined,
       polish: result.polish,
     }
   }
@@ -1341,14 +1400,15 @@ export function createAgentHostTools(ctx, config = {}) {
     const taskId = context?.taskId
     if (!taskId) throw new Error('Production publication requires a task id')
     if (!publicationTaskIdPattern.test(taskId)) throw new Error('Invalid production publication task id')
-    const persisted = await loadTaskForTool(taskId)
+    const persisted = context.state ?? await loadTaskForTool(taskId)
+    if (persisted.taskId !== taskId) throw new Error('Production publication lease belongs to a different task')
     const productionAttempt = assertHostProductionAttempt(context, persisted)
     const pending = pendingPublications.get(taskId)
     if (pending) {
       if ((pending.productionAttempt ?? 1) !== productionAttempt) {
         throw new Error('A pending production publication belongs to a different attempt; receipt and assets were preserved')
       }
-      await pending.rollback({ expectedRevision: persisted.revision, expectedPhase: persisted.phase })
+      await pending.rollback({ expectedRevision: persisted.revision, expectedPhase: persisted.phase, ...(context.state ? { state: context.state } : {}) })
     }
     const sourceDirectories = new Set(assets.map((asset) => dirname(asset.path)))
     if (sourceDirectories.size !== 1) throw new Error('Production assets must share one staging directory')
@@ -1411,7 +1471,7 @@ export function createAgentHostTools(ctx, config = {}) {
       const cleanupErrors = []
       if (published) {
         try {
-          if (receipt && pendingPublications.get(taskId) === receipt) await receipt.rollback({ expectedRevision: persisted.revision, expectedPhase: persisted.phase })
+          if (receipt && pendingPublications.get(taskId) === receipt) await receipt.rollback({ expectedRevision: persisted.revision, expectedPhase: persisted.phase, ...(context.state ? { state: context.state } : {}) })
           else if (publicationToken) await safelyRemoveAgentDirectory(finalAssetsDirectory, publicationToken, { allowMissing: true, label: 'Production assets directory' })
           else throw new Error('Production publication cleanup token is unavailable; assets were preserved')
         } catch (cleanupError) {
@@ -1439,9 +1499,7 @@ export function createAgentHostTools(ctx, config = {}) {
     }
   }
   const reviewer = async (state) => {
-    if (state.polish && !state.polish.polishAccepted) {
-      return { status: 'needs-human', reason: '视觉打磨两轮后仍有问题，需人工复核', checkedAt: new Date().toISOString(), reviewer: 'vision-ai' }
-    }
+    const polishNeedsHuman = state.polish && !state.polish.polishAccepted
     const run = state.productionRun
     if (!run) return { status: 'failed', reason: 'Production evidence is missing', checkedAt: new Date().toISOString(), reviewer: 'local-rules' }
     const specs = new Map()
@@ -1458,7 +1516,14 @@ export function createAgentHostTools(ctx, config = {}) {
       const spec = specs.get(asset.assetId)
       if (!spec) return { status: 'failed', reason: 'Asset has no verified plan: ' + asset.assetId, checkedAt: new Date().toISOString(), reviewer: 'local-rules' }
       const report = await reviewAsset(spec, asset.path)
-      assetReports.push({ assetId: asset.assetId, status: report.status, issues: report.issues, checkedAt: report.checkedAt, reviewer: report.reviewer })
+      const needsPolishReview = polishNeedsHuman && asset.role !== 'white-background' && report.status !== 'failed'
+      assetReports.push({
+        assetId: asset.assetId,
+        status: needsPolishReview ? 'needs-human' : report.status,
+        issues: needsPolishReview ? [...report.issues, { severity: 'warning', code: 'visual-polish-unresolved', message: '视觉打磨后仍有问题，需人工复核', assetId: asset.assetId }] : report.issues,
+        checkedAt: report.checkedAt,
+        reviewer: needsPolishReview ? 'vision-ai' : report.reviewer,
+      })
     }
     const status = assetReports.some((report) => report.status === 'failed')
       ? 'failed'
@@ -1571,8 +1636,7 @@ export function createAgentHostTools(ctx, config = {}) {
       type: 'object', additionalProperties: false, properties: { images: { type: 'array', items: imageInputSchema } }, required: ['images'],
     }, 120_000, intake.intakeAgentImages, {
       beforeExecute: async (args, exec) => {
-        if (!Array.isArray(args.images) || !args.images.some((image) => image && typeof image === 'object' && typeof image.attachmentId === 'string')) return { args }
-        const { importNativeAgentImages, saveNativeImageProvenance } = await import('./native-attachment-intake.js')
+        if (!Array.isArray(args.images)) return { args }
         for (const image of args.images) {
           if (!image || typeof image !== 'object' || typeof image.id !== 'string'
             || (typeof image.path === 'string') === (typeof image.attachmentId === 'string')) {
@@ -1580,6 +1644,13 @@ export function createAgentHostTools(ctx, config = {}) {
           }
         }
         const nativeInputs = args.images.filter((image) => typeof image.attachmentId === 'string')
+        if (nativeInputs.length === 0) return { args }
+        if (nativeInputs.length !== args.images.length) {
+          throw new HostToolError('UNSUPPORTED', 'Intake does not support mixing local paths and native attachments in one task')
+        }
+        const sessionId = exec.agent?.sessionId ?? exec.agent?.session?.id ?? exec.agent?.session?.sessionId
+        if (typeof sessionId !== 'string' || !sessionId) throw new HostToolError('INVALID_INPUT', 'Native image import requires the current DSH session identity')
+        const { importNativeAgentImages, saveNativeImageProvenance } = await import('./native-attachment-intake.js')
         const imported = await importNativeAgentImages({
           images: nativeInputs,
           agent: exec.agent,
@@ -1589,16 +1660,14 @@ export function createAgentHostTools(ctx, config = {}) {
         })
         let committed = false
         try {
-          const nativeById = new Map(imported.images.map((image) => [image.id, image]))
-          const images = args.images.map((image) => nativeById.get(image.id) ?? { id: image.id, path: image.path })
+          const images = imported.images.map((image) => ({ id: image.id, path: image.path }))
           const state = await intake.intakeAgentImages.execute({ images })
           committed = state.status === 'created'
-          if (state.status === 'exists') {
-            await imported.cleanup()
-            return { args: { images }, persisted: state }
+          const referencesById = new Map(imported.references.map((reference) => [reference.id, reference]))
+          if (referencesById.size !== imported.references.length || state.sourceImages.length !== referencesById.size
+            || state.sourceImages.some((source) => referencesById.get(source.id)?.sourceHash !== source.hash)) {
+            throw new HostToolError('CONFLICT', 'Imported references do not match the persisted task source images')
           }
-          const sessionId = exec.agent?.sessionId ?? exec.agent?.session?.id
-          if (typeof sessionId !== 'string' || !sessionId) throw new HostToolError('INVALID_INPUT', 'Native image import requires the current DSH session identity')
           await saveNativeImageProvenance({
             stateDirectory: resolved.stateDirectory,
             taskId: state.taskId,
@@ -1614,6 +1683,7 @@ export function createAgentHostTools(ctx, config = {}) {
             })),
             signal: exec.signal,
           })
+          if (!committed) await imported.cleanup()
           return { args: { images }, persisted: state }
         } catch (error) {
           // Once core intake commits, its source files are durable task assets.
@@ -1657,7 +1727,7 @@ export function createAgentHostTools(ctx, config = {}) {
       },
       required: ['taskId', 'expectedRevision', 'productId', 'confirmationRevision', 'decisions'],
     }, 120_000, sku.confirmAgentSkus),
-    wrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性六维评分（商品保真、品牌匹配、平台可读性、构图、差异化、真实感）并自动选优；仅调用本机ComfyUI。三个样张都没过阈值时会阻断生产且无法重采，此时如实告知用户。', {
+    wrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性六维评分（商品保真、品牌匹配、平台可读性、构图、差异化、真实感）并自动选优；仅调用本机ComfyUI。全部未过阈值时可为该商品自动重采，最多三轮，额度耗尽则返回明确失败原因。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' } }, required: ['taskId', 'expectedRevision', 'productId'],
     }, 1_800_000, directions.sampleAgentDirections, {
       beforeExecute: async (args, exec) => {
@@ -1926,6 +1996,10 @@ export function createAgentHostTools(ctx, config = {}) {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, answers: { type: 'object', additionalProperties: true } }, required: ['taskId', 'expectedRevision', 'answers'],
     }, 120_000, questions.submitAgentUserAnswers, {
       beforeExecute: async (args) => checkSubmittedAnswersMatchAsk(pendingUserAnswers, args),
+      transform: (value, args, _exec, prepared) => {
+        if (pendingUserAnswers.get(args.taskId) === prepared.pending) pendingUserAnswers.delete(args.taskId)
+        return value
+      },
     }),
     wrapTool('start_agent_production', '仅在全部商品已有通过门禁的选定方向时启动生产；审稿失败后可在无未决发布回执时显式重启新尝试。', mutationParameters, 120_000, production.startAgentProduction, {
       beforeExecute: async (args) => {
@@ -1935,7 +2009,7 @@ export function createAgentHostTools(ctx, config = {}) {
         return { args }
       },
     }),
-    wrapTool('complete_agent_production', '按宿主执行设置生成并原子提交资产：local 模式使用本机 ComfyUI；mixed 模式仅在显式启用时使用云 Provider，并受上传许可与预算约束；单资产预算强制生效。', mutationParameters, 3_600_000, production.completeAgentProduction, {
+    wrapTool('complete_agent_production', '按宿主执行设置生成并原子提交资产：local 模式使用本机 ComfyUI；mixed 模式使用显式授权的云 Provider，每次请求前预留任务共享人民币额度，覆盖失败与打磨，缺少可信单次费用上界时按配置暂停或回退本机。', mutationParameters, 3_600_000, production.completeAgentProduction, {
       beforeExecute: async (args) => {
         const state = await loadTaskForTool(args.taskId)
         if (state.revision !== args.expectedRevision) {

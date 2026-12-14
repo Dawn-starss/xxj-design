@@ -294,8 +294,24 @@ export function recoverAgentLearningProjection(store: LearningStore, state: Agen
       if (store.discardAgentPackageLearningEvent(record.id)) recovered += 1
       continue
     }
-    if (record.status === 'applied') continue
+    if (record.status === 'applied' || record.status === 'superseded') continue
     const event = byId.get(record.id)
+    if (!event && record.eventType === 'direction-samples-reviewed') {
+      const productIds = record.payload.productIds
+      const oldSampleSetId = record.payload.evidence.sampleSetId
+      const productId = productIds?.length === 1 ? productIds[0] : undefined
+      const currentSampleSetId = productId === undefined ? undefined : state.directionSampleEvidence[productId]?.sampleSetId
+      if (productId !== undefined && typeof oldSampleSetId === 'string'
+        && currentSampleSetId !== undefined && oldSampleSetId !== currentSampleSetId) {
+        const replacement = byId.get(eventId(state.taskId, 'direction-samples-reviewed', currentSampleSetId))
+        if (replacement) {
+          prepareStableEvent(store, replacement)
+          const superseded = store.supersedeAgentLearningEvent(record.id, replacement.id)
+          if (superseded) recovered += 1
+          continue
+        }
+      }
+    }
     if (!event) throw new Error('Agent learning event no longer matches committed task evidence: ' + record.id)
     prepareStableEvent(store, event)
     const applied = store.applyAgentLearningEvent(record.id)

@@ -88,6 +88,27 @@ function makeRequest(role = 'main-square', maxTotalCalls = 2): GenerationRequest
   }
 }
 
+test('RoutedProvider forwards cancellation to healthcheck and does not fall back while probing', async () => {
+  const controller = new AbortController()
+  const primary = new StubProvider('comfyui')
+  const fallback = new StubProvider('sharp')
+  let receivedContext: ProviderContext | undefined
+  primary.healthcheck = async (context?: ProviderContext) => {
+    receivedContext = context
+    return new Promise<ProviderHealth>(() => {})
+  }
+  const router = new RoutedProvider({ primary, fallback })
+  const pending = router.generate(makeRequest(), { signal: controller.signal })
+  const cancelled = new Promise<never>((_resolve, reject) => {
+    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
+  })
+  controller.abort(new Error('route cancelled'))
+  await assert.rejects(Promise.race([pending, cancelled]), /route cancelled/)
+  assert.equal(receivedContext?.signal, controller.signal)
+  assert.equal(primary.calls, 0)
+  assert.equal(fallback.calls, 0)
+})
+
 test('RoutedProvider sends non-white assets to the primary provider and preserves local usage', async () => {
   const primary = new StubProvider('comfyui')
   const fallback = new StubProvider('sharp')

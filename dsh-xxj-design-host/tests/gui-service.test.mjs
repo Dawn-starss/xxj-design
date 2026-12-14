@@ -88,6 +88,7 @@ test('GUI execution settings enforce mixed authorization and keep cloud secrets 
   const service = createAgentGuiService({
     settingsPath,
     readSecret: async (ref) => ref === mixed.cloudSecretRef ? 'test-secret' : undefined,
+    cloudCostPerImageCny: 0.8,
     fetchImpl: async () => { throw new Error('unexpected network request') },
   })
   const execution = await service.getExecutionSettings()
@@ -97,6 +98,7 @@ test('GUI execution settings enforce mixed authorization and keep cloud secrets 
   assert.doesNotMatch(JSON.stringify(execution), /test-secret/)
   const provider = await service.createCloudProvider(join(directory, 'cloud-output'))
   assert.equal(provider.id, 'openai-compat')
+  assert.equal(provider.capabilities.costPerImageCny, 0.8)
   const publicSettings = await service.invoke('settings.get', {})
   assert.equal(publicSettings.ok, true)
   assert.equal(publicSettings.result.settings.cloudSecretRef, mixed.cloudSecretRef)

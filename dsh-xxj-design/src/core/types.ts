@@ -222,6 +222,8 @@ export interface ProviderCapabilities {
   supportedRatios: string[]
   localOnly: boolean
   costPerImage?: number | undefined
+  /** Trusted upper bound in CNY for one generate call. */
+  costPerImageCny?: number | undefined
 }
 
 export interface GenerationBudget {
@@ -258,6 +260,8 @@ export interface GenerationResult {
     attempts: number
     successes: number
     cloudCalls: number
+    /** Verified CNY charge supplied by the transport, when available. */
+    actualCostCny?: number | undefined
     tokens?: number | undefined
   }
   warnings: string[]

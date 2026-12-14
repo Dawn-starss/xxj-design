@@ -76,6 +76,53 @@ test('identical snapshots dedupe and preserve immutable historical snapshot', (t
   db.close()
 })
 
+test('out-of-order and duplicate snapshots keep the newest captured content current without rewriting change history', (t) => {
+  const { store } = setup(t)
+  store.ingestProductSnapshot(snapshot({ title: '基线标题', capturedAt: '2026-12-01T08:00:00.000Z' }))
+  const newestInput = snapshot({ title: '新标题', capturedAt: '2026-12-01T10:00:00.000Z' })
+  const newest = store.ingestProductSnapshot(newestInput)
+  const initialEvents = store.getChangeEvents(newest.product.id)
+  assert.ok(initialEvents.length > 0)
+  const older = store.ingestProductSnapshot(snapshot({ title: '旧标题', capturedAt: '2026-12-01T09:00:00.000Z' }))
+  assert.equal(older.created, true)
+  assert.equal(store.getCachedProduct({ platform: 'taobao', platformProductId: 'item-1' })?.snapshot?.id, newest.snapshot.id)
+  assert.deepEqual(older.changeEvents, [])
+
+  const db = new DatabaseSync(store.databasePath)
+  db.prepare('UPDATE products SET current_snapshot_id = ?, title = ? WHERE id = ?').run(older.snapshot.id, older.snapshot.title, newest.product.id)
+  db.close()
+  const repeatedNewest = store.ingestProductSnapshot({ ...newestInput, collectedAt: '2026-12-01T11:00:00.000Z' })
+  assert.equal(repeatedNewest.created, false)
+  assert.equal(repeatedNewest.snapshot.id, newest.snapshot.id)
+  assert.equal(store.getCachedProduct({ platform: 'taobao', platformProductId: 'item-1' })?.snapshot?.id, newest.snapshot.id)
+  assert.deepEqual(repeatedNewest.changeEvents, [])
+  assert.deepEqual(store.getChangeEvents(newest.product.id), initialEvents)
+  assert.equal(store.getFreshness({ platform: 'taobao', platformProductId: 'item-1', now: '2026-12-01T10:00:30.000Z', ttlSeconds: 60 }).status, 'fresh')
+  assert.equal(store.getFreshness({ platform: 'taobao', platformProductId: 'item-1', now: '2026-12-01T10:02:00.000Z', ttlSeconds: 60 }).status, 'stale')
+})
+
+test('equal capture times use a stable snapshot identity tie-break independent of import order', (t) => {
+  const left = setup(t)
+  const right = setup(t)
+  const firstInput = snapshot({ title: '同刻甲', capturedAt: '2026-12-01T10:00:00.000Z' })
+  const secondInput = snapshot({ title: '同刻乙', capturedAt: '2026-12-01T10:00:00.000Z' })
+  const leftFirst = left.store.ingestProductSnapshot(firstInput)
+  const leftSecond = left.store.ingestProductSnapshot(secondInput)
+  const rightFirst = right.store.ingestProductSnapshot(secondInput)
+  const rightSecond = right.store.ingestProductSnapshot(firstInput)
+  const expectedId = [leftFirst.snapshot.id, leftSecond.snapshot.id].sort().at(-1)
+  assert.equal(left.store.getCachedProduct({ platform: 'taobao', platformProductId: 'item-1' })?.snapshot?.id, expectedId)
+  assert.equal(right.store.getCachedProduct({ platform: 'taobao', platformProductId: 'item-1' })?.snapshot?.id, expectedId)
+  const leftEvents = left.store.getChangeEvents(leftFirst.product.id)
+  const rightEvents = right.store.getChangeEvents(rightFirst.product.id)
+  const leftWinnerInput = leftFirst.snapshot.id === expectedId ? firstInput : secondInput
+  const rightWinnerInput = rightFirst.snapshot.id === expectedId ? firstInput : secondInput
+  assert.equal(left.store.ingestProductSnapshot(leftWinnerInput).created, false)
+  assert.equal(right.store.ingestProductSnapshot(rightWinnerInput).created, false)
+  assert.deepEqual(left.store.getChangeEvents(leftFirst.product.id), leftEvents)
+  assert.deepEqual(right.store.getChangeEvents(rightFirst.product.id), rightEvents)
+})
+
 test('cache includes child rows, source provenance and title/page features', (t) => {
   const { store } = setup(t)
   store.upsertCategory({ id: 'necklace', name: '项链', version: 'v1', profile: { label: '项链' } })

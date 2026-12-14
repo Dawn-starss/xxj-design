@@ -26,6 +26,7 @@ import {
 } from '../src/agent/interaction.ts'
 import { signCanonicalPayload } from '../src/agent/stateSigning.ts'
 import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
+import { openLearningStore } from '../src/learning/store.ts'
 import { completeAnalysisForTest, saveAnalysisForTest } from './agentSkuFixture.ts'
 import { planDirectionCandidates } from '../src/agent/directionPlanning.ts'
 import { loadComfyWorkflow } from '../src/providers/comfyWorkflow.ts'
@@ -101,7 +102,7 @@ const reviewer = async (input: AgentDirectionSampleReviewInput) => scoreAgentDir
   imageHash: input.imageHash, width: input.width, height: input.height,
 })
 
-function fakeProvider(options: { id?: string; localOnly?: boolean; maxBatch?: number; cloudCalls?: number; endpointOrigin?: string; requestHash?: string; inputHashes?: string[]; duplicatePixels?: boolean; outputRoot?: string; healthcheck?: ImageProvider['healthcheck']; onGenerate?: (request: GenerationRequest) => Promise<void> | void } = {}) {
+function fakeProvider(options: { id?: string; localOnly?: boolean; maxBatch?: number; cloudCalls?: number; endpointOrigin?: string; requestHash?: string; inputHashes?: string[]; duplicatePixels?: boolean; whiteProducts?: boolean; outputRoot?: string; healthcheck?: ImageProvider['healthcheck']; onGenerate?: (request: GenerationRequest) => Promise<void> | void } = {}) {
   const calls: GenerationRequest[] = []
   const contexts: ProviderContext[] = []
   const outputs: string[] = []
@@ -118,8 +119,10 @@ function fakeProvider(options: { id?: string; localOnly?: boolean; maxBatch?: nu
       sequence += 1
       const outputPath = join(options.outputRoot ?? fixtureDir, 'sample-output-' + sequence + '-' + Math.random().toString(16).slice(2) + '.png')
       const background = options.duplicatePixels ? '#c8a97e' : ['#d8c3a5', '#eeeeee', '#c7d3cc'][(sequence - 1) % 3] ?? '#c7d3cc'
-      const bytes = await sharp({ create: { width: 48, height: 48, channels: 3, background } })
-        .png(options.duplicatePixels ? { compressionLevel: sequence } : {}).toBuffer()
+      const bytes = options.whiteProducts
+        ? await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="${background}"/><path d="M0 ${sequence * 3} L48 ${sequence * 3 + 5}" stroke="#202124" stroke-width="2"/><circle cx="${sequence * 7}" cy="7" r="3" fill="#ffffff"/><rect x="12" y="10" width="24" height="28" fill="#ffffff"/></svg>`)).flatten({ background }).removeAlpha().png().toBuffer()
+        : await sharp({ create: { width: 48, height: 48, channels: 3, background } })
+          .png(options.duplicatePixels ? { compressionLevel: sequence } : {}).toBuffer()
       writeFileSync(outputPath, bytes)
       outputs.push(outputPath)
       return {
@@ -978,6 +981,104 @@ test('abort keeps the publication lock until a started operation settles', async
     assert.equal(readdirSync(outputDirectory).some((name) => name.includes('-staging-')), false)
   } finally {
     releaseFirst()
+  }
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('blocked sample retries use the next product round and preserve the prior publication directory', async (t) => {
+  const state = await samplingState()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'blocked-retry-state')
+  const learningStore = openLearningStore({ databasePath: join(directory, 'agent-learning.sqlite') })
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor, learningStore })
+  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
+  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, analyzed)
+  const outputDirectory = join(fixtureDir, 'blocked-retry-output')
+  const { provider } = fakeProvider({ whiteProducts: true })
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir,
+    workflowPath, outputDirectory, learningStore, now: () => now,
+  })
+
+  const first = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' })
+  assert.equal(first.phase, 'direction-selection')
+  const firstDirectory = join(outputDirectory, state.taskId, sha256('product-1'))
+  assert.equal(existsSync(firstDirectory), true)
+  assert.equal((await store.load(state.taskId)).selectedDirections['product-1']?.status, 'blocked')
+  const firstReceiptPath = join(firstDirectory, '.agent-direction-publication.json')
+  writeFileSync(firstReceiptPath, JSON.stringify({
+    version: 1,
+    taskId: state.taskId,
+    productId: 'product-1',
+    sampleSetId: first.sampleSetId,
+  }))
+
+  const second = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: first.revision, productId: 'product-1' })
+  assert.equal(second.phase, 'direction-selection')
+  assert.notEqual(second.sampleSetId, first.sampleSetId)
+  assert.equal(existsSync(firstDirectory), true, 'superseding a blocked round retains its historical sample directory')
+  assert.equal(existsSync(firstReceiptPath), false, 'a stale first-round receipt is reconciled before publishing the retry')
+  assert.equal(existsSync(join(outputDirectory, state.taskId, sha256('product-1') + '-r2')), true)
+  const committed = await store.load(state.taskId)
+  assert.equal(committed.directionSampleEvidence['product-1']?.sampleSetId, second.sampleSetId)
+  assert.equal(committed.transitions.filter((item) => item.event === 'direction-samples-reviewed').length, 2)
+  const learningEvents = learningStore.listAgentLearningEvents(state.taskId)
+  assert.equal(learningEvents.filter((event) => event.eventType === 'direction-samples-reviewed').length, 2)
+  assert.ok(learningEvents.every((event) => event.status === 'applied'), 'applied first-round learning evidence remains in history')
+  assert.ok(learningEvents.some((event) => event.payload.evidence.sampleSetId === first.sampleSetId))
+  assert.ok(learningEvents.some((event) => event.payload.evidence.sampleSetId === second.sampleSetId))
+  t.after(() => learningStore.close())
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('four products each receive an independent first sampling round', async (t) => {
+  const productIds = ['product-a', 'product-b', 'product-c', 'product-d']
+  const sources = productIds.map((productId) => image('four-products-' + productId))
+  const groups = sources.map((source, index) => ({
+    id: 'group-' + productIds[index],
+    productId: productIds[index]!,
+    sourceImageIds: [source.id],
+    primaryImageId: source.id,
+    status: 'grouped' as const,
+  }))
+  const analyses = productIds.map((productId, index) => factsFor([sources[index]!], productId))
+  const initial = await createAgentTaskState({ sourceImages: sources, now, storageKey })
+  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups }, now, { storageKey })
+  const state = completeAnalysisForTest(grouped, {
+    type: 'analysis-completed',
+    categoryProfile: getCategoryProfile('accessory'),
+    productAnalyses: analyses,
+  }, now, { storageKey })
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'four-product-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, state)
+  const outputDirectory = join(fixtureDir, 'four-product-output')
+  const { provider } = fakeProvider()
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir,
+    workflowPath, outputDirectory, now: () => now,
+  })
+
+  let revision = state.revision
+  const sampleSets: string[] = []
+  for (const productId of productIds) {
+    const result = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: revision, productId })
+    sampleSets.push(result.sampleSetId)
+    revision = result.revision
+  }
+
+  assert.equal(new Set(sampleSets).size, productIds.length)
+  const committed = await store.load(state.taskId)
+  assert.equal(Object.keys(committed.directionSampleEvidence).length, productIds.length)
+  for (const productId of productIds) {
+    assert.ok(existsSync(join(outputDirectory, state.taskId, sha256(productId))))
   }
   t.after(() => rmSync(directory, { recursive: true, force: true }))
 })

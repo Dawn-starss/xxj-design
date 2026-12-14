@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline'
+import * as moduleApi from 'node:module'
 import { pathToFileURL } from 'node:url'
-import { createRequire, registerHooks } from 'node:module'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import {
@@ -23,18 +23,19 @@ type OperationHandler = (params: JsonObject) => Promise<JsonValue>
 const handlers = new Map<string, OperationHandler>()
 
 function ensurePrivateSharpHook(runtimeRoot: string): void {
-  const packageEntry = join(runtimeRoot, 'node_modules', 'sharp', 'dist', 'index.cjs')
-  if (typeof registerHooks === 'function') {
-    registerHooks({
-      resolve(specifier, context, nextResolve) {
-        if (specifier === 'sharp') return { url: pathToFileURL(packageEntry).href, shortCircuit: true }
-        return nextResolve(specifier, context)
-      },
-    })
+  const registerHooks = (moduleApi as typeof moduleApi & {
+    registerHooks?: typeof import('node:module').registerHooks
+  }).registerHooks
+  if (typeof registerHooks !== 'function') {
+    throw new Error('This Electron Node runtime does not support module.registerHooks required for private Sharp isolation')
   }
-  // Older Electron Node builds may not expose module hooks. createRequire is
-  // available there and provides the same private-root isolation for CJS loads.
-  Object.assign(globalThis, { __DSH_PRIVATE_SHARP_REQUIRE__: createRequire(join(runtimeRoot, 'package.json')) })
+  const packageEntry = join(runtimeRoot, 'node_modules', 'sharp', 'dist', 'index.cjs')
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === 'sharp') return { url: pathToFileURL(packageEntry).href, shortCircuit: true }
+      return nextResolve(specifier, context)
+    },
+  })
 }
 
 async function getHandler(method: string): Promise<OperationHandler> {
@@ -168,8 +169,8 @@ async function main(): Promise<void> {
     process.exitCode = 2
     return
   }
-  ensurePrivateSharpHook(runtimeRoot)
   try {
+    ensurePrivateSharpHook(runtimeRoot)
     const module = await import('sharp') as { default?: { versions?: { sharp?: string } } }
     const version = module.default?.versions?.sharp
     if (!version) throw new Error('Sharp did not report a version')

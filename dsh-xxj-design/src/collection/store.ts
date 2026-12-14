@@ -210,6 +210,14 @@ function skuIdentity(skus: SkuInput[]): unknown {
   return normalizedSkus(skus).map((sku) => ({ platformSkuId: sku.platformSkuId, name: sku.name, specs: sku.specs, price: sku.price, imageUrl: sku.imageUrl }))
 }
 
+function thisSnapshotIsNewer(candidate: Row, current: Row | undefined): boolean {
+  if (!current) return true
+  const candidateCapturedAt = text(candidate, 'captured_at')
+  const currentCapturedAt = text(current, 'captured_at')
+  return candidateCapturedAt > currentCapturedAt
+    || (candidateCapturedAt === currentCapturedAt && text(candidate, 'id') > text(current, 'id'))
+}
+
 export function openCollectionStore(options?: { dataDir?: string; databasePath?: string }): CollectionStore {
   const databasePath = options?.databasePath ?? resolve(options?.dataDir ?? process.env.DATA_DIR ?? resolve(process.cwd(), 'data'), 'collection-cache.sqlite')
   mkdirSync(dirname(databasePath), { recursive: true })
@@ -371,11 +379,20 @@ export function openCollectionStore(options?: { dataDir?: string; databasePath?:
         } else {
           database.prepare('UPDATE products SET last_seen_at = ?, updated_at = ? WHERE id = ?').run(now, now, text(existingProduct, 'id'))
         }
+        const latestSnapshot = database.prepare('SELECT * FROM product_snapshots WHERE product_id = ? ORDER BY captured_at DESC, id DESC LIMIT 1').get(productId) as Row | undefined
         const existingSnapshot = database.prepare('SELECT * FROM product_snapshots WHERE product_id = ? AND content_hash = ?').get(productId, contentHash) as Row | undefined
         if (existingSnapshot) {
+          const candidateIsCurrent = thisSnapshotIsNewer(existingSnapshot, latestSnapshot)
+          const current = candidateIsCurrent ? existingSnapshot : latestSnapshot
+          if (current && (candidateIsCurrent || text(existingProduct!, 'current_snapshot_id') !== text(current, 'id'))) {
+            database.prepare(`UPDATE products SET current_snapshot_id = ?, title = ?, source_url = COALESCE(?, source_url),
+              category_id = COALESCE(?, category_id), shop_id = COALESCE(?, shop_id), updated_at = ? WHERE id = ?`)
+              .run(text(current, 'id'), text(current, 'title'), optionalText(current, 'source_url') ?? null,
+                candidateIsCurrent ? input.categoryId ?? null : null, candidateIsCurrent ? input.shopId ?? null : null, now, productId)
+          }
           return { product: productFromRow(database.prepare('SELECT * FROM products WHERE id = ?').get(productId) as Row), snapshot: snapshotFromRow(existingSnapshot), created: false, changeEvents: [] }
         }
-        const previous = database.prepare('SELECT * FROM product_snapshots WHERE product_id = ? ORDER BY captured_at DESC, rowid DESC LIMIT 1').get(productId) as Row | undefined
+        const previous = latestSnapshot
         database.prepare(`INSERT INTO product_snapshots (id, product_id, content_hash, title, price, sales, raw_json, captured_at, source_url, collected_at, license_note, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
           .run(snapshotId, productId, contentHash, input.title, input.price ?? null, input.sales ?? null,
@@ -409,10 +426,18 @@ export function openCollectionStore(options?: { dataDir?: string; databasePath?:
           database.prepare('INSERT INTO page_features (id, snapshot_id, feature_type, value, weight, created_at) VALUES (?, ?, ?, ?, ?, ?)')
             .run(id, snapshotId, feature.featureType, feature.value, feature.weight ?? 1, now)
         }
-        database.prepare('UPDATE products SET current_snapshot_id = ?, title = ?, category_id = COALESCE(?, category_id), shop_id = COALESCE(?, shop_id), source_url = COALESCE(?, source_url), updated_at = ? WHERE id = ?')
-          .run(snapshotId, input.title, input.categoryId ?? null, input.shopId ?? null, input.sourceUrl ?? null, now, productId)
+        const candidateSnapshot = { id: snapshotId, captured_at: capturedAt, title: input.title, source_url: input.sourceUrl ?? null }
+        const promotesCurrent = thisSnapshotIsNewer(candidateSnapshot, previous)
+        const currentSnapshot = promotesCurrent ? candidateSnapshot : previous
+        const currentSnapshotId = currentSnapshot ? text(currentSnapshot, 'id') : undefined
+        if (currentSnapshot && currentSnapshotId && (promotesCurrent || existingProduct?.current_snapshot_id !== currentSnapshotId)) {
+          database.prepare(`UPDATE products SET current_snapshot_id = ?, title = ?, category_id = COALESCE(?, category_id),
+            shop_id = COALESCE(?, shop_id), source_url = COALESCE(?, source_url), updated_at = ? WHERE id = ?`)
+            .run(currentSnapshotId, text(currentSnapshot, 'title'), promotesCurrent ? input.categoryId ?? null : null,
+              promotesCurrent ? input.shopId ?? null : null, optionalText(currentSnapshot, 'source_url') ?? null, now, productId)
+        }
         const changeEvents: ChangeEventRecord[] = []
-        if (previous) {
+        if (previous && promotesCurrent) {
           const oldSnapshot = snapshotFromRow(previous)
           const oldMain = database.prepare('SELECT * FROM main_images WHERE snapshot_id = ? ORDER BY position').all(oldSnapshot.id) as Row[]
           const oldDetail = database.prepare('SELECT * FROM detail_images WHERE snapshot_id = ? ORDER BY position').all(oldSnapshot.id) as Row[]
@@ -444,7 +469,7 @@ export function openCollectionStore(options?: { dataDir?: string; databasePath?:
       const product = productFromRow(row)
       const snapshotRow = product.currentSnapshotId
         ? database.prepare('SELECT * FROM product_snapshots WHERE id = ?').get(product.currentSnapshotId) as Row | undefined
-        : database.prepare('SELECT * FROM product_snapshots WHERE product_id = ? ORDER BY captured_at DESC, rowid DESC LIMIT 1').get(product.id) as Row | undefined
+        : database.prepare('SELECT * FROM product_snapshots WHERE product_id = ? ORDER BY captured_at DESC, id DESC LIMIT 1').get(product.id) as Row | undefined
       const snapshot = snapshotRow ? snapshotFromRow(snapshotRow) : undefined
       return {
         product, snapshot,

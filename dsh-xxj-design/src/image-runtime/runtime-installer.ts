@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import { constants, existsSync, readFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { closeSync, constants, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { access, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { DatabaseSync } from 'node:sqlite'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { IMAGE_RUNTIME_SHARP_VERSION, type JsonObject } from './protocol.ts'
@@ -63,6 +64,7 @@ const MANIFEST: RuntimeManifest = {
 }
 
 const DEFAULT_TIMEOUT_MS = 180_000
+const INSTALL_LOCK_MUTEX_FILE = '.install-lock-mutex.sqlite'
 
 function packageDirectory(): string {
   const runtimeDirectory = resolve(dirname(fileURLToPath(import.meta.url)))
@@ -111,6 +113,19 @@ async function sha256(bytes: Uint8Array): Promise<string> {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']'
+  if (typeof value === 'object' && value !== null) {
+    const record = value as Record<string, unknown>
+    return '{' + Object.keys(record).sort().map((key) => JSON.stringify(key) + ':' + stableJson(record[key])).join(',') + '}'
+  }
+  return JSON.stringify(value)
+}
+
+export function areRuntimeLockfilesEquivalent(left: unknown, right: unknown): boolean {
+  return stableJson(left) === stableJson(right)
+}
+
 function assertRuntimeManifest(value: unknown): asserts value is RuntimeManifest {
   if (typeof value !== 'object' || value === null) throw new Error('Invalid private runtime package.json')
   const manifest = value as Partial<RuntimeManifest>
@@ -134,7 +149,8 @@ async function assertFixture(): Promise<{ manifest: RuntimeManifest; lock: Runti
   return { manifest, lock: runtimeLock }
 }
 
-async function verifyInstalledRuntime(runtimeRoot: string): Promise<RuntimeInstallResult> {
+async function verifyInstalledRuntime(runtimeRoot: string, signal?: AbortSignal): Promise<RuntimeInstallResult> {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime verification was aborted')
   const manifest = await readJson(join(runtimeRoot, 'package.json'))
   assertRuntimeManifest(manifest)
   const marker = await readJson(join(runtimeRoot, '.runtime-install.json'))
@@ -143,17 +159,26 @@ async function verifyInstalledRuntime(runtimeRoot: string): Promise<RuntimeInsta
   if (record.sharpVersion !== IMAGE_RUNTIME_SHARP_VERSION || typeof record.libvipsVersion !== 'string' || typeof record.lockSha256 !== 'string') {
     throw new Error('Private runtime installation marker is invalid')
   }
-  const packagedLockHash = await sha256(await readFile(join(packageDirectory(), 'package-lock.json')))
-  if (record.lockSha256 !== packagedLockHash) throw new Error('Private runtime lockfile does not match the packaged lockfile')
-  const installedLockHash = await sha256(await readFile(join(runtimeRoot, 'package-lock.json')))
-  if (installedLockHash !== packagedLockHash) throw new Error('Installed private runtime lockfile does not match the packaged lockfile')
+  const packagedLockBytes = await readFile(join(packageDirectory(), 'package-lock.json'))
+  const installedLockBytes = await readFile(join(runtimeRoot, 'package-lock.json'))
+  const packagedLockHash = await sha256(packagedLockBytes)
+  const installedLockHash = await sha256(installedLockBytes)
+  const packagedLock = JSON.parse(packagedLockBytes.toString('utf8')) as unknown
+  const installedLock = JSON.parse(installedLockBytes.toString('utf8')) as unknown
+  if (!areRuntimeLockfilesEquivalent(installedLock, packagedLock)) {
+    throw new Error('Installed private runtime lockfile does not match the packaged dependencies and integrity values')
+  }
+  const canonicalLockHash = createHash('sha256').update(stableJson(packagedLock)).digest('hex')
+  if (record.lockSha256 !== packagedLockHash && record.lockSha256 !== installedLockHash && record.lockSha256 !== canonicalLockHash) {
+    throw new Error('Private runtime installation marker does not match the installed lockfile')
+  }
   const sharpPackage = await readJson(join(runtimeRoot, 'node_modules', 'sharp', 'package.json'))
   if (typeof sharpPackage !== 'object' || sharpPackage === null || (sharpPackage as { version?: unknown }).version !== IMAGE_RUNTIME_SHARP_VERSION) {
     throw new Error('Installed Sharp version does not match ' + IMAGE_RUNTIME_SHARP_VERSION)
   }
   const nativeLibrary = await findNativeLibrary(runtimeRoot)
   if (!nativeLibrary) throw new Error('Private Sharp runtime has no prebuilt native library')
-  const verified = await verifyNativeLoad(runtimeRoot)
+  const verified = await verifyNativeLoad(runtimeRoot, signal)
   if (verified.libvipsVersion !== record.libvipsVersion) throw new Error('Private runtime libvips version does not match its installation marker')
   return {
     runtimeRoot,
@@ -233,7 +258,8 @@ async function spawnCommand(command: string, args: string[], options: {
   })
 }
 
-async function verifyNativeLoad(runtimeRoot: string): Promise<{ sharpVersion: string; libvipsVersion: string }> {
+async function verifyNativeLoad(runtimeRoot: string, signal?: AbortSignal): Promise<{ sharpVersion: string; libvipsVersion: string }> {
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime verification was aborted')
   // This script runs in a separate Node process and has no import relationship
   // with the TypeScript parent. It fails closed if the prebuilt binary cannot load.
   const script = [
@@ -253,19 +279,33 @@ async function verifyNativeLoad(runtimeRoot: string): Promise<{ sharpVersion: st
     })
     let stdout = ''
     let stderr = ''
+    let settled = false
+    const finish = (error?: Error, result?: { sharpVersion: string; libvipsVersion: string }): void => {
+      if (settled) return
+      settled = true
+      signal?.removeEventListener('abort', abort)
+      if (error) reject(error)
+      else if (result) resolvePromise(result)
+    }
+    const abort = (): void => {
+      child.kill('SIGKILL')
+      finish(signal?.reason instanceof Error ? signal.reason : new Error('Private runtime verification was aborted'))
+    }
     child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8') })
     child.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString('utf8')).slice(-16_000) })
-    child.on('error', reject)
+    child.on('error', (error) => finish(error))
     child.on('close', (code) => {
-      if (code !== 0) return reject(new Error('Private Sharp native verification failed: ' + stderr.trim()))
+      if (code !== 0) return finish(new Error('Private Sharp native verification failed: ' + stderr.trim()))
       try {
         const result = JSON.parse(stdout) as { sharpVersion?: unknown; libvipsVersion?: unknown }
         if (result.sharpVersion !== IMAGE_RUNTIME_SHARP_VERSION || typeof result.libvipsVersion !== 'string') throw new Error('unexpected Sharp versions')
-        resolvePromise({ sharpVersion: result.sharpVersion, libvipsVersion: result.libvipsVersion })
+        finish(undefined, { sharpVersion: result.sharpVersion, libvipsVersion: result.libvipsVersion })
       } catch (error) {
-        reject(error)
+        finish(error instanceof Error ? error : new Error(String(error)))
       }
     })
+    if (signal?.aborted) abort()
+    else signal?.addEventListener('abort', abort, { once: true })
   })
 }
 
@@ -296,19 +336,23 @@ async function installOnce(options: RuntimeInstallOptions & { manifest: RuntimeM
       const args: string[] = manager === 'npm'
         ? ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--package-lock=true', '--no-save']
         : ['install', '--ignore-scripts', '--frozen-lockfile', '--lockfile-only=false']
-      await run(manager, args, { cwd: staging, env })
+      await run(manager, args, { cwd: staging, env, signal })
+      if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime installation was aborted')
       used = manager
       break
     } catch (error) {
       failures.push(manager + ': ' + (error instanceof Error ? error.message : String(error)))
-      if (options.signal?.aborted) throw error
+      if (signal.aborted) throw error
     }
   }
+  if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime installation was aborted')
   if (failures.length === managers.length) throw new Error('Unable to install private image runtime using npm or pnpm. ' + failures.join(' | '))
-  const versions = await verifyNativeLoad(staging)
+  const versions = await verifyNativeLoad(staging, signal)
+  if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime installation was aborted')
   if (versions.sharpVersion !== IMAGE_RUNTIME_SHARP_VERSION) throw new Error('Private runtime loaded an unexpected Sharp version')
   await writeFile(join(staging, '.runtime-install.json'), JSON.stringify({ ...versions, lockSha256, installedAt: new Date().toISOString() }, null, 2) + '\n', 'utf8')
-  await verifyInstalledRuntime(staging)
+  await verifyInstalledRuntime(staging, signal)
+  if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime installation was aborted')
   return {
     runtimeRoot: options.runtimeRoot,
     sharpVersion: versions.sharpVersion,
@@ -339,49 +383,178 @@ async function removeStaleStaging(runtimeRoot: string): Promise<void> {
   }
 }
 
-async function acquireInstallLock(lockPath: string): Promise<() => Promise<void>> {
-  const runtimeRoot = dirname(lockPath)
-  await mkdir(runtimeRoot, { recursive: true })
-  const deadline = Date.now() + DEFAULT_TIMEOUT_MS
+async function waitForLockRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) {
+    await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, delayMs))
+    return
+  }
+  if (signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime lock wait was aborted')
+  await new Promise<void>((resolvePromise, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', abort)
+      resolvePromise()
+    }, delayMs)
+    const abort = (): void => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', abort)
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Private runtime lock wait was aborted'))
+    }
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
+interface InstallLockRecord {
+  pid?: unknown
+  ownerToken?: unknown
+  createdAt?: unknown
+}
+
+function isSqliteBusy(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null || !('errcode' in error)) return false
+  const code = (error as { errcode?: unknown }).errcode
+  return code === 5 || code === 6
+}
+
+function readInstallLockSync(lockPath: string): InstallLockRecord | null | undefined {
+  let contents: string
+  try {
+    contents = readFileSync(lockPath, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  try {
+    return JSON.parse(contents) as InstallLockRecord
+  } catch {
+    return null
+  }
+}
+
+function writeInstallLockSync(lockPath: string, record: InstallLockRecord): void {
+  const descriptor = openSync(lockPath, 'wx')
+  try {
+    writeFileSync(descriptor, JSON.stringify(record))
+  } catch (error) {
+    try { unlinkSync(lockPath) } catch { /* Preserve the write failure. */ }
+    throw error
+  } finally {
+    closeSync(descriptor)
+  }
+}
+
+async function beginInstallLockMutex(
+  runtimeRoot: string,
+  deadline: number,
+  pollIntervalMs: number,
+  signal?: AbortSignal,
+  onMutexBusy?: () => void,
+): Promise<DatabaseSync> {
   while (true) {
-    await mkdir(runtimeRoot, { recursive: true }).catch((error) => {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-    })
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime lock wait was aborted')
+    let database: DatabaseSync | undefined
     try {
-      const { open } = await import('node:fs/promises')
-      const handle = await open(lockPath, 'wx')
-      try {
-        await handle.writeFile(JSON.stringify({ pid: process.pid, createdAt: new Date().toISOString() }))
-      } finally {
-        await handle.close()
-      }
-      await removeStaleStaging(runtimeRoot)
-      let released = false
-      return async () => {
-        if (released) return
-        released = true
-        await rm(lockPath, { force: true }).catch(() => undefined)
-      }
+      database = new DatabaseSync(join(runtimeRoot, INSTALL_LOCK_MUTEX_FILE), { timeout: 1 })
+      database.exec('BEGIN IMMEDIATE')
+      return database
     } catch (error) {
-      if (typeof error !== 'object' || error === null || (error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      try {
-        const record = JSON.parse(await readFile(lockPath, 'utf8')) as { pid?: unknown; createdAt?: unknown }
-        const createdAt = typeof record.createdAt === 'string' ? Date.parse(record.createdAt) : Number.NaN
-        const stale = (typeof record.pid !== 'number' || !processIsAlive(record.pid)) || !Number.isFinite(createdAt) || Date.now() - createdAt > DEFAULT_TIMEOUT_MS
-        if (stale) {
-          await rm(lockPath, { force: true })
-          continue
-        }
-      } catch (lockError) {
-        if ((lockError as NodeJS.ErrnoException).code === 'ENOENT') continue
-      }
+      database?.close()
+      if (!isSqliteBusy(error)) throw error
+      onMutexBusy?.()
       if (Date.now() > deadline) throw new Error('Timed out waiting for the private image runtime install lock')
-      await new Promise((resolvePromise) => setTimeout(resolvePromise, 100))
+      await waitForLockRetry(pollIntervalMs, signal)
     }
   }
 }
 
-async function activateStaging(runtimeRoot: string, staging: string): Promise<void> {
+export async function acquireInstallLock(
+  lockPath: string,
+  options: {
+    timeoutMs?: number
+    pollIntervalMs?: number
+    signal?: AbortSignal
+    /** Test seams for coordinating interprocess lock races. */
+    beforeStaleLockReap?: (record: InstallLockRecord) => Promise<void>
+    onMutexBusy?: () => void
+  } = {},
+): Promise<() => Promise<void>> {
+  const runtimeRoot = dirname(lockPath)
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+  const pollIntervalMs = options.pollIntervalMs ?? 100
+  const deadline = Date.now() + timeoutMs
+  const ownerToken = randomUUID()
+  await mkdir(runtimeRoot, { recursive: true })
+  while (true) {
+    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('Private runtime lock wait was aborted')
+    const database = await beginInstallLockMutex(runtimeRoot, deadline, pollIntervalMs, options.signal, options.onMutexBusy)
+    let acquired = false
+    let occupied = false
+    try {
+      if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('Private runtime lock wait was aborted')
+      const record = readInstallLockSync(lockPath)
+      if (record === null || (record && typeof record.pid === 'number' && processIsAlive(record.pid))) {
+        occupied = true
+      } else {
+        if (record) {
+          await options.beforeStaleLockReap?.(record)
+          if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('Private runtime lock wait was aborted')
+          const current = readInstallLockSync(lockPath)
+          const sameOwner = current !== null && current !== undefined
+            && current.pid === record.pid
+            && current.ownerToken === record.ownerToken
+            && current.createdAt === record.createdAt
+          if (sameOwner) unlinkSync(lockPath)
+          else if (current !== undefined) occupied = true
+        }
+        if (!occupied) {
+          try {
+            writeInstallLockSync(lockPath, { pid: process.pid, ownerToken, createdAt: new Date().toISOString() })
+            acquired = true
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+            occupied = true
+          }
+        }
+      }
+      database.exec('COMMIT')
+    } catch (error) {
+      if (acquired) {
+        try {
+          const current = readInstallLockSync(lockPath)
+          if (current?.pid === process.pid && current.ownerToken === ownerToken) unlinkSync(lockPath)
+        } catch { /* Preserve the acquisition failure. */ }
+      }
+      try { database.exec('ROLLBACK') } catch { /* The transaction may already have ended. */ }
+      database.close()
+      throw error
+    }
+    database.close()
+
+    if (acquired) {
+      await removeStaleStaging(runtimeRoot)
+      let released = false
+      return async () => {
+        if (released) return
+        const releaseDatabase = await beginInstallLockMutex(runtimeRoot, Date.now() + timeoutMs, pollIntervalMs)
+        try {
+          const record = readInstallLockSync(lockPath)
+          if (record?.pid === process.pid && record.ownerToken === ownerToken) unlinkSync(lockPath)
+          releaseDatabase.exec('COMMIT')
+          released = true
+        } catch (error) {
+          try { releaseDatabase.exec('ROLLBACK') } catch { /* The transaction may already have ended. */ }
+          throw error
+        } finally {
+          releaseDatabase.close()
+        }
+      }
+    }
+    if (Date.now() > deadline) throw new Error('Timed out waiting for the private image runtime install lock')
+    await waitForLockRetry(pollIntervalMs, options.signal)
+  }
+}
+
+
+async function activateStaging(runtimeRoot: string, staging: string, signal?: AbortSignal): Promise<void> {
   const { readdir } = await import('node:fs/promises')
   const backup = runtimeRoot + '.previous-' + process.pid + '-' + Date.now()
   const movedOld: string[] = []
@@ -389,14 +562,17 @@ async function activateStaging(runtimeRoot: string, staging: string): Promise<vo
   await mkdir(backup, { recursive: true })
   try {
     for (const entry of await readdir(runtimeRoot)) {
-      if (entry === '.install.lock') continue
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime activation was aborted')
+      if (entry === '.install.lock' || entry === INSTALL_LOCK_MUTEX_FILE || entry.startsWith(INSTALL_LOCK_MUTEX_FILE + '-')) continue
       await rename(join(runtimeRoot, entry), join(backup, entry))
       movedOld.push(entry)
     }
     for (const entry of await readdir(staging)) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime activation was aborted')
       await rename(join(staging, entry), join(runtimeRoot, entry))
       movedNew.push(entry)
     }
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('Private runtime activation was aborted')
   } catch (error) {
     for (const entry of movedNew.reverse()) {
       await rename(join(runtimeRoot, entry), join(staging, entry)).catch(() => undefined)
@@ -417,13 +593,17 @@ export async function installImageRuntime(options: RuntimeInstallOptions): Promi
   if (!runtimeRoot) throw new Error('An image runtime root is required')
   const { manifest, lock } = await assertFixture()
   try {
-    return await verifyInstalledRuntime(runtimeRoot)
+    return await verifyInstalledRuntime(runtimeRoot, options.signal)
   } catch (error) {
     if (options.signal?.aborted) throw error
   }
+  if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('Private runtime installation was aborted')
   await mkdir(runtimeRoot, { recursive: true })
   const lockPath = join(runtimeRoot, '.install.lock')
-  const release = await acquireInstallLock(lockPath)
+  const release = await acquireInstallLock(lockPath, {
+    timeoutMs: options.installTimeoutMs ?? DEFAULT_TIMEOUT_MS,
+    ...(options.signal ? { signal: options.signal } : {}),
+  })
   try {
     try {
       return await verifyInstalledRuntime(runtimeRoot)
@@ -433,7 +613,8 @@ export async function installImageRuntime(options: RuntimeInstallOptions): Promi
     const staging = runtimeRoot + '.install-' + process.pid + '-' + Date.now()
     await rm(staging, { recursive: true, force: true })
     const result = await installOnce({ ...options, runtimeRoot, manifest, lock, staging })
-    await activateStaging(runtimeRoot, staging)
+    if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error('Private runtime installation was aborted')
+    await activateStaging(runtimeRoot, staging, options.signal)
     return { ...result, runtimeRoot }
   } finally {
     await release()

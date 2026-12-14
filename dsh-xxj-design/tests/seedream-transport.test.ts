@@ -140,6 +140,25 @@ test('Seedream transport sends only 4.0-supported fields and saves the returned 
   }
 })
 
+test('Seedream transport reports pre-request validation failures without a cloud call', async () => {
+  const outputDirectory = await mkdtemp(join(tmpdir(), 'seedream-validation-'))
+  let calls = 0
+  const transport = new SeedreamImagesTransport({
+    baseUrl: 'https://api.example/v1', apiKey: 'mock-only', model: 'seedream-4.0', outputDirectory,
+    fetchImpl: async () => { calls += 1; return new Response('{}', { status: 200 }) },
+  })
+  try {
+    await assert.rejects(transport.generate(request('missing-source.png'), {}), (error: unknown) => {
+      assert.ok(error instanceof ProviderGenerationError)
+      assert.deepEqual(error.usage, { attempts: 0, cloudCalls: 0, retry: false })
+      return true
+    })
+    assert.equal(calls, 0)
+  } finally {
+    await rm(outputDirectory, { recursive: true, force: true })
+  }
+})
+
 test('Seedream transport rejects unsupported models and wraps HTTP failures without retrying', async () => {
   assert.throws(() => new SeedreamImagesTransport({
     baseUrl: 'http://127.0.0.1:3425/v1', apiKey: 'secret', model: 'seedream-3.0', outputDirectory: tmpdir(),
@@ -185,6 +204,94 @@ test('Seedream transport rejects empty and multi-image responses', async () => {
       })
       await assert.rejects(transport.generate(request(sourcePath), {}), ProviderGenerationError)
     }
+  } finally {
+    await rm(outputDirectory, { recursive: true, force: true })
+    await rm(sourcePath, { force: true })
+    await rm(dirname(sourcePath), { recursive: true, force: true })
+  }
+})
+
+test('Seedream URL downloads enforce HTTPS, trusted hosts, redirects, size, and image MIME', async () => {
+  const sourcePath = await makeSource()
+  const outputDirectory = await mkdtemp(join(tmpdir(), 'seedream-url-boundaries-'))
+  const returnedPng = await sharp({ create: { width: 32, height: 32, channels: 3, background: '#f2e8d5' } }).png().toBuffer()
+  const baseUrl = 'https://api.example/v1'
+  const model = 'seedream-4.0'
+  const invoke = async (options: {
+    imageUrl: string
+    allowedDownloadHosts?: string[]
+    maxDownloadBytes?: number
+    downloadResponse?: Response
+    redirectTo?: string
+  }) => {
+    const seen: Array<{ url: string; redirect: RequestRedirect | undefined }> = []
+    const transport = new SeedreamImagesTransport({
+      baseUrl, apiKey: 'mock-only', model, outputDirectory,
+      ...(options.allowedDownloadHosts ? { allowedDownloadHosts: options.allowedDownloadHosts } : {}),
+      ...(options.maxDownloadBytes !== undefined ? { maxDownloadBytes: options.maxDownloadBytes } : {}),
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        seen.push({ url, redirect: init?.redirect })
+        if (url === baseUrl + '/images/generations') {
+          return new Response(JSON.stringify({ data: [{ url: options.imageUrl }] }), { status: 200 })
+        }
+        if (options.redirectTo && url === options.imageUrl) {
+          return new Response(null, { status: 302, headers: { location: options.redirectTo } })
+        }
+        return options.downloadResponse ?? new Response(returnedPng, {
+          status: 200, headers: { 'content-type': 'image/png', 'content-length': String(returnedPng.length) },
+        })
+      },
+    })
+    const result = await transport.generate(request(sourcePath), {})
+    return { result, seen }
+  }
+  try {
+    for (const imageUrl of [
+      'http://api.example/image.png',
+      'https://untrusted.example/image.png',
+      'https://127.0.0.1/image.png',
+      'https://[::1]/image.png',
+      'https://[fd00::1]/image.png',
+      'https://[::ffff:7f00:1]/image.png',
+      'https://169.254.169.254/image.png',
+    ]) {
+      await assert.rejects(invoke({ imageUrl }), ProviderGenerationError, imageUrl)
+    }
+    await assert.rejects(invoke({
+      imageUrl: 'https://cdn.example/start',
+      allowedDownloadHosts: ['cdn.example'],
+      redirectTo: 'https://untrusted.example/image.png',
+    }), ProviderGenerationError)
+    await assert.rejects(invoke({
+      imageUrl: 'https://api.example/large.png',
+      maxDownloadBytes: returnedPng.length - 1,
+    }), ProviderGenerationError)
+    const oversizedBase64 = new SeedreamImagesTransport({
+      baseUrl, apiKey: 'mock-only', model, outputDirectory, maxDownloadBytes: returnedPng.length - 1,
+      fetchImpl: async () => new Response(JSON.stringify({ data: [{ b64_json: returnedPng.toString('base64') }] }), { status: 200 }),
+    })
+    await assert.rejects(oversizedBase64.generate(request(sourcePath), {}), ProviderGenerationError)
+    await assert.rejects(invoke({
+      imageUrl: 'https://api.example/wrong-mime',
+      downloadResponse: new Response(returnedPng, { status: 200, headers: { 'content-type': 'text/html' } }),
+    }), ProviderGenerationError)
+    await assert.rejects(invoke({
+      imageUrl: 'https://api.example/mismatched-mime',
+      downloadResponse: new Response(returnedPng, { status: 200, headers: { 'content-type': 'image/jpeg' } }),
+    }), ProviderGenerationError)
+    const valid = await invoke({
+      imageUrl: 'https://cdn.example/start',
+      allowedDownloadHosts: ['cdn.example', 'images.example'],
+      redirectTo: 'https://images.example/final.png',
+    })
+    assert.equal(valid.result.outputPaths.length, 1)
+    assert.deepEqual(valid.seen.map((item) => item.url), [
+      baseUrl + '/images/generations',
+      'https://cdn.example/start',
+      'https://images.example/final.png',
+    ])
+    assert.deepEqual(valid.seen.slice(1).map((item) => item.redirect), ['manual', 'manual'])
   } finally {
     await rm(outputDirectory, { recursive: true, force: true })
     await rm(sourcePath, { force: true })

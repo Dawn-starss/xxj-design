@@ -12,6 +12,7 @@ import {
 } from '../agent/directionSamples.ts'
 import {
   AGENT_DIRECTION_SAMPLE_ROUND_LIMIT,
+  getAgentDirectionSampleRoundHistory,
   getNextAgentTaskAction,
   transitionAgentTask,
   verifyDirectionSampleReviews,
@@ -305,6 +306,7 @@ async function readDirectionPublicationReceipt(
   directory: string,
   taskId: string,
   productId: string,
+  allowMissingReceipt = false,
 ): Promise<DirectionPublicationReceipt | undefined> {
   let directoryStat
   try {
@@ -321,7 +323,10 @@ async function readDirectionPublicationReceipt(
   try {
     receiptStat = await lstat(receiptPath)
   } catch (error) {
-    if (isNotFoundError(error)) throw new Error('Direction publication exists without a recovery receipt for product: ' + productId)
+    if (isNotFoundError(error)) {
+      if (allowMissingReceipt) return undefined
+      throw new Error('Direction publication exists without a recovery receipt for product: ' + productId)
+    }
     throw error
   }
   if (!receiptStat.isFile() || receiptStat.isSymbolicLink()) {
@@ -393,15 +398,22 @@ async function reconcileDirectionPublication(
   productId: string,
   state: AgentTaskState,
   expectedCanonicalParent: string,
+  supersededSampleSetIds: ReadonlySet<string> = new Set(),
 ): Promise<void> {
-  const receipt = await readDirectionPublicationReceipt(directory, taskId, productId)
+  const allowMissingReceipt = supersededSampleSetIds.size > 0
+  const receipt = await readDirectionPublicationReceipt(directory, taskId, productId, allowMissingReceipt)
   if (!receipt) return
   const existing = state.directionSampleEvidence[productId]
   if (existing) {
     if (existing.sampleSetId === receipt.sampleSetId) {
       const receiptToken = await createAgentDirectoryCleanupToken(directory, expectedCanonicalParent, 'Direction publication directory')
       await removeDirectionPublicationReceipt(directory, receiptToken)
-      throw new Error('Agent task already has committed direction samples for product: ' + productId)
+      return
+    }
+    if (supersededSampleSetIds.has(receipt.sampleSetId)) {
+      const cleanupToken = await createAgentDirectoryCleanupToken(directory, expectedCanonicalParent, 'Direction publication directory')
+      await safelyRemoveAgentDirectory(directory, cleanupToken, { label: 'Superseded direction publication directory' })
+      return
     }
     throw new Error('Direction publication receipt conflicts with committed direction evidence for product: ' + productId)
   }
@@ -459,6 +471,20 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
           throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
         }
         const baseHash = stateHash(state)
+        const roundHistory = getAgentDirectionSampleRoundHistory(state, parsed.productId)
+        if (roundHistory.legacyAmbiguous) {
+          throw new Error('Direction sampling round history is ambiguous for this multi-product task; resolve legacy direction sample ownership before resampling')
+        }
+        const round = roundHistory.rounds + 1
+        if (round > AGENT_DIRECTION_SAMPLE_ROUND_LIMIT) {
+          throw new Error('Direction sampling already used its ' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT + ' rounds for this product')
+        }
+        const retryingBlockedDraw = state.selectedDirections[parsed.productId]?.status === 'blocked'
+        const supersededSampleSetIds = new Set(
+          roundHistory.rounds > 0 && retryingBlockedDraw
+            ? [state.directionSampleEvidence[parsed.productId]?.sampleSetId].filter((sampleSetId): sampleSetId is string => sampleSetId !== undefined)
+            : [],
+        )
         const learningContext = learningStore.getAgentLearningContext(
           state.categoryProfile?.categoryId,
           state.groups.map((group) => group.productId),
@@ -474,10 +500,6 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
         const at = options.now?.() ?? new Date().toISOString()
         // Each sampling round publishes into its own directory so a retry never has to
         // delete the previous draw's evidence.
-        const round = state.transitions.filter((item) => item.event === 'direction-samples-reviewed').length + 1
-        if (round > AGENT_DIRECTION_SAMPLE_ROUND_LIMIT) {
-          throw new Error('Direction sampling already used its ' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT + ' rounds for this task')
-        }
         const productDirectoryId = sha256(parsed.productId) + (round > 1 ? '-r' + round : '')
         const finalDirectory = join(outputRoot, parsed.taskId, productDirectoryId)
         await assertAgentOutputRootBaseline(outputRoot, outputRootBaseline)
@@ -559,6 +581,17 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
               currentOutputRoot.canonicalPath,
               'Agent direction sample task directory',
             )
+            if (retryingBlockedDraw && roundHistory.rounds > 0) {
+              const previousDirectoryId = sha256(parsed.productId) + (roundHistory.rounds > 1 ? '-r' + roundHistory.rounds : '')
+              await reconcileDirectionPublication(
+                join(taskDirectory, previousDirectoryId),
+                parsed.taskId,
+                parsed.productId,
+                latest,
+                taskDirectoryToken.canonicalPath,
+                supersededSampleSetIds,
+              )
+            }
             await reconcileDirectionPublication(finalDirectory, parsed.taskId, parsed.productId, latest, taskDirectoryToken.canonicalPath)
             await revalidateAgentDirectoryToken(
               stagingDirectory,

@@ -29,6 +29,7 @@ import { scoreAgentDirectionSample } from '../src/agent/directionSampleScorer.ts
 import { sampleCandidatesHash, verifyAgentDirectionSampleEvidence } from '../src/agent/directionSampleEvidence.ts'
 import { confirmSkuPlan, proposeSkuPlan, type SkuPlan } from '../src/publish/skuContract.ts'
 import { agentDeliveryContractSchema, buildAgentDeliveryContract } from '../src/agent/delivery.ts'
+import { passedAssetReportsForTest } from './agentSkuFixture.ts'
 
 const now = '2026-12-02T08:00:00.000Z'
 const storageKey = 'test-storage-key-with-at-least-32-chars'
@@ -301,7 +302,7 @@ test('unconfirmed and legacy-unverified SKUs block direction review, production,
   })))
   const productionRun = await runAgentProduction(production, async () => assets)
   const produced = transitionAgentTask(production, { type: 'production-completed', productionRun }, now, { storageKey })
-  const packaged = transitionAgentTask(produced, { type: 'review-completed', status: 'passed' }, now, { storageKey })
+  const packaged = transitionAgentTask(produced, { type: 'review-completed', status: 'passed', assetReports: passedAssetReportsForTest(produced, now) }, now, { storageKey })
   assert.equal(packaged.phase, 'packaging')
   const legacyPackaging = resign({ ...packaged, skuPlans: {}, skuLegacyUnverified: true })
   const restoredPackaging = await restoreAgentTaskState(legacyPackaging, { storageKey, minimumRevision: packaged.revision })

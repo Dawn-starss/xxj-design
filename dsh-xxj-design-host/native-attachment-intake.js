@@ -377,7 +377,92 @@ export async function saveNativeImageProvenance({ stateDirectory, taskId, sessio
   })
   await mkdir(resolve(stateDirectory), { recursive: true, mode: 0o700 })
   const stateRoot = (await inspectDirectory(resolve(stateDirectory), 'State')).path
+  const existing = await taskProvenanceEntries(stateRoot, taskId, signal)
+  const requestedById = new Map(provenance.references.map((reference) => [reference.id, reference]))
+  for (const record of existing) {
+    if (record.provenance.sessionId !== sessionId) fail('CONFLICT', 'Native task provenance belongs to a different session', 409)
+    for (const previous of record.provenance.references) {
+      const requested = requestedById.get(previous.id)
+      if (requested && !sameReference(previous, requested)) fail('CONFLICT', 'Native task provenance id maps to different source evidence', 409)
+      for (const candidate of provenance.references) {
+        if (candidate.sourceHash === previous.sourceHash && !sameReferenceMetadata(previous, candidate)) {
+          fail('CONFLICT', 'Native task provenance hash maps to different image metadata', 409)
+        }
+      }
+    }
+  }
+  const exact = existing.find(({ provenance: previous }) => previous.sessionId === sessionId
+    && sameReferenceSet(previous.references, provenance.references))
+  if (exact) return exact.path
+  if (provenance.references.length > 0) {
+    const provenById = new Map(existing.flatMap(({ provenance: previous }) => previous.references.map((reference) => [reference.id, reference])))
+    if (provenance.references.every((reference) => {
+      const previous = provenById.get(reference.id)
+      return previous !== undefined && sameReference(previous, reference)
+    })) return existing[0].path
+  }
   return writeProvenance(stateRoot, provenance)
+}
+
+function sameReferenceMetadata(left, right) {
+  return left.attachmentId === right.attachmentId
+    && left.sourceHash === right.sourceHash
+    && left.mediaType === right.mediaType
+    && left.bytes === right.bytes
+    && left.width === right.width
+    && left.height === right.height
+}
+
+function sameReference(left, right) {
+  return left.id === right.id && sameReferenceMetadata(left, right)
+}
+
+function sameReferenceSet(left, right) {
+  if (left.length !== right.length) return false
+  const byId = new Map(left.map((reference) => [reference.id, reference]))
+  return right.every((reference) => {
+    const previous = byId.get(reference.id)
+    return previous !== undefined && sameReference(previous, reference)
+  })
+}
+
+async function taskProvenanceEntries(stateRoot, taskId, signal) {
+  const directoryPath = join(stateRoot, 'session-source-provenance')
+  let directory
+  try { directory = await inspectDirectory(directoryPath, 'Native image provenance') }
+  catch (error) { if (error?.code === 'NOT_FOUND') return []; throw error }
+  if (!inside(stateRoot, directory.path)) fail('PATH_REFUSED', 'Native image provenance is outside stateDirectory', 403)
+  const entries = await readdir(directory.path)
+  const records = []
+  for (const entry of entries) {
+    checkAbort(signal)
+    if (!entry.endsWith('.json') || !entry.startsWith(taskId + '-')) continue
+    const importId = entry.slice(0, -5)
+    const provenance = await loadNativeImageProvenance({ stateDirectory: stateRoot, importId, signal })
+    records.push({ path: join(directory.path, entry), provenance })
+  }
+  const sourceById = new Map()
+  const metadataByHash = new Map()
+  let sessionId
+  for (const { provenance } of records) {
+    if (sessionId !== undefined && provenance.sessionId !== sessionId) {
+      fail('CONFLICT', 'Native task provenance contains references from different sessions', 409)
+    }
+    sessionId = provenance.sessionId
+    for (const reference of provenance.references) {
+      const previousSource = sourceById.get(reference.id)
+      if (previousSource && !sameReference(previousSource, reference)) {
+        fail('CONFLICT', 'Native task provenance id maps to different source evidence', 409)
+      }
+      sourceById.set(reference.id, reference)
+      const previousMetadata = metadataByHash.get(reference.sourceHash)
+      if (previousMetadata && !sameReferenceMetadata(previousMetadata, reference)) {
+        fail('CONFLICT', 'Native task provenance hash maps to conflicting image metadata', 409)
+      }
+      metadataByHash.set(reference.sourceHash, reference)
+    }
+  }
+  return records
 }
 
 async function validateProvenanceFile(path) {
@@ -408,36 +493,47 @@ export async function loadNativeImageProvenance({ stateDirectory, importId, sign
   return validateProvenanceFile(join(directory.path, importId + '.json'))
 }
 
-export async function loadNativeImageReference({ stateDirectory, taskId, sourceHash, signal } = {}) {
+export async function loadNativeImageReference({ stateDirectory, taskId, sourceHash, sessionId, signal } = {}) {
   checkAbort(signal)
   assertText(stateDirectory, 'State directory', 4096)
   assertText(taskId, 'Task id', 256)
   if (!TASK_PATTERN.test(taskId)) fail('INVALID_INPUT', 'Task id is invalid')
   if (typeof sourceHash !== 'string' || !SHA256_PATTERN.test(sourceHash)) fail('INVALID_INPUT', 'sourceHash must be canonical lowercase SHA-256 hex')
+  if (sessionId !== undefined) {
+    assertText(sessionId, 'Native session id', 128)
+    if (sessionId === '.' || sessionId === '..') fail('INVALID_INPUT', 'Native session id is invalid')
+  }
   if (!isAbsolute(stateDirectory)) fail('PATH_REFUSED', 'State directory must be absolute', 403)
   const root = await inspectDirectory(resolve(stateDirectory), 'State')
-  const directory = await inspectDirectory(join(root.path, 'session-source-provenance'), 'Native image provenance')
-  const entries = await readdir(directory.path)
-  for (const entry of entries) {
-    checkAbort(signal)
-    if (!entry.endsWith('.json')) continue
-    const importId = entry.slice(0, -5)
-    if (!importId.startsWith(taskId + '-')) continue
-    let provenance
-    try { provenance = await loadNativeImageProvenance({ stateDirectory: root.path, importId, signal }) }
-    catch (error) { if (error?.code === 'NOT_FOUND') continue; throw error }
-    const match = provenance.references.find((reference) => reference.sourceHash === sourceHash && reference.attachmentId === 'sha256:' + sourceHash)
-    if (!match) continue
-    return {
-      attachmentId: match.attachmentId,
-      sha256: match.sourceHash,
-      mediaType: match.mediaType,
-      bytes: match.bytes,
-      width: match.width,
-      height: match.height,
+  const records = await taskProvenanceEntries(root.path, taskId, signal)
+  let matched
+  let recordSessionId
+  for (const record of records) {
+    const provenance = record.provenance
+    if (recordSessionId !== undefined && provenance.sessionId !== recordSessionId) {
+      fail('CONFLICT', 'Native task provenance contains references from different sessions', 409)
+    }
+    recordSessionId = provenance.sessionId
+    const matches = provenance.references.filter((reference) => reference.sourceHash === sourceHash)
+    for (const match of matches) {
+      if (matched && !sameReferenceMetadata(matched, match)) {
+        fail('CONFLICT', 'Native task provenance hash maps to conflicting image metadata', 409)
+      }
+      matched ??= match
     }
   }
-  fail('NOT_FOUND', 'Native image provenance was not found for taskId and sourceHash', 404)
+  if (sessionId !== undefined && recordSessionId !== undefined && recordSessionId !== sessionId) {
+    fail('CONFLICT', 'Native task provenance belongs to a different session', 409)
+  }
+  if (!matched) fail('NOT_FOUND', 'Native image provenance was not found for taskId and sourceHash', 404)
+  return {
+    attachmentId: matched.attachmentId,
+    sha256: matched.sourceHash,
+    mediaType: matched.mediaType,
+    bytes: matched.bytes,
+    width: matched.width,
+    height: matched.height,
+  }
 }
 
 export async function importNativeAgentImages({ images, agent, attachments, stateDirectory, signal } = {}) {

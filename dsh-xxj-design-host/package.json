@@ -17,6 +17,7 @@
   "files": [
     "index.js",
     "host.js",
+    "cloud-budget.js",
     "prompt-adapter.js",
     "polish-review.js",
     "polish-loop.js",
