@@ -37,15 +37,20 @@ const directory = mkdtempSync(join(tmpdir(), 'dsh-understanding-'))
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
 after(() => rmSync(directory, { recursive: true, force: true }))
 
-async function grouped(id: string): Promise<AgentTaskState> {
+async function groupedWithInitial(id: string): Promise<{ initial: AgentTaskState; grouped: AgentTaskState }> {
   const path = join(directory, id + '.png')
   writeFileSync(path, png)
   const source: AgentSourceImage = { id, path, hash: sha256(png), width: 1, height: 1 }
   const initial = await createAgentTaskState({ sourceImages: [source], now, storageKey: key })
-  return transitionAgentTask(initial, {
+  const grouped = transitionAgentTask(initial, {
     type: 'products-grouped',
     groups: [{ id: 'group-' + id, productId: 'product-' + id, sourceImageIds: [id], primaryImageId: id, status: 'grouped' }],
   }, now, { storageKey: key })
+  return { initial, grouped }
+}
+
+async function grouped(id: string): Promise<AgentTaskState> {
+  return (await groupedWithInitial(id)).grouped
 }
 
 function candidateFor(state: AgentTaskState) {
@@ -120,13 +125,12 @@ test('understanding candidates contain only untrusted model fields', () => {
 })
 
 test('understanding candidate tool preserves trusted fields and forwards execution context', async () => {
-  const withGroups = await grouped('understanding-candidate')
+  const { initial, grouped: withGroups } = await groupedWithInitial('understanding-candidate')
   const requirements = understood(withGroups).requirements
   const withRequirements = transitionAgentTask(withGroups, { type: 'requirements-updated', requirements }, now, { storageKey: key })
   const anchor = new MemoryAgentTaskStateAnchor()
   const stateDirectory = join(directory, 'understanding-candidate')
   const store = new FileAgentTaskStateStore({ directory: stateDirectory, storageKey: key, anchor })
-  const initial = await createAgentTaskState({ sourceImages: [{ id: withGroups.sourceImages[0]!.id, path: withGroups.sourceImages[0]!.path, hash: withGroups.sourceImages[0]!.hash, width: 1, height: 1 }], now, storageKey: key, taskId: withGroups.taskId })
   await store.save(initial)
   await store.save(withGroups)
   const requirementTools = createAgentRequirementsTools({ stateDirectory, storageKey: key, anchor, now: () => now })
@@ -177,13 +181,14 @@ test('understanding candidate tool preserves trusted fields and forwards executi
   assert.notEqual(result.understanding?.answersRevision, 99)
   assert.equal(result.phase, 'sku-confirmation')
 
-  const rejectedState = await grouped('understanding-candidate-rejected')
+  const rejectedSeeded = await groupedWithInitial('understanding-candidate-rejected')
+  const rejectedState = rejectedSeeded.grouped
   const rejectedRequirements = understood(rejectedState).requirements
   const rejectedWithRequirements = transitionAgentTask(rejectedState, { type: 'requirements-updated', requirements: rejectedRequirements }, now, { storageKey: key })
   const rejectedAnchor = new MemoryAgentTaskStateAnchor()
   const rejectedDirectory = join(directory, 'understanding-candidate-rejected')
   const rejectedStore = new FileAgentTaskStateStore({ directory: rejectedDirectory, storageKey: key, anchor: rejectedAnchor })
-  await rejectedStore.save(await createAgentTaskState({ sourceImages: [{ id: rejectedState.sourceImages[0]!.id, path: rejectedState.sourceImages[0]!.path, hash: rejectedState.sourceImages[0]!.hash, width: 1, height: 1 }], now, storageKey: key, taskId: rejectedState.taskId }))
+  await rejectedStore.save(rejectedSeeded.initial)
   await rejectedStore.save(rejectedState)
   await createAgentRequirementsTools({ stateDirectory: rejectedDirectory, storageKey: key, anchor: rejectedAnchor, now: () => now })
     .updateAgentRequirements.execute({ taskId: rejectedState.taskId, expectedRevision: rejectedState.revision, requirements: rejectedRequirements })

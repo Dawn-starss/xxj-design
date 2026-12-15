@@ -262,7 +262,7 @@ function validateAiCopy(plan: AiSalesCopyPlan, context: SalesFactsContext, facts
   const prohibited = unique([...facts.forbiddenClaims, ...profile.prohibitedClaims]).filter((claim) => claim.length > 0)
   const unconfirmedValues = unique(
     facts.facts
-      .filter((fact) => fact.confidence === 'low' || fact.source === 'inferred' || fact.requiresUserConfirmation)
+      .filter((fact) => !decisionFor(fact, facts, profile).accepted)
       .map((fact) => fact.value)
       .filter((value) => value.length >= 2),
   )
@@ -312,6 +312,8 @@ export interface SalesCopyPlanningInput {
   readonly profile: CategoryProfile
   /** Raw AI copy plan; unknown because it crosses the model boundary. */
   readonly plan?: unknown
+  /** Adapter failure to preserve when no usable model plan was returned. */
+  readonly fallbackReason?: string | undefined
 }
 
 export interface SalesCopyPlanningResult extends SalesCopyPlan {
@@ -327,7 +329,7 @@ export function planSalesCopy(input: SalesCopyPlanningInput): SalesCopyPlanningR
     source: 'fallback',
     fallbackReason: reason,
   })
-  if (input.plan === undefined) return fallback('AI sales copy plan was not supplied')
+  if (input.plan === undefined) return fallback(input.fallbackReason ?? 'AI sales copy plan was not supplied')
   try {
     const plan = aiSalesCopyPlanSchema.parse(input.plan)
     validateAiCopy(plan, context, input.facts, input.profile)

@@ -13,6 +13,8 @@ import {
   type ComfyWorkflowNode,
 } from '../src/providers/comfyWorkflow.ts'
 import { compositeProductLayer, createSceneCanvas, gradeSceneBackground } from '../src/render/sceneCanvas.ts'
+import { segmentProduct } from '../src/image-runtime/operations/sceneCanvas.ts'
+import { renderAsset } from '../src/image-runtime/operations/renderAsset.ts'
 
 const sceneWorkflowPath = fileURLToPath(new URL('../workflows/comfyui/product-scene-variants-v2.json', import.meta.url))
 const fidelityWorkflowPath = fileURLToPath(new URL('../workflows/comfyui/product-fidelity-v1.json', import.meta.url))
@@ -191,6 +193,17 @@ test('scene segmentation follows textured gradient backgrounds without protectin
   }
 })
 
+test('scene segmentation stops shallow antialias ramps from consuming a thin necklace', async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000"><rect width="800" height="1000" fill="#f5f2ec"/><ellipse cx="400" cy="430" rx="190" ry="250" fill="none" stroke="#b08d57" stroke-width="18"/><circle cx="400" cy="680" r="70" fill="#d4af37"/></svg>'
+  const source = await sharp(Buffer.from(svg)).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+  const segmented = segmentProduct(source.data, source.info.width, source.info.height)
+
+  assert.ok(segmented.coverage > 0.15 && segmented.coverage < 0.28)
+  assert.equal(segmented.mask[0], 0)
+  assert.equal(segmented.mask[430 * 800 + 400], 255)
+  assert.deepEqual(segmented.bbox, { left: 201, top: 171, right: 598, bottom: 749 })
+})
+
 test('white-background segmentation preserves enclosed highlights and creates canvas mask and product layer', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-scene-canvas-'))
   try {
@@ -228,7 +241,94 @@ test('white-background segmentation preserves enclosed highlights and creates ca
   }
 })
 
-test('scene bases stay bright and neutral studio includes a visible platform horizon', async () => {
+test('provided RGBA mask uses its alpha plane instead of opaque RGB values', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-scene-alpha-mask-'))
+  try {
+    const sourcePath = await productFixture(directory)
+    const maskPath = join(directory, 'alpha-mask.png')
+    const mask = Buffer.alloc(200 * 200 * 4)
+    for (let index = 0; index < 200 * 200; index++) {
+      mask[index * 4] = 255
+      mask[index * 4 + 1] = 255
+      mask[index * 4 + 2] = 255
+    }
+    for (let y = 40; y < 160; y++) for (let x = 50; x < 150; x++) mask[(y * 200 + x) * 4 + 3] = 255
+    await sharp(mask, { raw: { width: 200, height: 200, channels: 4 } }).png().toFile(maskPath)
+    const result = await createSceneCanvas({ sourcePath, maskPath, outputDir: directory, assetSpec: assetSpec(), width: 160, height: 120 })
+    const layer = await sharp(result.productLayerPath).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+    assert.equal(layer.data[3], 0, 'transparent mask pixels must stay outside the product layer')
+    assert.ok(layer.data.some((value, index) => index % 4 === 3 && value > 0), 'opaque mask region must protect source pixels')
+    assert.equal(result.segmentationMethod, 'provided-mask')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('white-background rendering segments connected source background before compositing', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-white-background-segment-'))
+  try {
+    const sourcePath = join(directory, 'table-product.png')
+    const product = await sharp({ create: { width: 80, height: 100, channels: 4, background: '#b82f35' } }).png().toBuffer()
+    await sharp({ create: { width: 200, height: 200, channels: 4, background: '#806040' } })
+      .composite([{ input: product, left: 60, top: 50 }]).png().toFile(sourcePath)
+    const outputPath = join(directory, 'white-background.png')
+    await renderAsset({
+      assetSpec: assetSpec({ id: 'asset_white_segment', role: 'white-background', width: 160, height: 160, sceneVariant: undefined }),
+      sourceImagePath: sourcePath,
+      outputPath,
+    })
+    const output = await sharp(outputPath).removeAlpha().raw().toBuffer({ resolveWithObject: true })
+    assert.deepEqual([...output.data.subarray(0, 3)], [255, 255, 255], 'the canvas corner must be white rather than the source table')
+    const center = (80 * output.info.width + 80) * 3
+    assert.ok(output.data[center]! > 150 && output.data[center + 1]! < 100, 'source product pixels must remain visible')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('white-background rendering normalizes grayscale and CMYK sources to RGBA', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-white-background-colourspace-'))
+  try {
+    const product = await sharp({ create: { width: 80, height: 100, channels: 3, background: '#202020' } }).png().toBuffer()
+    const source = await sharp({ create: { width: 200, height: 200, channels: 3, background: '#ffffff' } })
+      .composite([{ input: product, left: 60, top: 50 }]).png().toBuffer()
+    for (const space of ['b-w', 'cmyk']) {
+      const sourcePath = join(directory, space + '.tif')
+      await sharp(source).toColourspace(space).tiff().toFile(sourcePath)
+      const outputPath = join(directory, space + '-white.png')
+      await renderAsset({
+        assetSpec: assetSpec({ id: 'asset_white_colourspace', role: 'white-background', width: 160, height: 160, sceneVariant: undefined }),
+        sourceImagePath: sourcePath,
+        outputPath,
+      })
+      const output = await sharp(outputPath).removeAlpha().raw().toBuffer({ resolveWithObject: true })
+      assert.deepEqual([...output.data.subarray(0, 3)], [255, 255, 255])
+      const center = (80 * output.info.width + 80) * 3
+      assert.ok(output.data[center]! < 100, space + ' must preserve the dark product at the center')
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('white-background rendering refuses a sparse fragmented foreground mask', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-white-background-sparse-mask-'))
+  try {
+    const sourcePath = join(directory, 'thin-foreground.png')
+    const path = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><path d="M50 50 L150 50 L50 150 L150 150" fill="none" stroke="#c43030" stroke-width="6"/></svg>')
+    await sharp({ create: { width: 200, height: 200, channels: 4, background: '#707070' } })
+      .composite([{ input: path }]).png().toFile(sourcePath)
+    await assert.rejects(renderAsset({
+      assetSpec: assetSpec({ id: 'asset_white_sparse', role: 'white-background', width: 160, height: 160, sceneVariant: undefined }),
+      sourceImagePath: sourcePath,
+      outputPath: join(directory, 'white-background.png'),
+    }), /segmentation is too sparse to render safely/)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('scene bases keep bright backgrounds and distinct studio floor', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-scene-bases-'))
   try {
     const sourcePath = await productFixture(directory)

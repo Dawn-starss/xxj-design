@@ -113,10 +113,10 @@ const config = {
   comfyBaseUrl: 'http://127.0.0.1:8188',
 }
 const dispose = await apply(ctx, config)
-assert.equal(registered.length, 16)
+assert.equal(registered.length, 18)
 const byName = new Map(registered.map((definition) => [definition.name, definition]))
 const requiredTools = [
-  'intake_agent_images', 'group_agent_images', 'analyze_agent_products',
+  'intake_agent_images', 'group_agent_images', 'delete_agent_task', 'analyze_agent_products',
   'sample_agent_directions', 'plan_agent_delivery', 'ask_agent_user_once', 'submit_agent_user_answers',
   'start_agent_production', 'complete_agent_production', 'review_agent_assets',
   'evaluate_agent_publish_readiness', 'package_agent_assets',

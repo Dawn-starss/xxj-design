@@ -14,9 +14,10 @@ const MAX_PLAN_TEXT_BYTES = 64 * 1024
 const SYSTEM_INSTRUCTION = [
   '你是商品页文案策划者。',
   '只输出一个 JSON 对象，不要 Markdown、不要解释、不要代码块。',
-  '对象形如 {"titles":[...],"sellingPoints":[...]}。',
+  '对象形如 {"titles":[{"kind":"search","text":"标题"},{"kind":"conversion","text":"标题"},{"kind":"differentiation","text":"标题"},{"kind":"conservative","text":"标题"}],"sellingPoints":[{"kind":"fact","headline":"事实名称","body":"原样包含已确认事实值","factKeys":["事实键"]}]}。',
+  '标题字段必须为 titles 数组，每项只使用 kind 和 text；禁止使用 title 字段或添加其他字段。',
   'titles 必须恰好 4 条，kind 必须分别且仅一次为 search、conversion、differentiation、conservative。',
-  'sellingPoints 为 1 到 8 条，每条字段固定为 kind, headline, body, factKeys；kind 只能是 fact、detail、specification。',
+  'sellingPoints 为 1 到 8 条，每条字段固定为 kind, headline, body, factKeys；factKeys 必须是 1 到 4 个已确认事实键，不得为空。kind 只能是 fact、detail、specification。',
   '硬性约束：',
   '1. 只能使用输入中已确认的商品事实；不得新增或改写事实；不得把未确认项写成事实。',
   '2. 每条卖点的 factKeys 只能取自已确认事实的键，且 headline 或 body 必须原样包含所引用事实的值。',
@@ -62,10 +63,34 @@ export function parseCopyPlan(text) {
 function confirmedFacts(facts) {
   return (facts?.facts ?? []).filter((fact) => fact && fact.value
     && !fact.requiresUserConfirmation
-    && fact.confidence !== 'low'
-    && fact.source !== 'inferred')
+    && fact.confidence === 'high'
+    && fact.source !== 'inferred'
+    && fact.source !== 'reference')
     .slice(0, 20)
 }
+
+function normalizeCopyPlan(plan) {
+  const normalized = { ...plan }
+  if (Array.isArray(normalized.title)) {
+    if (normalized.titles !== undefined) throw adapterError('INVALID_OUTPUT', 'Copy model returned both titles and title fields')
+    normalized.titles = normalized.title
+    delete normalized.title
+  }
+  if (Array.isArray(normalized.titles)) {
+    normalized.titles = normalized.titles.map((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return item
+      const title = { ...item }
+      if (typeof title.title === 'string') {
+        if (title.text !== undefined) throw adapterError('INVALID_OUTPUT', 'Copy model returned conflicting title and text values')
+        title.text = title.title
+        delete title.title
+      }
+      return title
+    })
+  }
+  return normalized
+}
+
 
 /** Builds the model-facing request from confirmed facts, requirements and platform constraints. */
 export function buildCopyPlanRequest(input) {
@@ -76,7 +101,7 @@ export function buildCopyPlanRequest(input) {
   const uncertainties = [
     ...(input.facts?.uncertainties ?? []),
     ...(input.facts?.facts ?? [])
-      .filter((fact) => fact && fact.value && (fact.requiresUserConfirmation || fact.confidence === 'low' || fact.source === 'inferred'))
+      .filter((fact) => fact && fact.value && (fact.requiresUserConfirmation || fact.confidence !== 'high' || fact.source === 'inferred' || fact.source === 'reference'))
       .map((fact) => fact.key + '：' + fact.value + '（未确认）'),
   ].slice(0, 20)
   const constraints = (input.profile?.platformConstraints ?? []).slice(0, 10)
@@ -117,6 +142,9 @@ export function createSessionCopyPlanningAdapter({ ctx, agent, signal, purpose =
     async build(input, context = {}) {
       const callSignal = context.signal ?? signal
       throwIfAborted(callSignal)
+      if (confirmedFacts(input.facts).length === 0) {
+        throw adapterError('INVALID_INPUT', 'No high-confidence confirmed facts are available for grounded sales copy')
+      }
       const selection = await resolveSelection(ctx, agent)
       if (!selection) throw adapterError('MODEL_UNAVAILABLE', 'No current-session language model selection is available')
       let prepared
@@ -163,7 +191,7 @@ export function createSessionCopyPlanningAdapter({ ctx, agent, signal, purpose =
       if (!finish || finish.reason?.kind !== 'stop') {
         throw adapterError('PROVIDER_ERROR', 'Copy model did not finish successfully')
       }
-      return parseCopyPlan(text)
+      return normalizeCopyPlan(parseCopyPlan(text))
     },
   }
 }

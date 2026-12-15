@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createHash } from 'node:crypto'
-import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   importNativeAgentImages,
@@ -56,11 +56,11 @@ async function source(t, { root, guard, format = 'png', name = 'source' } = {}) 
   return { data, path, ref }
 }
 
-function agentFor(refs, taskId = 'agent_task_fixture') {
+function agentFor(refs, taskId = 'agent_task_fixture', sessionId = 'session-fixture') {
   return {
     taskId,
     session: {
-      id: 'session-fixture',
+      id: sessionId,
       async deriveMessages() {
         return [
           { role: 'assistant', content: [{ type: 'image', attachment: refs[0] }] },
@@ -268,8 +268,218 @@ test('cleanup removes only the successful import directory and preserves later u
   assert.deepEqual(await readFile(second.images[0].path), gif.data)
   assert.equal(await readFile(keep, 'utf8'), 'keep')
   const firstImportId = basename(first.provenancePath, '.json')
-  assert.deepEqual(await loadNativeImageProvenance({ stateDirectory: f.stateDirectory, importId: firstImportId }), { version: 1, importId: firstImportId, sessionId: 'session-fixture', references: first.references })
+  await assert.rejects(
+    loadNativeImageProvenance({ stateDirectory: f.stateDirectory, importId: firstImportId }),
+    { code: 'NOT_FOUND' },
+  )
+  assert.equal((await readdir(join(f.stateDirectory, 'session-source-provenance'))).length, 1)
   t.after(second.cleanup)
+})
+
+test('cleanup preserves a staging provenance file that does not match this import', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const result = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const original = JSON.parse(await readFile(result.provenancePath, 'utf8'))
+  await writeFile(result.provenancePath, JSON.stringify({ ...original, sessionId: 'session-other' }))
+  await assert.rejects(result.cleanup(), { code: 'CONFLICT', message: /does not match this import/ })
+  assert.equal((await readdir(join(f.stateDirectory, 'session-source-provenance'))).includes(basename(result.provenancePath)), true)
+})
+
+test('cleanup preserves a replaced private staging directory and reports the identity conflict', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const result = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const sourceDirectory = dirname(result.images[0].path)
+  await rename(sourceDirectory, sourceDirectory + '-original')
+  await mkdir(sourceDirectory)
+  await writeFile(join(sourceDirectory, 'replacement.txt'), 'not ours')
+  await assert.rejects(result.cleanup(), (error) => error?.code === 'CONFLICT' && /changed during cleanup/.test(error.message))
+  assert.equal(await readFile(join(sourceDirectory, 'replacement.txt'), 'utf8'), 'not ours')
+})
+
+test('cleanup deterministically recovers a quarantined staging directory and reports a mismatched leftover', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const first = await importNativeAgentImages({
+    images: inputFor(png, 'first'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const firstDirectory = dirname(first.images[0].path)
+  const firstQuarantine = join(dirname(firstDirectory), '.native-cleanup-' + sha256(resolve(firstDirectory)).slice(0, 32))
+  await rename(firstDirectory, firstQuarantine)
+  await first.cleanup()
+  assert.equal((await lstat(firstQuarantine).catch((error) => error.code)), 'ENOENT')
+  assert.equal((await readdir(join(f.stateDirectory, 'session-source'))).length, 0)
+
+  const second = await importNativeAgentImages({
+    images: inputFor(png, 'second'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const secondDirectory = dirname(second.images[0].path)
+  const secondQuarantine = join(dirname(secondDirectory), '.native-cleanup-' + sha256(resolve(secondDirectory)).slice(0, 32))
+  await rename(secondDirectory, secondDirectory + '-backup')
+  await mkdir(secondQuarantine)
+  await writeFile(join(secondQuarantine, 'not-ours.txt'), 'replacement')
+  await assert.rejects(
+    second.cleanup(),
+    (error) => error?.code === 'CONFLICT' && error.quarantinePath === secondQuarantine && String(error.message).includes(secondQuarantine),
+  )
+  assert.equal(await readFile(join(secondQuarantine, 'not-ours.txt'), 'utf8'), 'replacement')
+})
+
+test('cleanup removes deterministic quarantined staging provenance after the original path was renamed', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const result = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const original = result.provenancePath
+  const quarantine = join(dirname(original), '.native-cleanup-' + sha256(resolve(original)).slice(0, 32))
+  await rename(original, quarantine)
+  await result.cleanup()
+  assert.equal(await lstat(quarantine).catch((error) => error.code), 'ENOENT')
+  assert.equal(await lstat(original).catch((error) => error.code), 'ENOENT')
+  assert.deepEqual(await readdir(join(f.stateDirectory, 'session-source-provenance')), [])
+  assert.deepEqual(await readdir(join(f.stateDirectory, 'session-source')), [])
+})
+
+test('cleanup preserves mismatched quarantined staging provenance instead of deleting unknown files', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const result = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const original = result.provenancePath
+  const quarantine = join(dirname(original), '.native-cleanup-' + sha256(resolve(original)).slice(0, 32))
+  await rename(original, quarantine)
+  const tampered = JSON.parse(await readFile(quarantine, 'utf8'))
+  await writeFile(quarantine, JSON.stringify({ ...tampered, sessionId: 'session-other' }))
+  await assert.rejects(
+    result.cleanup(),
+    (error) => error?.code === 'CONFLICT' && error.quarantinePath === quarantine
+      && String(error.message).includes(quarantine) && /does not match this import/.test(error.message),
+  )
+  assert.equal((await lstat(quarantine)).isFile(), true)
+  assert.equal(JSON.parse(await readFile(quarantine, 'utf8')).sessionId, 'session-other')
+
+  const unknownImport = await importNativeAgentImages({
+    images: inputFor(png, 'unknown-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const unknownOriginal = unknownImport.provenancePath
+  const unknownQuarantine = join(dirname(unknownOriginal), '.native-cleanup-' + sha256(resolve(unknownOriginal)).slice(0, 32))
+  await rename(unknownOriginal, unknownQuarantine)
+  await rm(unknownQuarantine)
+  await writeFile(unknownQuarantine, 'not our staging proof')
+  await assert.rejects(
+    unknownImport.cleanup(),
+    (error) => error?.code === 'CONFLICT' && error.quarantinePath === unknownQuarantine
+      && String(error.message).includes(unknownQuarantine),
+  )
+  assert.equal(await readFile(unknownQuarantine, 'utf8'), 'not our staging proof')
+  await rm(quarantine, { force: true })
+  await rm(unknownQuarantine, { force: true })
+})
+
+test('cleanup continues checking the original staging proof after removing a matching quarantine leftover', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const result = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const original = result.provenancePath
+  const quarantine = join(dirname(original), '.native-cleanup-' + sha256(resolve(original)).slice(0, 32))
+  await rename(original, quarantine)
+  await writeFile(original, 'replacement provenance')
+  await assert.rejects(
+    result.cleanup(),
+    (error) => error?.code === 'CONFLICT' && /changed during cleanup/.test(error.message),
+  )
+  assert.equal(await lstat(quarantine).catch((error) => error.code), 'ENOENT')
+  assert.equal(await readFile(original, 'utf8'), 'replacement provenance')
+})
+
+test('cleanup continues checking the original source directory after removing a matching quarantine leftover', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const result = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const sourceDirectory = dirname(result.images[0].path)
+  const quarantine = join(dirname(sourceDirectory), '.native-cleanup-' + sha256(resolve(sourceDirectory)).slice(0, 32))
+  await rename(sourceDirectory, quarantine)
+  await mkdir(sourceDirectory)
+  await writeFile(join(sourceDirectory, 'replacement.txt'), 'not ours')
+  await assert.rejects(
+    result.cleanup(),
+    (error) => error?.code === 'CONFLICT' && /changed during cleanup/.test(error.message),
+  )
+  assert.equal(await lstat(quarantine).catch((error) => error.code), 'ENOENT')
+  assert.equal(await readFile(join(sourceDirectory, 'replacement.txt'), 'utf8'), 'not ours')
+})
+
+test('next import reports preserved native cleanup leftovers without deleting them', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const first = await importNativeAgentImages({
+    images: inputFor(png, 'first'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  const firstDirectory = dirname(first.images[0].path)
+  const firstDirectoryQuarantine = join(dirname(firstDirectory), '.native-cleanup-' + sha256(resolve(firstDirectory)).slice(0, 32))
+  const firstProofQuarantine = join(dirname(first.provenancePath), '.native-cleanup-' + sha256(resolve(first.provenancePath)).slice(0, 32))
+  await rename(firstDirectory, firstDirectoryQuarantine)
+  await rename(first.provenancePath, firstProofQuarantine)
+
+  const second = await importNativeAgentImages({
+    images: inputFor(png, 'second'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  assert.equal(Array.isArray(second.diagnostics), true)
+  const reported = second.diagnostics.filter((item) => item.code === 'CLEANUP_LEFTOVER_PRESERVED')
+  assert.deepEqual(
+    reported.map((item) => item.path).sort(),
+    [firstDirectoryQuarantine, firstProofQuarantine].sort(),
+  )
+  assert.deepEqual(reported.map((item) => item.entryType).sort(), ['directory', 'file'])
+  assert.equal((await lstat(firstDirectoryQuarantine)).isDirectory(), true)
+  assert.equal((await lstat(firstProofQuarantine)).isFile(), true)
+  await second.cleanup()
+  assert.equal((await lstat(firstDirectoryQuarantine)).isDirectory(), true)
+  assert.equal((await lstat(firstProofQuarantine)).isFile(), true)
 })
 
 test('enforces 12-image and 32 MiB aggregate limits before image resolution', async (t) => {
@@ -367,6 +577,115 @@ test('saveNativeImageProvenance atomically writes task-prefixed validated refere
   await assert.rejects(() => saveNativeImageProvenance({ stateDirectory: f.stateDirectory, taskId: '../escape', sessionId: 'session', references }), { code: 'INVALID_INPUT' })
   await assert.rejects(() => saveNativeImageProvenance({ stateDirectory: f.stateDirectory, taskId, sessionId: 'session', references: [{ ...references[0], id: '../escape' }] }), { code: 'INVALID_INPUT' })
   assert.equal((await readdir(join(f.stateDirectory, 'session-source-provenance'))).length, 1)
+})
+
+test('each import gets an isolated staging identity across sessions and preserves peer copies on cleanup', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const attachments = attachmentsFor(f.root, [png], f.guard)
+  const first = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref], 'agent_task_fixture', 'session-a'),
+    attachments,
+    stateDirectory: f.stateDirectory,
+  })
+  const second = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref], 'agent_task_fixture', 'session-b'),
+    attachments,
+    stateDirectory: f.stateDirectory,
+  })
+  t.after(second.cleanup)
+  assert.match(first.provenancePath, /session-source-provenance[/\\]native-[a-f0-9-]{36}\.json$/)
+  assert.match(second.provenancePath, /session-source-provenance[/\\]native-[a-f0-9-]{36}\.json$/)
+  assert.notEqual(first.provenancePath, second.provenancePath)
+  assert.notEqual(dirname(first.images[0].path), dirname(second.images[0].path))
+  assert.equal(basename(dirname(first.images[0].path)), basename(first.provenancePath, '.json').slice('native-'.length))
+  assert.equal(basename(dirname(second.images[0].path)), basename(second.provenancePath, '.json').slice('native-'.length))
+  const firstId = basename(first.provenancePath, '.json')
+  const secondId = basename(second.provenancePath, '.json')
+  assert.equal((await loadNativeImageProvenance({ stateDirectory: f.stateDirectory, importId: firstId })).sessionId, 'session-a')
+  assert.equal((await loadNativeImageProvenance({ stateDirectory: f.stateDirectory, importId: secondId })).sessionId, 'session-b')
+  assert.equal((await readdir(join(f.stateDirectory, 'session-source-provenance'))).length, 2)
+
+  await first.cleanup()
+  assert.equal((await lstat(first.images[0].path).catch((error) => error.code)), 'ENOENT')
+  assert.deepEqual(await readFile(second.images[0].path), png.data)
+  assert.equal((await readdir(join(f.stateDirectory, 'session-source'))).length, 1)
+  const provenanceFiles = await readdir(join(f.stateDirectory, 'session-source-provenance'))
+  assert.equal(provenanceFiles.includes(basename(first.provenancePath)), false)
+  assert.equal(provenanceFiles.includes(basename(second.provenancePath)), true)
+})
+
+test('concurrent same-image imports in different sessions do not collide', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const attachments = attachmentsFor(f.root, [png], f.guard)
+  const [first, second] = await Promise.all([
+    importNativeAgentImages({
+      images: inputFor(png, 'source-image'),
+      agent: agentFor([png.ref], 'agent_task_fixture', 'session-a'),
+      attachments,
+      stateDirectory: f.stateDirectory,
+    }),
+    importNativeAgentImages({
+      images: inputFor(png, 'source-image'),
+      agent: agentFor([png.ref], 'agent_task_fixture', 'session-b'),
+      attachments,
+      stateDirectory: f.stateDirectory,
+    }),
+  ])
+  t.after(first.cleanup)
+  t.after(second.cleanup)
+  assert.notEqual(first.provenancePath, second.provenancePath)
+  assert.notEqual(first.images[0].path, second.images[0].path)
+  assert.deepEqual(await readFile(first.images[0].path), png.data)
+  assert.deepEqual(await readFile(second.images[0].path), png.data)
+  const provenances = await Promise.all([
+    loadNativeImageProvenance({ stateDirectory: f.stateDirectory, importId: basename(first.provenancePath, '.json') }),
+    loadNativeImageProvenance({ stateDirectory: f.stateDirectory, importId: basename(second.provenancePath, '.json') }),
+  ])
+  assert.deepEqual(provenances.map((provenance) => provenance.sessionId).sort(), ['session-a', 'session-b'])
+})
+
+test('legacy cross-session and corrupt native staging proofs no longer block new imports', async (t) => {
+  const f = await fixture(t)
+  const png = await source(t, f)
+  const provenanceDirectory = join(f.stateDirectory, 'session-source-provenance')
+  await mkdir(provenanceDirectory, { recursive: true })
+  const legacyProof = {
+    version: 1,
+    importId: 'native-legacy',
+    sessionId: 'session-legacy',
+    references: [{
+      id: 'source-image',
+      attachmentId: png.ref.attachmentId,
+      sourceHash: sha256(png.data),
+      mediaType: 'image/png',
+      bytes: png.data.length,
+      width: 16,
+      height: 12,
+    }],
+  }
+  await writeFile(join(provenanceDirectory, 'native-legacy.json'), JSON.stringify(legacyProof))
+  await writeFile(join(provenanceDirectory, 'native-corrupt.json'), '{broken')
+  const result = await importNativeAgentImages({
+    images: inputFor(png, 'source-image'),
+    agent: agentFor([png.ref]),
+    attachments: attachmentsFor(f.root, [png], f.guard),
+    stateDirectory: f.stateDirectory,
+  })
+  t.after(result.cleanup)
+  const importId = basename(result.provenancePath, '.json')
+  assert.notEqual(importId, 'native-legacy')
+  assert.deepEqual(await loadNativeImageProvenance({ stateDirectory: f.stateDirectory, importId }), {
+    version: 1,
+    importId,
+    sessionId: 'session-fixture',
+    references: result.references,
+  })
+  assert.equal((await readdir(provenanceDirectory)).includes('native-legacy.json'), true)
+  assert.equal((await readdir(provenanceDirectory)).includes('native-corrupt.json'), true)
 })
 
 test('zero saveImage, readImage and readImageRequest calls across all success and failure cases', async (t) => {

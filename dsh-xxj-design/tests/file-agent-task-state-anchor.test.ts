@@ -104,7 +104,7 @@ test('file anchor serializes concurrent instances', async () => {
   assert.deepEqual(await two.get(taskId), record(0))
 })
 
-test('file anchor recovers a stale live-PID lease without deleting the replacement', async (t) => {
+test('file anchor fails closed on a stale live-PID lease and recovers a dead-PID lease', async (t) => {
   const root = join(directory, 'stale-live-pid')
   const one = makeAnchor({ directory: root, lockTimeoutMs: 2_000, lockStaleMs: 40, lockHeartbeatMs: 5, lockPollMs: 2 })
   const two = makeAnchor({ directory: root, lockTimeoutMs: 2_000, lockStaleMs: 40, lockHeartbeatMs: 5, lockPollMs: 2 })
@@ -112,8 +112,30 @@ test('file anchor recovers a stale live-PID lease without deleting the replaceme
   t.after(() => clearRootIdentity(one))
   const staleLease = await probe(one).acquireLease(taskId)
   await delay(70)
+  await assert.rejects(two.advance(taskId, record(0)), /live process .*expired heartbeat.*refusing to reclaim/i)
+  const database = new DatabaseSync(join(root, 'anchor-locks.sqlite'))
+  try {
+    const row = database.prepare('SELECT token, pid, fence, active FROM anchor_locks WHERE task_id = ?').get(taskId) as { token: string; pid: number; fence: number; active: number }
+    assert.equal(row.token, staleLease.token)
+    assert.equal(row.pid, process.pid)
+    assert.equal(row.fence, staleLease.fence)
+    assert.equal(row.active, 1)
+    // Once the owner is confirmed dead, the replacement lease may recover it.
+    database.prepare('UPDATE anchor_locks SET pid = ? WHERE task_id = ?').run(999_999_999, taskId)
+  } finally {
+    database.close()
+  }
   await two.advance(taskId, record(0))
   probe(one).releaseLease(taskId, staleLease)
+  const check = new DatabaseSync(join(root, 'anchor-locks.sqlite'))
+  try {
+    const row = check.prepare('SELECT token, fence, active FROM anchor_locks WHERE task_id = ?').get(taskId) as { token: string; fence: number; active: number }
+    assert.notEqual(row.token, staleLease.token)
+    assert.equal(row.fence, staleLease.fence + 1)
+    assert.equal(row.active, 0)
+  } finally {
+    check.close()
+  }
   assert.deepEqual(await one.get(taskId), record(0))
 })
 
@@ -125,7 +147,13 @@ test('file anchor fences a replaced owner before commit and preserves the replac
   establishRootIdentity(two)
   t.after(() => { clearRootIdentity(one); clearRootIdentity(two) })
   const oldLease = await probe(one).acquireLease(taskId)
-  await delay(70)
+  const database = new DatabaseSync(join(root, 'anchor-locks.sqlite'))
+  try {
+    // Confirmed-dead owners permit replacement while token/fence fencing remains enforced.
+    database.prepare('UPDATE anchor_locks SET pid = ? WHERE task_id = ?').run(999_999_999, taskId)
+  } finally {
+    database.close()
+  }
   const newLease = await probe(two).acquireLease(taskId)
   assert.ok(newLease.fence > oldLease.fence)
 

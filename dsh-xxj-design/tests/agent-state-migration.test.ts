@@ -12,13 +12,16 @@ import {
   AGENT_PRODUCTION_ATTEMPT_STATE_SCHEMA_VERSION,
   AGENT_PUBLISH_READINESS_STATE_SCHEMA_VERSION,
   AGENT_UNDERSTANDING_STATE_SCHEMA_VERSION,
+  LEGACY_AGENT_TASK_SCHEMA_VERSION,
   PREVIOUS_AGENT_TASK_SCHEMA_VERSION,
   askUserOnce,
   createAgentTaskState,
+  legacyAgentTaskIdFromSourceIdentity,
   restoreAgentTaskState,
   runAgentProduction,
   computeAgentLearningReceiptHash,
   verifyDirectionSampleReviews,
+  verifySourceImages,
   submitUserAnswers,
   transitionAgentTask,
   type AgentSourceImage,
@@ -68,8 +71,19 @@ async function legacyProductPng(background: string): Promise<Buffer> {
     .toBuffer()
 }
 
+async function taskForSource(source: AgentSourceImage): Promise<AgentTaskState> {
+  const verified = await verifySourceImages([source])
+  const legacyTaskId = legacyAgentTaskIdFromSourceIdentity(verified)
+  const created = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const historical = JSON.parse(JSON.stringify(created)) as Record<string, unknown>
+  historical.taskId = legacyTaskId
+  delete historical.stateSignature
+  historical.stateSignature = signCanonicalPayload(historical, storageKey)
+  return restoreAgentTaskState(historical, { storageKey, minimumRevision: 0 })
+}
+
 async function taskFor(id: string): Promise<AgentTaskState> {
-  return createAgentTaskState({ sourceImages: [image(id)], now, storageKey })
+  return taskForSource(image(id))
 }
 
 function grouped(state: AgentTaskState): AgentTaskState {
@@ -311,7 +325,7 @@ async function completedStateForLegacyPackage(directory: string): Promise<AgentT
   const sourceBytes = await legacyProductPng('#cccccc')
   writeFileSync(sourcePath, sourceBytes)
   const source: AgentSourceImage = { id: 'legacy-source', path: sourcePath, hash: sha256(sourceBytes), width: 32, height: 32 }
-  let state = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  let state = await taskForSource(source)
   state = grouped(state)
   state = analyzed(state)
   state = completeSkus(state)
@@ -1179,4 +1193,41 @@ test('v13 migration rejects future evidence and pending intents, then recovers a
   assert.deepEqual(recovered.transitions, crash.legacy.transitions)
   assert.deepEqual(recovered.understandingHistory, [])
   assert.equal(existsSync(join(crash.directory, crash.state.taskId + '.intent.json')), false)
+})
+
+test('legacy deterministic task IDs remain migratable and signature-verified', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-agent-v6-legacy-id-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const source = image('legacy-deterministic-migration')
+  const verified = await verifySourceImages([source])
+  const legacyTaskId = legacyAgentTaskIdFromSourceIdentity(verified)
+  const state = await taskForSource(source)
+  assert.equal(state.taskId, legacyTaskId)
+  const legacy = legacyCopy(state)
+  const record = persistLegacy(directory, anchor, legacy)
+  await anchor.advance(record.taskId, record)
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+
+  const migrated = await store.migrateV6Task(record.taskId, migratedAt)
+  assert.equal(migrated.taskId, legacyTaskId)
+  assert.equal(migrated.schemaVersion, AGENT_TASK_SCHEMA_VERSION)
+  assert.equal(migrated.revision, record.revision + 1)
+  assert.equal(migrated.previousStateHash, record.stateHash)
+  assert.equal((await store.load(legacyTaskId)).taskId, legacyTaskId)
+  assert.equal((await store.load(legacyTaskId)).sourceImages[0]?.hash, source.hash)
+})
+
+test('legacy schema migration rejects random task IDs without the legacy source identity', async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-agent-v6-random-id-'))
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const state = await createAgentTaskState({ sourceImages: [image('legacy-random-id')], now, storageKey })
+  const legacy = legacyCopy(state)
+  const record = persistLegacy(directory, anchor, legacy)
+  await anchor.advance(record.taskId, record)
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+
+  await assert.rejects(() => store.migrateV6Task(record.taskId, migratedAt), /Task ID does not match the verified source image identity/)
+  assert.equal((await anchor.get(record.taskId))?.schemaVersion, LEGACY_AGENT_TASK_SCHEMA_VERSION)
 })

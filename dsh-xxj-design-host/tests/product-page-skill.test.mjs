@@ -21,6 +21,8 @@ test('global skill provider returns the canonical skill in every mode', async ()
     assert.doesNotMatch(loaded.content, /^---\n/)
     assert.match(loaded.content, /# 商品页设计师工作流/)
     assert.match(loaded.content, /get_agent_source_images/)
+    assert.match(loaded.content, /`package:done` 只能在 `package_agent_assets` 成功/)
+    assert.match(loaded.content, /delete_agent_task/)
   }
 })
 

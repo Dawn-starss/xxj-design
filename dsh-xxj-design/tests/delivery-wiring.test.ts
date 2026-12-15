@@ -99,6 +99,14 @@ test('the asset matrix refuses to plan without an explicit platform', () => {
   )
 })
 
+test('a deterministic copy fallback keeps its source and adapter error in the signed delivery strategy', () => {
+  const planned = planSalesCopy({ facts, profile, fallbackReason: 'Copy response used an unsupported title field' })
+  const delivery = buildAgentDeliveryContract(deliveryInput({ copyPlans: { 'product-1': planned } }))
+  const strategy = delivery.products[0]!.copy.strategy
+  assert.equal(strategy.copySource, 'fallback')
+  assert.equal(strategy.copyFallbackReason, 'Copy response used an unsupported title field')
+})
+
 test('an AI copy plan replaces the deterministic titles and selling points in the signed delivery', () => {
   const planned = planSalesCopy({
     facts,

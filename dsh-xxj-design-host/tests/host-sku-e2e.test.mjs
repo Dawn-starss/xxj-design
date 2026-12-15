@@ -15,6 +15,7 @@ const workflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfy
 const expectedNames = [
   'intake_agent_images',
   'group_agent_images',
+  'delete_agent_task',
   'update_agent_requirements',
   'analyze_agent_products',
   'propose_agent_skus',
@@ -121,7 +122,7 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   }
   definitions = createAgentHostTools({ userQuestions: { ask: async () => ({ answers: [] }) } }, { ...value, getGuiService: () => guiService })
   assert.deepEqual(definitions.map((definition) => definition.name), expectedNames)
-  assert.equal(definitions.length, 15)
+  assert.equal(definitions.length, 16)
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
 
   const intake = await byName.get('intake_agent_images').execute({

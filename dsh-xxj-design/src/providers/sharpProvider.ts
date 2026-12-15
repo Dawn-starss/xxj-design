@@ -55,7 +55,7 @@ export class SharpProvider implements ImageProvider {
     await renderAsset({ assetSpec: parsed.assetSpec, sourceImagePath: sourcePath, outputPath })
     const inputHashes = await Promise.all(parsed.sourceImages.map(async (path) => sha256(await readFile(path))))
     const warnings = parsed.assetSpec.role === 'white-background'
-      ? ['白底图为纯白画布合成，未进行商品分割，需人工复核平台合规性。']
+      ? ['白底图已执行边缘连通背景分割；未验证与商品连接的吊卡、包装或遮挡区域，仍需人工复核。']
       : ['未进行商品分割；商品像素来自上传原图。']
     const result: GenerationResult = {
       assetId: parsed.assetSpec.id,

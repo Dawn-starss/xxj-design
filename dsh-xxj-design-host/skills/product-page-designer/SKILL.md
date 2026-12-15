@@ -61,6 +61,8 @@ description: 在 DSH 中根据商品图、用户需求和已确认事实自主�
 10. **生产与审查**：依次调用 `start_agent_production`、`complete_agent_production`、`review_agent_assets`。检查商品保真、需求匹配、平台可读性、文字正确性、规格一致性和视觉质量。失败时保留证据并进入受控修订。
 11. **交付与学习**：审稿通过后依次调用 `evaluate_agent_publish_readiness`、`package_agent_assets`，输出完整文件夹、路径、内容摘要、未决项和下一步；学习事件必须幂等、带证据，并在后续任务中实际影响规划。
 
+   DSH Timeline 仅作进度摘要，插件任务状态是权威来源。`production:done` 只能在 `review_agent_assets` 返回 `passed` 且任务已进入 `packaging` 后设置；`package:done` 只能在 `package_agent_assets` 成功、任务 `phase=completed` 且返回已验证 package manifest 后设置。审核为 `needs-human` / `failed`、readiness 未通过、工具未调用或 package 不存在时，保持对应阶段为 `in_progress` 或 `blocked`，备注真实阻断原因；不得为了让进度到 100% 将未完成阶段标记 `done`。所有阶段完成前不能把 Timeline 当成交付成功证据。
+
 ## 工具使用
 
 本技能由 Host 全局提供，不要求切换 DSH 模式。标准、PTC、Cordis 和商品页设计模式使用原生 `skill` 加载；minimal 等没有 `skill` 工具的模式使用 `load_product_page_designer` 加载。
@@ -78,6 +80,7 @@ description: 在 DSH 中根据商品图、用户需求和已确认事实自主�
 9. `plan_agent_delivery`（先 `preview:true`，用户决定后再签署）
 10. `start_agent_production` → `complete_agent_production` → `review_agent_assets`
 11. `evaluate_agent_publish_readiness` → `package_agent_assets`
+12. `delete_agent_task`（仅当用户明确要求永久删除某个任务时）：只传 `taskId` 与 `expectedRevision`。工具会通过真实用户提问确认具体任务；不得伪造用户确认，也不要传任何确认字段（严格 Schema 会拒绝）。存在未决 `pending-publications` 回执或同任务操作仍在执行时删除会被拒绝；删除只清理可验证归属的任务状态与产物，保留外部原图、共享账本、预算账本和无法验证归属的文件，并在 `preserved` / `warnings` 中报告。删除后任务不可恢复，不得继续对该任务调用其他工具。只能删除用户明确要求删除的那一个任务；不得为了测试、验收或清理进度删除既有用户任务，验收必须使用新建的专用测试任务。
 
 工具不可用时，明确报告缺口，不要伪造任务、进度或成功。GUI 只是辅助；不得绕过后端 TaskStore、签名、revision、readiness、review 或 package 门禁另建状态源。
 

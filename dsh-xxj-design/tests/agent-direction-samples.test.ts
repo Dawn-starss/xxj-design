@@ -50,17 +50,14 @@ test('direction sampling healthcheck fails closed before generation or state cha
     { name: 'timeout', healthcheck: async (context) => { timeoutSignal = context?.signal; return new Promise(() => {}) }, timeout: 5, expected: /healthcheck timed out after 5 ms/ },
   ]
   for (const [index, scenario] of cases.entries()) {
-    const state = await samplingState()
+    const { initial, grouped, state } = await samplingStateChain()
     const anchor = new MemoryAgentTaskStateAnchor()
     const directory = join(fixtureDir, 'healthcheck-' + index + '-state')
     const outputDirectory = join(fixtureDir, 'healthcheck-' + index + '-output')
     const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-    const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-    const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-    const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
     await store.save(initial)
     await store.save(grouped)
-    await saveAnalysisForTest(store, analyzed)
+    await saveAnalysisForTest(store, state)
     const { provider, calls } = fakeProvider({ healthcheck: scenario.healthcheck })
     const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, healthcheckTimeoutMs: scenario.timeout ?? 1_000, now: () => now })
     await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), scenario.expected, scenario.name)
@@ -91,10 +88,15 @@ function factsFor(sources: AgentSourceImage[], productId = 'product-1'): Product
   }
 }
 
-async function samplingState(sources = [image('sample-source')], productId = 'product-1'): Promise<AgentTaskState> {
+async function samplingStateChain(sources = [image('sample-source')], productId = 'product-1'): Promise<{ initial: AgentTaskState; grouped: AgentTaskState; state: AgentTaskState }> {
   const initial = await createAgentTaskState({ sourceImages: sources, now, storageKey })
   const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [groupFor(sources, productId)] }, now, { storageKey })
-  return completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [factsFor(sources, productId)] }, now, { storageKey })
+  const state = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [factsFor(sources, productId)] }, now, { storageKey })
+  return { initial, grouped, state }
+}
+
+async function samplingState(sources = [image('sample-source')], productId = 'product-1'): Promise<AgentTaskState> {
+  return (await samplingStateChain(sources, productId)).state
 }
 
 const reviewer = async (input: AgentDirectionSampleReviewInput) => scoreAgentDirectionSample({
@@ -156,7 +158,7 @@ test('direction sampling reuses the supplied workflow object for every generatio
 })
 
 test('three real local samples bind evidence, commit atomically and cold restore', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const outputDirectory = join(fixtureDir, 'success-output')
   const { provider, calls, outputs } = fakeProvider()
   const factsBefore = stableJson(state.productAnalyses)
@@ -198,12 +200,9 @@ test('three real local samples bind evidence, commit atomically and cold restore
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'state-success')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   await store.save(selected)
   const coldStore = new FileAgentTaskStateStore({ directory, storageKey, anchor })
   const restored = await coldStore.load(state.taskId)
@@ -341,18 +340,15 @@ function aiPlan() {
   }
 }
 
-async function storedSamplingState(prefix: string) {
-  const state = await samplingState()
+async function storedSamplingState(prefix: string, sources?: AgentSourceImage[], productId = 'product-1') {
+  const { initial, grouped, state } = await samplingStateChain(sources, productId)
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, prefix + '-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
-  return { state, anchor, directory, store, analyzed }
+  await saveAnalysisForTest(store, state)
+  return { state, anchor, directory, store, analyzed: state }
 }
 
 test('AI-planned directions commit with their samples and stay bound to the sampled planning text', async (t) => {
@@ -473,16 +469,13 @@ test('provider cloud usage, non-loopback provenance and tampered evidence are re
 })
 
 test('host tool persists verified samples, hides paths and rejects extra fields or stale revisions', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'tool-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   const { provider, calls, contexts } = fakeProvider()
   const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory: join(fixtureDir, 'tool-output'), now: () => now })
   await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1', provider: 'cloud' } as never), /Unrecognized key|strict/i)
@@ -503,21 +496,18 @@ test('host tool persists verified samples, hides paths and rejects extra fields 
 })
 
 test('host tool does not commit samples when task state changes during generation', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'tool-cas-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   let changed = false
   const { provider, calls } = fakeProvider({ onGenerate: async () => {
     if (!changed) {
       changed = true
-      const failed = transitionAgentTask(analyzed, { type: 'failed', code: 'concurrent-change', message: 'state changed during sampling' }, now, { storageKey })
+      const failed = transitionAgentTask(state, { type: 'failed', code: 'concurrent-change', message: 'state changed during sampling' }, now, { storageKey })
       await store.save(failed)
     }
   } })
@@ -535,20 +525,17 @@ test('host tool does not commit samples when task state changes during generatio
 
 
 test('host tool rejects reviewers without deterministic scorer metadata', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const { provider, calls } = fakeProvider()
   const anchor = new MemoryAgentTaskStateAnchor()
   const tools = createAgentDirectionSampleTools({
     stateDirectory: join(fixtureDir, 'unscored-state'), storageKey, anchor,
     provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory: join(fixtureDir, 'unscored-output'), reviewer: (() => ({ scores: { productFidelity: 92, brandFit: 88, platformReadability: 90, composition: 86, differentiation: 84 }, issues: [] })) as unknown as typeof reviewer,
   })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   const store = new FileAgentTaskStateStore({ directory: join(fixtureDir, 'unscored-state'), storageKey, anchor })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   await assert.rejects(tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: state.revision, productId: 'product-1' }), /deterministic scorer metadata/)
   assert.equal(calls.length, 1)
   t.after(() => rmSync(join(fixtureDir, 'unscored-state'), { recursive: true, force: true }))
@@ -644,16 +631,13 @@ test('provider outputs outside the configured root are rejected without deletion
 
 test('host tool hashes product ids into one safe directory segment', async (t) => {
   const productId = '../escaped-product'
-  const state = await samplingState([image('traversal-source')], productId)
+  const { initial, grouped, state } = await samplingStateChain([image('traversal-source')], productId)
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'traversal-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   const { provider, calls } = fakeProvider()
   const outputDirectory = join(fixtureDir, 'traversal-output')
   const tools = createAgentDirectionSampleTools({ stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir, workflowPath, outputDirectory, now: () => now })
@@ -666,16 +650,13 @@ test('host tool hashes product ids into one safe directory segment', async (t) =
 })
 
 test('direction retry reconciles an uncommitted publication after cold-read recovery', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'uncommitted-recovery-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   const { provider } = fakeProvider()
   const outputDirectory = join(fixtureDir, 'uncommitted-recovery-output')
   const tools = createAgentDirectionSampleTools({
@@ -727,16 +708,13 @@ test('direction retry reconciles an uncommitted publication after cold-read reco
 })
 
 test('unknown cold-read commit status preserves published direction evidence', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'unknown-commit-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   const { provider } = fakeProvider()
   const outputDirectory = join(fixtureDir, 'unknown-commit-output')
   const tools = createAgentDirectionSampleTools({
@@ -782,16 +760,13 @@ test('unknown cold-read commit status preserves published direction evidence', a
 })
 
 test('host tool returns committed samples with a warning when staging cleanup fails', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'committed-cleanup-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   const { provider } = fakeProvider()
   const outputDirectory = join(fixtureDir, 'committed-cleanup-output')
   let injected = false
@@ -822,16 +797,13 @@ test('host tool returns committed samples with a warning when staging cleanup fa
 })
 
 test('direction publication recovery errors name the product but never the local path', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'publication-path-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   const { provider } = fakeProvider()
   const outputDirectory = join(fixtureDir, 'publication-path-output')
   const tools = createAgentDirectionSampleTools({
@@ -856,16 +828,13 @@ test('direction publication recovery errors name the product but never the local
 })
 
 test('host tool serializes concurrent direction publications for the same task and product', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'concurrent-direction-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
 
   let releaseFirst!: () => void
   const firstGate = new Promise<void>((resolveGate) => { releaseFirst = resolveGate })
@@ -918,16 +887,13 @@ test('host tool serializes concurrent direction publications for the same task a
 })
 
 test('abort keeps the publication lock until a started operation settles', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'abort-concurrent-direction-state')
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
 
   let releaseFirst!: () => void
   const firstGate = new Promise<void>((resolveGate) => { releaseFirst = resolveGate })
@@ -986,17 +952,14 @@ test('abort keeps the publication lock until a started operation settles', async
 })
 
 test('blocked sample retries use the next product round and preserve the prior publication directory', async (t) => {
-  const state = await samplingState()
+  const { initial, grouped, state } = await samplingStateChain()
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'blocked-retry-state')
   const learningStore = openLearningStore({ databasePath: join(directory, 'agent-learning.sqlite') })
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor, learningStore })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = completeAnalysisForTest(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
   await store.save(initial)
   await store.save(grouped)
-  await saveAnalysisForTest(store, analyzed)
+  await saveAnalysisForTest(store, state)
   const outputDirectory = join(fixtureDir, 'blocked-retry-output')
   const { provider } = fakeProvider({ whiteProducts: true })
   const tools = createAgentDirectionSampleTools({

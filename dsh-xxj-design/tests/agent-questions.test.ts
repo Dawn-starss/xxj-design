@@ -18,7 +18,7 @@ const sourcePng = await sharp({ create: { width: 24, height: 24, channels: 3, ba
 const secondSourcePng = await sharp({ create: { width: 24, height: 24, channels: 3, background: '#8c9bab' } }).png().toBuffer()
 after(() => rmSync(fixtureDir, { recursive: true, force: true }))
 
-async function analysisState(): Promise<AgentTaskState> {
+async function analysisStateChain(): Promise<{ initial: AgentTaskState; grouped: AgentTaskState; state: AgentTaskState }> {
   const path = join(fixtureDir, 'source-1.png')
   const secondPath = join(fixtureDir, 'source-2.png')
   writeFileSync(path, sourcePng)
@@ -28,18 +28,20 @@ async function analysisState(): Promise<AgentTaskState> {
   const group: ProductGroup = { id: 'group-1', productId: 'product-1', sourceImageIds: [source.id, secondSource.id], primaryImageId: source.id, status: 'grouped' }
   const initial = await createAgentTaskState({ sourceImages: [source, secondSource], now, storageKey })
   const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [group] }, now, { storageKey })
-  return transitionAgentTask(grouped, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [{ productId: 'product-1', sourceImages: [source, secondSource], facts: [], observedVisuals: [], uncertainties: [], forbiddenClaims: [], skuMetadata: [] }] }, now, { storageKey })
+  const state = transitionAgentTask(grouped, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [{ productId: 'product-1', sourceImages: [source, secondSource], facts: [], observedVisuals: [], uncertainties: [], forbiddenClaims: [], skuMetadata: [] }] }, now, { storageKey })
+  return { initial, grouped, state }
 }
 
-async function persist(state: AgentTaskState, directory: string, anchor: MemoryAgentTaskStateAnchor): Promise<FileAgentTaskStateStore> {
+async function analysisState(): Promise<AgentTaskState> {
+  return (await analysisStateChain()).state
+}
+
+async function persist(initial: AgentTaskState, grouped: AgentTaskState, state: AgentTaskState, directory: string, anchor: MemoryAgentTaskStateAnchor): Promise<FileAgentTaskStateStore> {
+  assert.equal(state.revision, 2)
   const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
-  const initial = await createAgentTaskState({ sourceImages: state.sourceImages, now, storageKey })
-  const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: state.groups }, now, { storageKey })
-  const analyzed = transitionAgentTask(grouped, { type: 'analysis-completed', categoryProfile: state.categoryProfile!, productAnalyses: state.productAnalyses }, now, { storageKey })
-  assert.equal(analyzed.revision, state.revision)
   await store.save(initial)
   await store.save(grouped)
-  await store.save(analyzed)
+  await store.save(state)
   return store
 }
 
@@ -49,11 +51,11 @@ const questions: BlockingQuestion[] = [
 ]
 
 test('question tools aggregate once, validate answers and preserve the SKU gate without reanalysis', async (t) => {
-  const state = await analysisState()
+  const { initial, grouped, state } = await analysisStateChain()
   assert.equal(state.phase, 'sku-confirmation')
   const anchor = new MemoryAgentTaskStateAnchor()
   const directory = join(fixtureDir, 'state')
-  const store = await persist(state, directory, anchor)
+  const store = await persist(initial, grouped, state, directory, anchor)
   const tools = createAgentQuestionTools({ stateDirectory: directory, storageKey, anchor, now: () => now })
   await assert.rejects(tools.askAgentUserOnce.execute({ taskId: state.taskId, expectedRevision: state.revision, questions, resumePhase: 'analysis' } as never), /Unrecognized key|strict/i)
   await assert.rejects(tools.askAgentUserOnce.execute({ taskId: state.taskId, expectedRevision: state.revision - 1, questions }), /revision conflict/)

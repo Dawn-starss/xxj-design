@@ -14,6 +14,7 @@ import {
 import {
   createAgentTaskStateFromVerifiedSourceImages,
   getNextAgentTaskAction,
+  restoreAgentTaskState,
   type AgentTaskState,
   type VerifiedAgentSourceImages,
 } from '../src/agent/interaction.ts'
@@ -105,6 +106,29 @@ test('create from images and semantic grouping produce a complete deterministic 
   })
   const groupedAgain = groupAgentProducts(reordered, partitions().reverse(), '2026-12-02T09:01:00.000Z')
   assert.deepEqual(groupedAgain.groups, grouped.groups)
+})
+
+test('creating from the same images twice yields fresh signed task instances', async () => {
+  const first = await image('instance-a', 5, 7)
+  const input = {
+    images: [{ id: 'image-a', path: first.path }],
+    now,
+    storageKey,
+  }
+  const one = await createAgentTaskFromImages(input)
+  const two = await createAgentTaskFromImages(input)
+  assert.match(one.taskId, /^agent_task_[a-f0-9]{24}$/)
+  assert.match(two.taskId, /^agent_task_[a-f0-9]{24}$/)
+  assert.notEqual(one.taskId, two.taskId)
+  assert.deepEqual(one.sourceImages, two.sourceImages)
+  assert.equal(one.sourceImages[0]?.hash, first.hash)
+  assert.ok(one.stateSignature)
+  assert.ok(two.stateSignature)
+
+  const restored = await restoreAgentTaskState(JSON.parse(JSON.stringify(one)), { storageKey, minimumRevision: 0 })
+  assert.equal(restored.taskId, one.taskId)
+  assert.equal(restored.sourceImages[0]?.hash, first.hash)
+  assert.equal(restored.revision, 0)
 })
 
 test('grouping rejects unknown, duplicated, omitted and invalid primary image references', async () => {

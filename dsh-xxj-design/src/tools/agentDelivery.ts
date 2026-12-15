@@ -46,6 +46,8 @@ export interface AgentDeliveryMutationInput {
   readonly seed?: number | undefined
   /** Raw AI copy plans injected by the host session-model adapter, keyed by productId. */
   readonly copyPlans?: Readonly<Record<string, unknown>> | undefined
+  /** Per-product adapter failures retained when model copy planning could not return a plan. */
+  readonly copyPlanFallbackReasons?: Readonly<Record<string, string>> | undefined
   /** Raw AI module outlines injected by the host session-model adapter, keyed by productId. */
   readonly modulePlans?: Readonly<Record<string, unknown>> | undefined
   /** Build the plan without signing it and list what a person still has to decide. */
@@ -125,6 +127,8 @@ const inputSchema = planAgentDeliveryInputSchema.extend({
   seed: z.number().int().nonnegative().optional(),
   /** Raw AI copy plans keyed by productId; validated by planSalesCopy before delivery is built. */
   copyPlans: z.record(z.string(), z.unknown()).optional(),
+  /** Model adapter failures to preserve in the signed fallback provenance. */
+  copyPlanFallbackReasons: z.record(z.string(), z.string().min(1)).optional(),
   /** Raw AI module outlines keyed by productId; validated by planModuleOutline before delivery is built. */
   modulePlans: z.record(z.string(), z.unknown()).optional(),
   preview: z.boolean().optional(),
@@ -188,7 +192,10 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
       const platform = parsed.platform ? resolvePlatformProfile(parsed.platform) : undefined
       const productIds = new Set(parsed.products.map((product) => product.productId))
       const unknownCopyPlanKeys = Object.keys(parsed.copyPlans ?? {}).filter((productId) => !productIds.has(productId))
-      if (unknownCopyPlanKeys.length > 0) throw new Error('AI copy plans reference unknown products: ' + unknownCopyPlanKeys.join(', '))
+      const unknownCopyFallbackKeys = Object.keys(parsed.copyPlanFallbackReasons ?? {}).filter((productId) => !productIds.has(productId))
+      if (unknownCopyPlanKeys.length > 0 || unknownCopyFallbackKeys.length > 0) {
+        throw new Error('AI copy plans reference unknown products: ' + [...unknownCopyPlanKeys, ...unknownCopyFallbackKeys].join(', '))
+      }
       const unknownModulePlanKeys = Object.keys(parsed.modulePlans ?? {}).filter((productId) => !productIds.has(productId))
       if (unknownModulePlanKeys.length > 0) throw new Error('AI module plans reference unknown products: ' + unknownModulePlanKeys.join(', '))
       const copyPlans: Record<string, SalesCopyPlan> = {}
@@ -205,11 +212,9 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
           facts: mergedFacts,
           profile: state.categoryProfile!,
           ...(rawPlan === undefined ? {} : { plan: rawPlan }),
+          ...(parsed.copyPlanFallbackReasons?.[productInput.productId] === undefined ? {} : { fallbackReason: parsed.copyPlanFallbackReasons[productInput.productId] }),
         })
-        copyPlans[productInput.productId] = {
-          titleCandidates: plannedCopy.titleCandidates,
-          sellingPointCandidates: plannedCopy.sellingPointCandidates,
-        }
+        copyPlans[productInput.productId] = plannedCopy
         copySources[productInput.productId] = {
           source: plannedCopy.source,
           ...(plannedCopy.fallbackReason ? { fallbackReason: plannedCopy.fallbackReason } : {}),

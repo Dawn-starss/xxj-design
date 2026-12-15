@@ -1,7 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, realpath, rename, rm, rmdir } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { setTimeout as delay } from 'node:timers/promises'
 
 import { inspectImageBytes } from 'dsh-xxj-design'
 
@@ -21,6 +23,17 @@ const FORMATS = new Map([
 ])
 const REFERENCE_KEYS = ['attachmentId', 'sha256', 'mediaType', 'bytes', 'width', 'height']
 const PROVENANCE_KEYS = ['id', 'attachmentId', 'sourceHash', 'mediaType', 'bytes', 'width', 'height']
+const STAGING_IMPORT_PREFIX = 'native-'
+const CLEANUP_LEFTOVER_PREFIX = '.native-cleanup-'
+const PROVENANCE_WRITE_TIMEOUT_MS = 10_000
+const PROVENANCE_WRITE_POLL_MS = 20
+const PROVENANCE_LOCK_DB = '.native-provenance-locks.sqlite'
+// saveNativeImageProvenance is an idempotent read-modify-write over one task
+// namespace. Same-process attempts are serialized by a queue, and cross-process
+// attempts hold a SQLite IMMEDIATE transaction (with a bounded wait) for the
+// whole read-modify-write so retries either reuse the first proof or write
+// disjoint partial proofs without racing.
+const provenanceQueues = new Map()
 
 export class NativeAttachmentIntakeError extends Error {
   constructor(code, message, options = {}) {
@@ -53,6 +66,239 @@ function assertText(value, label, maxLength = 512) {
     fail('INVALID_INPUT', label + ' must be a nonempty, bounded string without control characters')
   }
   return value
+}
+function validateSessionId(sessionId) {
+  assertText(sessionId, 'Native session id', 128)
+  if (sessionId === '.' || sessionId === '..') fail('INVALID_INPUT', 'Native session id is invalid')
+  return sessionId
+}
+function validateTaskId(taskId) {
+  assertText(taskId, 'Task id', 256)
+  if (!TASK_PATTERN.test(taskId)) fail('INVALID_INPUT', 'Task id is invalid')
+  return taskId
+}
+function validateImportId(importId) {
+  assertText(importId, 'Native import id', 512)
+  if (!TASK_PATTERN.test(importId)) fail('INVALID_INPUT', 'Native import id is invalid')
+  return importId
+}
+async function withProvenanceQueue(key, work) {
+  const previous = provenanceQueues.get(key) ?? Promise.resolve()
+  const next = previous.catch(() => undefined).then(work)
+  provenanceQueues.set(key, next)
+  try {
+    return await next
+  } finally {
+    if (provenanceQueues.get(key) === next) provenanceQueues.delete(key)
+  }
+}
+function provenanceQueueKey(stateRoot) {
+  return process.platform === 'win32' ? stateRoot.toLowerCase() : stateRoot
+}
+function attachCleanupError(primary, cleanup) {
+  if (primary === null || (typeof primary !== 'object' && typeof primary !== 'function') || cleanup === undefined) return
+  if (primary.cleanupError === undefined) primary.cleanupError = cleanup
+  else if (Array.isArray(primary.cleanupError)) primary.cleanupError.push(cleanup)
+  else primary.cleanupError = [primary.cleanupError, cleanup]
+}
+function attachDiagnostics(target, diagnostics) {
+  if (!diagnostics || diagnostics.length === 0) return
+  if (target === null || (typeof target !== 'object' && typeof target !== 'function')) return
+  try {
+    if (target.diagnostics === undefined) target.diagnostics = diagnostics
+    else if (Array.isArray(target.diagnostics)) target.diagnostics.push(...diagnostics)
+  } catch { /* Preserve the original error when it is not extensible. */ }
+}
+async function scanCleanupLeftovers(stateRoot) {
+  const diagnostics = []
+  const locations = [
+    ['session-source', 'native-source-directory-quarantine'],
+    ['session-source-provenance', 'native-provenance-quarantine'],
+  ]
+  for (const [directoryName, kind] of locations) {
+    const directory = join(stateRoot, directoryName)
+    let directoryStat
+    try { directoryStat = await lstat(directory) }
+    catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue
+      diagnostics.push({
+        code: 'CLEANUP_LEFTOVER_SCAN_FAILED',
+        kind,
+        directory,
+        message: 'Could not inspect directory for preserved cleanup leftovers: ' + (error instanceof Error ? error.message : String(error)),
+      })
+      continue
+    }
+    if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) {
+      diagnostics.push({
+        code: 'CLEANUP_LEFTOVER_SCAN_FAILED',
+        kind,
+        directory,
+        message: 'Preserved cleanup directory is not a real directory: ' + directory,
+      })
+      continue
+    }
+    let entries
+    try { entries = await readdir(directory) }
+    catch (error) {
+      if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') continue
+      diagnostics.push({
+        code: 'CLEANUP_LEFTOVER_SCAN_FAILED',
+        kind,
+        directory,
+        message: 'Could not inspect directory for preserved cleanup leftovers: ' + (error instanceof Error ? error.message : String(error)),
+      })
+      continue
+    }
+    for (const entry of entries.slice().sort()) {
+      if (!entry.startsWith(CLEANUP_LEFTOVER_PREFIX)) continue
+      const path = join(directory, entry)
+      let entryType
+      try {
+        const stat = await lstat(path)
+        entryType = stat.isSymbolicLink() ? 'symlink' : stat.isDirectory() ? 'directory' : stat.isFile() ? 'file' : 'other'
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue
+        diagnostics.push({
+          code: 'CLEANUP_LEFTOVER_SCAN_FAILED',
+          kind,
+          path,
+          message: 'Could not inspect preserved cleanup leftover: ' + (error instanceof Error ? error.message : String(error)),
+        })
+        continue
+      }
+      diagnostics.push({
+        code: 'CLEANUP_LEFTOVER_PRESERVED',
+        kind,
+        path,
+        entryType,
+        message: 'Preserved cleanup leftover without persisted identity from a previous process: ' + path,
+      })
+    }
+  }
+  return diagnostics
+}
+function isSqliteBusy(error) {
+  const code = error && typeof error === 'object' ? (error.errcode ?? error.code) : undefined
+  return code === 5 || code === 6 || /database is locked|SQLITE_BUSY/i.test(String(error?.message ?? ''))
+}
+async function inspectProvenanceDatabaseFiles(rootIdentity, databasePath, databaseIdentity) {
+  let checkedRoot
+  try { checkedRoot = await inspectDirectory(rootIdentity.path, 'State') }
+  catch (error) { fail('CONFLICT', 'Native provenance state root changed while in use', 409, error) }
+  if (checkedRoot.path !== rootIdentity.path || checkedRoot.stat.dev !== rootIdentity.dev || checkedRoot.stat.ino !== rootIdentity.ino) {
+    fail('CONFLICT', 'Native provenance state root changed while in use', 409)
+  }
+  let mainIdentity
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const candidate = databasePath + suffix
+    let info
+    try { info = await lstat(candidate) }
+    catch (error) { if (error?.code === 'ENOENT') continue; throw error }
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1) {
+      fail('PATH_REFUSED', 'Native provenance lock database must be a regular single-link file', 403)
+    }
+    if (!inside(rootIdentity.path, resolve(candidate))) {
+      fail('PATH_REFUSED', 'Native provenance lock database is outside the state directory', 403)
+    }
+    if (!suffix) {
+      const canonical = await realpath(candidate)
+      if (!inside(rootIdentity.path, canonical)) {
+        fail('PATH_REFUSED', 'Native provenance lock database escaped the state directory', 403)
+      }
+      mainIdentity = { path: canonical, dev: info.dev, ino: info.ino }
+    }
+  }
+  if (databaseIdentity !== undefined) {
+    if (mainIdentity === undefined || mainIdentity.path !== databaseIdentity.path
+      || mainIdentity.dev !== databaseIdentity.dev || mainIdentity.ino !== databaseIdentity.ino) {
+      fail('CONFLICT', 'Native provenance lock database changed while in use', 409)
+    }
+    return databaseIdentity
+  }
+  return mainIdentity
+}
+
+async function withProvenanceTransaction(stateRoot, taskId, signal, work) {
+  checkAbort(signal)
+  let checkedRoot
+  try { checkedRoot = await inspectDirectory(stateRoot, 'State') }
+  catch (error) { fail('CONFLICT', 'Native provenance state root changed while in use', 409, error) }
+  const rootIdentity = { path: checkedRoot.path, dev: checkedRoot.stat.dev, ino: checkedRoot.stat.ino }
+  const databasePath = join(rootIdentity.path, PROVENANCE_LOCK_DB)
+  let databaseIdentity = await inspectProvenanceDatabaseFiles(rootIdentity, databasePath, undefined)
+  if (databaseIdentity === undefined) {
+    let handle
+    try {
+      handle = await open(databasePath, constants.O_RDWR | constants.O_CREAT | (constants.O_NOFOLLOW || 0), 0o600)
+      const info = await handle.stat()
+      if (!info.isFile() || info.nlink !== 1) {
+        fail('PATH_REFUSED', 'Native provenance lock database must be a regular single-link file', 403)
+      }
+    } finally { await handle?.close() }
+    databaseIdentity = await inspectProvenanceDatabaseFiles(rootIdentity, databasePath, undefined)
+  }
+  if (databaseIdentity === undefined) fail('CONFLICT', 'Native provenance lock database identity is unavailable', 409)
+  const database = new DatabaseSync(databasePath, { timeout: 0 })
+  let transactionStarted = false
+  let failure
+  try {
+    databaseIdentity = await inspectProvenanceDatabaseFiles(rootIdentity, databasePath, databaseIdentity)
+    database.exec('PRAGMA busy_timeout = 0')
+    database.exec('PRAGMA synchronous = FULL')
+    const deadline = Date.now() + PROVENANCE_WRITE_TIMEOUT_MS
+    while (true) {
+      checkAbort(signal)
+      try {
+        database.exec('BEGIN IMMEDIATE')
+        transactionStarted = true
+        break
+      } catch (error) {
+        if (!isSqliteBusy(error)) throw error
+        if (Date.now() >= deadline) {
+          fail('CONFLICT', 'Timed out waiting for the native task provenance write transaction', 409, error)
+        }
+        await delay(PROVENANCE_WRITE_POLL_MS)
+      }
+    }
+    databaseIdentity = await inspectProvenanceDatabaseFiles(rootIdentity, databasePath, databaseIdentity)
+    checkAbort(signal)
+    database.exec(`CREATE TABLE IF NOT EXISTS native_provenance_leases (
+      task_id TEXT PRIMARY KEY,
+      schema_version INTEGER NOT NULL,
+      fence INTEGER NOT NULL,
+      updated_at TEXT NOT NULL
+    )`)
+    database.prepare(`INSERT INTO native_provenance_leases (task_id, schema_version, fence, updated_at)
+      VALUES (?, 1, 1, ?)
+      ON CONFLICT(task_id) DO UPDATE SET
+        fence = native_provenance_leases.fence + 1,
+        updated_at = excluded.updated_at`).run(taskId, new Date().toISOString())
+    const lease = database.prepare('SELECT schema_version, fence FROM native_provenance_leases WHERE task_id = ?').get(taskId)
+    if (!lease || lease.schema_version !== 1 || !Number.isSafeInteger(lease.fence)) {
+      throw new Error('Native provenance lease record is invalid')
+    }
+    databaseIdentity = await inspectProvenanceDatabaseFiles(rootIdentity, databasePath, databaseIdentity)
+    const result = await work()
+    databaseIdentity = await inspectProvenanceDatabaseFiles(rootIdentity, databasePath, databaseIdentity)
+    checkAbort(signal)
+    database.exec('COMMIT')
+    transactionStarted = false
+    await inspectProvenanceDatabaseFiles(rootIdentity, databasePath, databaseIdentity)
+    return result
+  } catch (error) {
+    failure = error
+    if (transactionStarted) {
+      try { database.exec('ROLLBACK') } catch (rollbackError) { attachCleanupError(error, rollbackError) }
+    }
+    throw error
+  } finally {
+    try { database.close() }
+    catch (closeError) {
+      if (failure !== undefined) attachCleanupError(failure, closeError)
+      else throw closeError
+    }
+  }
 }
 
 export function validateNativeImageReference(ref) {
@@ -87,12 +333,11 @@ export function validateNativeImageProvenance(value) {
   if (!isRecord(value)) fail('INVALID_INPUT', 'Native image provenance must be an object')
   if (Object.keys(value).sort().join(',') !== 'importId,references,sessionId,version') fail('INVALID_INPUT', 'Native image provenance has an invalid shape')
   if (value.version !== NATIVE_ATTACHMENT_PROVENANCE_VERSION) fail('INVALID_INPUT', 'Unsupported native image provenance version')
-  assertText(value.importId, 'Native import id', 512)
-  if (!TASK_PATTERN.test(value.importId)) fail('INVALID_INPUT', 'Native import id is invalid')
-  assertText(value.sessionId, 'Native session id', 128)
-  if (value.sessionId === '.' || value.sessionId === '..') fail('INVALID_INPUT', 'Native session id is invalid')
+  validateImportId(value.importId)
+  validateSessionId(value.sessionId)
   if (!Array.isArray(value.references) || value.references.length > NATIVE_ATTACHMENT_MAX_IMAGES) fail('INVALID_INPUT', 'Native image provenance references are invalid')
   const ids = new Set()
+  const metadataByHash = new Map()
   let total = 0
   const references = value.references.map((entry) => {
     if (!isRecord(entry) || Object.keys(entry).sort().join(',') !== PROVENANCE_KEYS.slice().sort().join(',')) {
@@ -110,9 +355,15 @@ export function validateNativeImageProvenance(value) {
     if (entry.attachmentId !== 'sha256:' + entry.sourceHash) fail('INVALID_INPUT', 'Native image provenance hashes are inconsistent')
     if (ids.has(entry.id)) fail('INVALID_INPUT', 'Native image provenance contains duplicate image ids')
     ids.add(entry.id)
+    const normalized = { id: entry.id, attachmentId: ref.attachmentId, sourceHash: ref.sha256, mediaType: ref.mediaType, bytes: ref.bytes, width: ref.width, height: ref.height }
+    const previousMetadata = metadataByHash.get(normalized.sourceHash)
+    if (previousMetadata && !sameReferenceMetadata(previousMetadata, normalized)) {
+      fail('CONFLICT', 'Native image provenance hash maps to conflicting image metadata', 409)
+    }
+    metadataByHash.set(normalized.sourceHash, normalized)
     total += ref.bytes
     if (total > NATIVE_ATTACHMENT_MAX_TOTAL_BYTES) fail('LIMIT_EXCEEDED', 'Native image provenance exceeds the 32 MiB total limit', 413)
-    return { id: entry.id, attachmentId: ref.attachmentId, sourceHash: ref.sha256, mediaType: ref.mediaType, bytes: ref.bytes, width: ref.width, height: ref.height }
+    return normalized
   })
   return { version: NATIVE_ATTACHMENT_PROVENANCE_VERSION, importId: value.importId, sessionId: value.sessionId, references }
 }
@@ -297,6 +548,201 @@ async function ensurePrivateDirectory(parent, name) {
   return checked.path
 }
 
+function cleanupQuarantinePath(path) {
+  return join(dirname(path), '.native-cleanup-' + createHash('sha256').update(resolve(path)).digest('hex').slice(0, 32))
+}
+
+function annotateQuarantineError(error, quarantine, restored, label) {
+  const target = error instanceof Error ? error : new Error(String(error))
+  try {
+    target.quarantinePath = quarantine
+    target.quarantineRestored = restored
+    if (!restored && !String(target.message).includes(quarantine)) {
+      target.message = String(target.message) + '; ' + label + ' preserved at quarantine path: ' + quarantine
+    }
+  } catch { /* Preserve the original error object when it is not extensible. */ }
+  return target
+}
+
+function quarantineFailure(code, message, status, quarantine, restored, label) {
+  return annotateQuarantineError(new NativeAttachmentIntakeError(code, message, { status }), quarantine, restored, label)
+}
+
+async function restoreQuarantineIfPossible(quarantine, originalPath) {
+  try {
+    const missing = await lstat(originalPath).then(() => false, (error) => error?.code === 'ENOENT')
+    if (!missing) return false
+    await rename(quarantine, originalPath)
+    return true
+  } catch { return false }
+}
+
+async function inspectQuarantinedFile(quarantine, expected, label) {
+  let stat
+  try { stat = await lstat(quarantine) }
+  catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw annotateQuarantineError(error, quarantine, false, label)
+  }
+  if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1
+    || stat.dev !== expected.dev || stat.ino !== expected.ino) {
+    throw quarantineFailure('CONFLICT', label + ' quarantine does not match the expected file identity; preserved', 409, quarantine, false, label)
+  }
+  const canonical = await realpath(quarantine).catch((error) => {
+    if (error?.code === 'ENOENT') return undefined
+    throw error
+  })
+  if (canonical === undefined) return undefined
+  if (canonical !== resolve(quarantine)) {
+    throw quarantineFailure('PATH_REFUSED', label + ' quarantine failed canonical path validation; preserved', 403, quarantine, false, label)
+  }
+  return stat
+}
+
+async function removeQuarantinedFile(quarantine, originalPath, expected, label) {
+  let checked
+  try {
+    checked = await lstat(quarantine)
+    if (checked.isSymbolicLink() || !checked.isFile() || checked.nlink !== 1
+      || checked.dev !== expected.dev || checked.ino !== expected.ino) {
+      throw quarantineFailure('CONFLICT', label + ' quarantine changed before removal; preserved', 409, quarantine, false, label)
+    }
+    const canonical = await realpath(quarantine)
+    if (canonical !== resolve(quarantine)) {
+      throw quarantineFailure('PATH_REFUSED', label + ' quarantine failed canonical path validation before removal; preserved', 403, quarantine, false, label)
+    }
+    await rm(quarantine, { force: true })
+  } catch (error) {
+    if (error?.code === 'ENOENT') return
+    if (error instanceof NativeAttachmentIntakeError && error.quarantinePath !== undefined) throw error
+    const restored = await restoreQuarantineIfPossible(quarantine, originalPath)
+    throw annotateQuarantineError(error, quarantine, restored, label)
+  }
+}
+
+async function removeVerifiedFileByQuarantine(path, expected, label) {
+  if (!expected) fail('CONFLICT', label + ' identity is unavailable; preserved', 409)
+  const quarantine = cleanupQuarantinePath(path)
+  const leftover = await inspectQuarantinedFile(quarantine, expected, label)
+  if (leftover !== undefined) {
+    await removeQuarantinedFile(quarantine, path, expected, label)
+  }
+  let stat
+  try { stat = await lstat(path) }
+  catch (error) { if (error?.code === 'ENOENT') return; throw error }
+  assertRegular(stat, label)
+  if (stat.dev !== expected.dev || stat.ino !== expected.ino) {
+    fail('CONFLICT', label + ' changed during cleanup; preserved', 409)
+  }
+  const canonical = await realpath(path)
+  if (canonical !== resolve(path)) fail('PATH_REFUSED', label + ' failed canonical path validation during cleanup; preserved', 403)
+  try { await rename(path, quarantine) }
+  catch (error) { if (error?.code === 'ENOENT') return; throw error }
+  let moved
+  try {
+    moved = await inspectQuarantinedFile(quarantine, expected, label)
+  } catch (error) {
+    const restored = await restoreQuarantineIfPossible(quarantine, path)
+    if (error && typeof error === 'object') {
+      error.quarantineRestored = restored
+      if (restored && error.quarantinePath !== undefined) {
+        try { error.message = String(error.message).replace('; ' + label + ' preserved at quarantine path: ' + quarantine, '') } catch {}
+      }
+    }
+    throw error
+  }
+  if (moved === undefined) {
+    const restored = await restoreQuarantineIfPossible(quarantine, path)
+    throw quarantineFailure('CONFLICT', label + ' disappeared during cleanup; preserved', 409, quarantine, restored, label)
+  }
+  await removeQuarantinedFile(quarantine, path, expected, label)
+}
+
+async function inspectQuarantinedDirectory(quarantine, expected, label) {
+  let stat
+  try { stat = await lstat(quarantine) }
+  catch (error) {
+    if (error?.code === 'ENOENT') return undefined
+    throw annotateQuarantineError(error, quarantine, false, label)
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()
+    || stat.dev !== expected.stat.dev || stat.ino !== expected.stat.ino) {
+    throw quarantineFailure('CONFLICT', label + ' quarantine does not match the expected directory identity; preserved', 409, quarantine, false, label)
+  }
+  const canonical = await realpath(quarantine).catch((error) => {
+    if (error?.code === 'ENOENT') return undefined
+    throw error
+  })
+  if (canonical === undefined) return undefined
+  if (canonical !== resolve(quarantine)) {
+    throw quarantineFailure('PATH_REFUSED', label + ' quarantine failed canonical path validation; preserved', 403, quarantine, false, label)
+  }
+  return stat
+}
+
+async function removeQuarantinedDirectory(quarantine, originalPath, expected, label) {
+  try {
+    const checked = await lstat(quarantine)
+    if (checked.isSymbolicLink() || !checked.isDirectory()
+      || checked.dev !== expected.stat.dev || checked.ino !== expected.stat.ino) {
+      throw quarantineFailure('CONFLICT', label + ' quarantine changed before removal; preserved', 409, quarantine, false, label)
+    }
+    const canonical = await realpath(quarantine)
+    if (canonical !== resolve(quarantine)) {
+      throw quarantineFailure('PATH_REFUSED', label + ' quarantine failed canonical path validation before removal; preserved', 403, quarantine, false, label)
+    }
+    await rm(quarantine, { recursive: true, force: true })
+  } catch (error) {
+    if (error?.code === 'ENOENT') return
+    if (error instanceof NativeAttachmentIntakeError && error.quarantinePath !== undefined) throw error
+    const restored = await restoreQuarantineIfPossible(quarantine, originalPath)
+    throw annotateQuarantineError(error, quarantine, restored, label)
+  }
+}
+
+async function removeVerifiedDirectoryByQuarantine(path, expected, label) {
+  const quarantine = cleanupQuarantinePath(path)
+  const leftover = await inspectQuarantinedDirectory(quarantine, expected, label)
+  if (leftover !== undefined) {
+    await removeQuarantinedDirectory(quarantine, path, expected, label)
+  }
+  let stat
+  try { stat = await lstat(path) }
+  catch (error) { if (error?.code === 'ENOENT') return; throw error }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    fail('CONFLICT', label + ' changed during cleanup; preserved', 409)
+  }
+  if (stat.dev !== expected.stat.dev || stat.ino !== expected.stat.ino) {
+    fail('CONFLICT', label + ' changed during cleanup; preserved', 409)
+  }
+  let canonical
+  try { canonical = await realpath(path) }
+  catch (error) { if (error?.code === 'ENOENT') return; throw error }
+  if (canonical !== resolve(path) || canonical !== expected.path) {
+    fail('CONFLICT', label + ' changed during cleanup; preserved', 409)
+  }
+  try { await rename(path, quarantine) }
+  catch (error) { if (error?.code === 'ENOENT') return; throw error }
+  let moved
+  try {
+    moved = await inspectQuarantinedDirectory(quarantine, expected, label)
+  } catch (error) {
+    const restored = await restoreQuarantineIfPossible(quarantine, path)
+    if (error && typeof error === 'object') {
+      error.quarantineRestored = restored
+      if (restored && error.quarantinePath !== undefined) {
+        try { error.message = String(error.message).replace('; ' + label + ' preserved at quarantine path: ' + quarantine, '') } catch {}
+      }
+    }
+    throw error
+  }
+  if (moved === undefined) {
+    const restored = await restoreQuarantineIfPossible(quarantine, path)
+    throw quarantineFailure('CONFLICT', label + ' disappeared during cleanup; preserved', 409, quarantine, restored, label)
+  }
+  await removeQuarantinedDirectory(quarantine, path, expected, label)
+}
+
 async function writePrivateCopy(directory, verified, index) {
   const path = join(directory, String(index + 1).padStart(2, '0') + '-' + verified.ref.sha256 + '.' + FORMATS.get(verified.mediaType).extension)
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0)
@@ -304,14 +750,19 @@ async function writePrivateCopy(directory, verified, index) {
   let opened
   let failure
   try {
-    await handle.writeFile(verified.data)
     opened = await handle.stat()
     assertRegular(opened, 'Private native image')
-    if (opened.size !== verified.data.length) fail('CONFLICT', 'Private native image was not written completely', 409)
+    await handle.writeFile(verified.data)
+    const written = await handle.stat()
+    assertRegular(written, 'Private native image')
+    if (written.dev !== opened.dev || written.ino !== opened.ino) fail('CONFLICT', 'Private native image changed while it was being written', 409)
+    if (written.size !== verified.data.length) fail('CONFLICT', 'Private native image was not written completely', 409)
+    opened = written
   } catch (error) { failure = error }
-  try { await handle.close() } catch (error) { if (failure === undefined) failure = error; else failure.cleanupError = error }
+  try { await handle.close() } catch (error) { if (failure === undefined) failure = error; else attachCleanupError(failure, error) }
   if (failure !== undefined) {
-    await removePrivateCopy(path, opened)
+    try { await removeVerifiedFileByQuarantine(path, opened, 'Private native image during cleanup') }
+    catch (cleanupError) { attachCleanupError(failure, cleanupError) }
     throw failure
   }
   const checked = await lstat(path)
@@ -332,76 +783,96 @@ async function writePrivateCopy(directory, verified, index) {
   return { path: canonical, stat: afterRead }
 }
 
-async function removePrivateCopy(path, expected) {
-  let stat
-  try { stat = await lstat(path) }
-  catch (error) { if (error?.code !== 'ENOENT') throw error; return }
-  assertRegular(stat, 'Private native image during cleanup')
-  if (expected && (stat.dev !== expected.dev || stat.ino !== expected.ino)) return
-  await rm(path, { force: true })
-}
-
 async function writeProvenance(stateRoot, provenance) {
   const directory = await ensurePrivateDirectory(stateRoot, 'session-source-provenance')
   const path = join(directory, provenance.importId + '.json')
   const temporary = join(directory, '.' + provenance.importId + '.' + randomUUID() + '.tmp')
   const payload = JSON.stringify(provenance, null, 2) + '\n'
+  let written
   try {
     const handle = await open(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW || 0), 0o600)
     try {
       await handle.writeFile(payload, 'utf8')
       await handle.sync()
+      written = await handle.stat()
     } finally { await handle.close() }
     await rename(temporary, path)
-    await validateProvenanceFile(path)
-    return path
+    try {
+      await validateProvenanceFile(path)
+      return path
+    } catch (error) {
+      // A failed post-rename validation must not leave a poisoned file that
+      // permanently blocks retries for this task namespace.
+      try {
+        const current = await lstat(path)
+        if (current.isFile() && !current.isSymbolicLink() && current.nlink === 1
+          && written !== undefined && current.dev === written.dev && current.ino === written.ino) {
+          await rm(path, { force: true })
+        }
+      } catch { /* Preserve the original validation failure. */ }
+      throw error
+    }
   } catch (error) {
     await rm(temporary, { force: true }).catch(() => {})
     throw error
   }
 }
 
+async function saveStagingProvenance(stateRoot, stagingId, sessionId, references, signal) {
+  checkAbort(signal)
+  const provenance = validateNativeImageProvenance({
+    version: NATIVE_ATTACHMENT_PROVENANCE_VERSION,
+    importId: STAGING_IMPORT_PREFIX + stagingId,
+    sessionId,
+    references,
+  })
+  const path = await writeProvenance(stateRoot, provenance)
+  return path
+}
+
 export async function saveNativeImageProvenance({ stateDirectory, taskId, sessionId, references, signal } = {}) {
   checkAbort(signal)
   assertText(stateDirectory, 'State directory', 4096)
   if (!isAbsolute(stateDirectory)) fail('PATH_REFUSED', 'State directory must be absolute', 403)
-  assertText(taskId, 'Task id', 256)
-  if (!TASK_PATTERN.test(taskId)) fail('INVALID_INPUT', 'Task id is invalid')
-  assertText(sessionId, 'Native session id', 128)
-  if (sessionId === '.' || sessionId === '..') fail('INVALID_INPUT', 'Native session id is invalid')
+  validateTaskId(taskId)
+  validateSessionId(sessionId)
   const provenance = validateNativeImageProvenance({
     version: NATIVE_ATTACHMENT_PROVENANCE_VERSION,
     importId: taskId + '-' + randomUUID(),
     sessionId,
     references,
   })
-  await mkdir(resolve(stateDirectory), { recursive: true, mode: 0o700 })
-  const stateRoot = (await inspectDirectory(resolve(stateDirectory), 'State')).path
-  const existing = await taskProvenanceEntries(stateRoot, taskId, signal)
-  const requestedById = new Map(provenance.references.map((reference) => [reference.id, reference]))
-  for (const record of existing) {
-    if (record.provenance.sessionId !== sessionId) fail('CONFLICT', 'Native task provenance belongs to a different session', 409)
-    for (const previous of record.provenance.references) {
-      const requested = requestedById.get(previous.id)
-      if (requested && !sameReference(previous, requested)) fail('CONFLICT', 'Native task provenance id maps to different source evidence', 409)
-      for (const candidate of provenance.references) {
-        if (candidate.sourceHash === previous.sourceHash && !sameReferenceMetadata(previous, candidate)) {
-          fail('CONFLICT', 'Native task provenance hash maps to different image metadata', 409)
+  const target = resolve(stateDirectory)
+  await mkdir(target, { recursive: true, mode: 0o700 })
+  const stateRoot = (await inspectDirectory(target, 'State')).path
+  const queueKey = provenanceQueueKey(stateRoot)
+  return withProvenanceQueue(queueKey, () => withProvenanceTransaction(stateRoot, taskId, signal, async () => {
+    const existing = await taskProvenanceEntries(stateRoot, taskId, signal)
+    const requestedById = new Map(provenance.references.map((reference) => [reference.id, reference]))
+    for (const record of existing) {
+      if (record.provenance.sessionId !== sessionId) fail('CONFLICT', 'Native task provenance belongs to a different session', 409)
+      for (const previous of record.provenance.references) {
+        const requested = requestedById.get(previous.id)
+        if (requested && !sameReference(previous, requested)) fail('CONFLICT', 'Native task provenance id maps to different source evidence', 409)
+        for (const candidate of provenance.references) {
+          if (candidate.sourceHash === previous.sourceHash && !sameReferenceMetadata(previous, candidate)) {
+            fail('CONFLICT', 'Native task provenance hash maps to different image metadata', 409)
+          }
         }
       }
     }
-  }
-  const exact = existing.find(({ provenance: previous }) => previous.sessionId === sessionId
-    && sameReferenceSet(previous.references, provenance.references))
-  if (exact) return exact.path
-  if (provenance.references.length > 0) {
-    const provenById = new Map(existing.flatMap(({ provenance: previous }) => previous.references.map((reference) => [reference.id, reference])))
-    if (provenance.references.every((reference) => {
-      const previous = provenById.get(reference.id)
-      return previous !== undefined && sameReference(previous, reference)
-    })) return existing[0].path
-  }
-  return writeProvenance(stateRoot, provenance)
+    const exact = existing.find(({ provenance: previous }) => previous.sessionId === sessionId
+      && sameReferenceSet(previous.references, provenance.references))
+    if (exact) return exact.path
+    if (provenance.references.length > 0) {
+      const provenById = new Map(existing.flatMap(({ provenance: previous }) => previous.references.map((reference) => [reference.id, reference])))
+      if (provenance.references.every((reference) => {
+        const previous = provenById.get(reference.id)
+        return previous !== undefined && sameReference(previous, reference)
+      })) return existing[0].path
+    }
+    return writeProvenance(stateRoot, provenance)
+  }))
 }
 
 function sameReferenceMetadata(left, right) {
@@ -423,6 +894,97 @@ function sameReferenceSet(left, right) {
   return right.every((reference) => {
     const previous = byId.get(reference.id)
     return previous !== undefined && sameReference(previous, reference)
+  })
+}
+
+function canonicalProvenanceReferences(sessionId, references) {
+  return validateNativeImageProvenance({
+    version: NATIVE_ATTACHMENT_PROVENANCE_VERSION,
+    importId: 'verify',
+    sessionId,
+    references,
+  }).references
+}
+
+/**
+ * Verifies that every requested reference is durably readable for the task and
+ * still bound to the same session. Hosts call this after save/repair and before
+ * reporting a task as successfully created.
+ */
+export async function verifyNativeTaskProvenance({ stateDirectory, taskId, sessionId, references, signal } = {}) {
+  checkAbort(signal)
+  assertText(stateDirectory, 'State directory', 4096)
+  if (!isAbsolute(stateDirectory)) fail('PATH_REFUSED', 'State directory must be absolute', 403)
+  validateTaskId(taskId)
+  validateSessionId(sessionId)
+  const expected = canonicalProvenanceReferences(sessionId, references)
+  const root = await inspectDirectory(resolve(stateDirectory), 'State')
+  const records = await taskProvenanceEntries(root.path, taskId, signal)
+  if (records.length === 0) fail('NOT_FOUND', 'Native task provenance was not found', 404)
+  const byId = new Map()
+  const byHash = new Map()
+  for (const record of records) {
+    if (record.provenance.sessionId !== sessionId) fail('CONFLICT', 'Native task provenance belongs to a different session', 409)
+    for (const reference of record.provenance.references) {
+      const previousById = byId.get(reference.id)
+      if (previousById && !sameReference(previousById, reference)) fail('CONFLICT', 'Native task provenance id maps to different source evidence', 409)
+      byId.set(reference.id, reference)
+      const previousByHash = byHash.get(reference.sourceHash)
+      if (previousByHash && !sameReferenceMetadata(previousByHash, reference)) fail('CONFLICT', 'Native task provenance hash maps to conflicting image metadata', 409)
+      byHash.set(reference.sourceHash, reference)
+    }
+  }
+  for (const reference of expected) {
+    const proven = byId.get(reference.id)
+    if (!proven) fail('NOT_FOUND', 'Native image provenance was not found for taskId and sourceHash', 404)
+    if (!sameReference(proven, reference)) fail('CONFLICT', 'Native task provenance id maps to different source evidence', 409)
+    const provenHash = byHash.get(reference.sourceHash)
+    if (!provenHash || !sameReferenceMetadata(provenHash, reference)) fail('CONFLICT', 'Native task provenance hash maps to conflicting image metadata', 409)
+  }
+  return Object.freeze({
+    taskId,
+    sessionId,
+    provenancePaths: Object.freeze(records.map((record) => record.path)),
+    references: Object.freeze(expected.map((reference) => Object.freeze({ ...reference }))),
+  })
+}
+
+/**
+ * Coordinates idempotent task provenance persistence and verification. When the
+ * task's persisted source images are supplied, they must exactly match the
+ * verified native references before any provenance write occurs.
+ */
+export async function ensureNativeTaskProvenance({ stateDirectory, taskId, sessionId, references, sourceImages, signal } = {}) {
+  checkAbort(signal)
+  assertText(stateDirectory, 'State directory', 4096)
+  if (!isAbsolute(stateDirectory)) fail('PATH_REFUSED', 'State directory must be absolute', 403)
+  validateTaskId(taskId)
+  validateSessionId(sessionId)
+  const expected = canonicalProvenanceReferences(sessionId, references)
+  if (sourceImages !== undefined) {
+    if (!Array.isArray(sourceImages) || sourceImages.length !== expected.length) {
+      fail('CONFLICT', 'Imported references do not match the persisted task source images', 409)
+    }
+    const byId = new Map(expected.map((reference) => [reference.id, reference]))
+    const matched = new Set()
+    for (const source of sourceImages) {
+      if (!isRecord(source) || typeof source.id !== 'string' || typeof source.hash !== 'string') {
+        fail('CONFLICT', 'Imported references do not match the persisted task source images', 409)
+      }
+      const reference = byId.get(source.id)
+      if (!reference || matched.has(source.id) || reference.sourceHash !== source.hash) {
+        fail('CONFLICT', 'Imported references do not match the persisted task source images', 409)
+      }
+      matched.add(source.id)
+    }
+    if (matched.size !== expected.length) fail('CONFLICT', 'Imported references do not match the persisted task source images', 409)
+  }
+  const provenancePath = await saveNativeImageProvenance({ stateDirectory, taskId, sessionId, references: expected, signal })
+  const verified = await verifyNativeTaskProvenance({ stateDirectory, taskId, sessionId, references: expected, signal })
+  return Object.freeze({
+    provenancePath,
+    provenancePaths: verified.provenancePaths,
+    references: verified.references,
   })
 }
 
@@ -478,31 +1040,36 @@ async function validateProvenanceFile(path) {
     assertIdentity(after, stat, 'Native image provenance')
   } finally { await handle.close() }
   if ((await lstat(canonical)).ino !== stat.ino) fail('CONFLICT', 'Native image provenance changed while it was read', 409)
-  return validateNativeImageProvenance(JSON.parse(data))
+  const provenance = validateNativeImageProvenance(JSON.parse(data))
+  const fileName = basename(canonical)
+  const expectedImportId = fileName.endsWith('.json') ? fileName.slice(0, -5) : undefined
+  if (expectedImportId === undefined || provenance.importId !== expectedImportId) {
+    fail('CONFLICT', 'Native image provenance import id does not match its file name', 409)
+  }
+  return provenance
 }
 
 export async function loadNativeImageProvenance({ stateDirectory, importId, signal } = {}) {
   checkAbort(signal)
   assertText(stateDirectory, 'State directory', 4096)
-  assertText(importId, 'Native import id', 512)
-  if (!TASK_PATTERN.test(importId)) fail('INVALID_INPUT', 'Native import id is invalid')
+  validateImportId(importId)
   if (!isAbsolute(stateDirectory)) fail('PATH_REFUSED', 'State directory must be absolute', 403)
   const root = await inspectDirectory(resolve(stateDirectory), 'State')
   const directory = await inspectDirectory(join(root.path, 'session-source-provenance'), 'Native image provenance')
   if (!inside(root.path, directory.path)) fail('PATH_REFUSED', 'Native image provenance is outside stateDirectory', 403)
-  return validateProvenanceFile(join(directory.path, importId + '.json'))
+  try { return await validateProvenanceFile(join(directory.path, importId + '.json')) }
+  catch (error) {
+    if (error?.code === 'ENOENT') fail('NOT_FOUND', 'Native image provenance does not exist', 404, error)
+    throw error
+  }
 }
 
 export async function loadNativeImageReference({ stateDirectory, taskId, sourceHash, sessionId, signal } = {}) {
   checkAbort(signal)
   assertText(stateDirectory, 'State directory', 4096)
-  assertText(taskId, 'Task id', 256)
-  if (!TASK_PATTERN.test(taskId)) fail('INVALID_INPUT', 'Task id is invalid')
+  validateTaskId(taskId)
   if (typeof sourceHash !== 'string' || !SHA256_PATTERN.test(sourceHash)) fail('INVALID_INPUT', 'sourceHash must be canonical lowercase SHA-256 hex')
-  if (sessionId !== undefined) {
-    assertText(sessionId, 'Native session id', 128)
-    if (sessionId === '.' || sessionId === '..') fail('INVALID_INPUT', 'Native session id is invalid')
-  }
+  if (sessionId !== undefined) validateSessionId(sessionId)
   if (!isAbsolute(stateDirectory)) fail('PATH_REFUSED', 'State directory must be absolute', 403)
   const root = await inspectDirectory(resolve(stateDirectory), 'State')
   const records = await taskProvenanceEntries(root.path, taskId, signal)
@@ -536,6 +1103,78 @@ export async function loadNativeImageReference({ stateDirectory, taskId, sourceH
   }
 }
 
+async function removeVerifiedPrivateDirectory(path, expected) {
+  await removeVerifiedDirectoryByQuarantine(path, expected, 'Private native attachment directory during cleanup')
+}
+
+async function validateStagingProvenanceFile(path, stat, expectedImportId, sessionId, references, label, quarantine) {
+  let handle
+  let data
+  try {
+    handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW || 0))
+    data = await handle.readFile('utf8')
+    const after = await handle.stat()
+    assertIdentity(after, stat, label)
+  } catch (error) {
+    if (quarantine !== undefined) throw annotateQuarantineError(error, quarantine, false, label)
+    throw error
+  } finally { await handle?.close() }
+  const checked = await lstat(path)
+  assertRegular(checked, label)
+  assertIdentity(checked, stat, label)
+  let provenance
+  try { provenance = validateNativeImageProvenance(JSON.parse(data)) }
+  catch (error) {
+    if (quarantine !== undefined) {
+      throw quarantineFailure('CONFLICT', label + ' is not valid; preserved', 409, quarantine, false, label)
+    }
+    fail('CONFLICT', label + ' is not valid; preserved', 409, error)
+  }
+  if (provenance.importId !== expectedImportId || provenance.sessionId !== sessionId
+    || !sameReferenceSet(provenance.references, references)) {
+    if (quarantine !== undefined) {
+      throw quarantineFailure('CONFLICT', 'Native image provenance does not match this import; preserved', 409, quarantine, false, label)
+    }
+    fail('CONFLICT', 'Native image provenance does not match this import; preserved', 409)
+  }
+}
+
+async function removeStagingProvenance(stateRoot, stagingId, sessionId, references, expectedStat) {
+  const expectedImportId = STAGING_IMPORT_PREFIX + stagingId
+  let directory
+  try { directory = await inspectDirectory(join(stateRoot, 'session-source-provenance'), 'Native image provenance during cleanup') }
+  catch (error) {
+    if (error instanceof NativeAttachmentIntakeError && error.code === 'NOT_FOUND') return
+    throw error
+  }
+  if (!inside(stateRoot, directory.path)) fail('PATH_REFUSED', 'Native image provenance is outside stateDirectory', 403)
+  const path = join(directory.path, expectedImportId + '.json')
+  const label = 'Native image provenance during cleanup'
+  if (!expectedStat) fail('CONFLICT', label + ' identity is unavailable; preserved', 409)
+  const quarantine = cleanupQuarantinePath(path)
+  if (!inside(directory.path, resolve(quarantine))) {
+    fail('PATH_REFUSED', 'Native image provenance quarantine is outside its directory; preserved', 403)
+  }
+  const leftover = await inspectQuarantinedFile(quarantine, expectedStat, label)
+  if (leftover !== undefined) {
+    await validateStagingProvenanceFile(quarantine, leftover, expectedImportId, sessionId, references, label, quarantine)
+    await removeQuarantinedFile(quarantine, path, expectedStat, label)
+  }
+  let stat
+  try { stat = await lstat(path) }
+  catch (error) { if (error?.code === 'ENOENT') return; throw error }
+  assertRegular(stat, label)
+  if (stat.dev !== expectedStat.dev || stat.ino !== expectedStat.ino) {
+    fail('CONFLICT', label + ' changed during cleanup; preserved', 409)
+  }
+  const canonical = await realpath(path)
+  if (canonical !== resolve(path) || !inside(directory.path, canonical)) {
+    fail('PATH_REFUSED', 'Native image provenance failed canonical path validation', 403)
+  }
+  await validateStagingProvenanceFile(canonical, stat, expectedImportId, sessionId, references, label)
+  await removeVerifiedFileByQuarantine(canonical, expectedStat, label)
+}
+
 export async function importNativeAgentImages({ images, agent, attachments, stateDirectory, signal } = {}) {
   checkAbort(signal)
   const requested = parseRequestedImages(images)
@@ -552,16 +1191,26 @@ export async function importNativeAgentImages({ images, agent, attachments, stat
   if (!isAbsolute(stateDirectory)) fail('PATH_REFUSED', 'State directory must be absolute', 403)
   await mkdir(resolve(stateDirectory), { recursive: true, mode: 0o700 })
   const stateRoot = (await inspectDirectory(resolve(stateDirectory), 'State')).path
+  const diagnostics = await scanCleanupLeftovers(stateRoot)
   const sessionId = agent?.session?.id ?? agent?.sessionId ?? agent?.session?.sessionId
   const sessionCandidate = typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 128 && sessionId !== '.' && sessionId !== '..' ? sessionId : 'native-session'
-  const sourceDirectory = await ensurePrivateDirectory(join(stateRoot, 'session-source'), randomUUID())
+  // Every import is its own staging instance. The same random identity names
+  // the private copy directory and the staging provenance record, so two
+  // sessions importing the same image never share a conflict namespace.
+  const stagingId = randomUUID()
+  const sourceDirectory = await ensurePrivateDirectory(join(stateRoot, 'session-source'), stagingId)
+  const sourceDirectoryCheck = await inspectDirectory(sourceDirectory, 'Private native attachment directory')
+  let stagingProvenance = false
+  let stagingReferences
+  let stagingProofStat
   const copies = []
   const cleanup = async () => {
     let failure
-    for (const copy of copies) {
-      try { await removePrivateCopy(copy.path, copy.stat) } catch (error) { failure ??= error }
+    try { await removeVerifiedPrivateDirectory(sourceDirectory, sourceDirectoryCheck) } catch (error) { failure ??= error }
+    if (stagingProvenance) {
+      try { await removeStagingProvenance(stateRoot, stagingId, sessionCandidate, stagingReferences, stagingProofStat) }
+      catch (error) { failure ??= error }
     }
-    try { await rm(sourceDirectory, { recursive: true, force: true }) } catch (error) { failure ??= error }
     if (failure) throw failure
   }
   try {
@@ -580,18 +1229,29 @@ export async function importNativeAgentImages({ images, agent, attachments, stat
       width: item.ref.width,
       height: item.ref.height,
     }))
-    const provenancePath = await saveNativeImageProvenance({ stateDirectory: stateRoot, taskId: 'native', sessionId: sessionCandidate, references, signal })
-    return {
+    const provenancePath = await saveStagingProvenance(stateRoot, stagingId, sessionCandidate, references, signal)
+    stagingProvenance = true
+    stagingReferences = references
+    const proofStat = await lstat(provenancePath)
+    assertRegular(proofStat, 'Staging native image provenance')
+    const proofCanonical = await realpath(provenancePath)
+    if (proofCanonical !== resolve(provenancePath) || !inside(stateRoot, proofCanonical)) {
+      fail('PATH_REFUSED', 'Staging native image provenance failed canonical path validation', 403)
+    }
+    stagingProofStat = proofStat
+    const result = {
       images: copies.map((copy, index) => ({ id: selected[index].id, path: copy.path })),
       references,
       provenancePath,
       cleanup,
     }
+    if (diagnostics.length > 0) result.diagnostics = diagnostics
+    return result
   } catch (error) {
+    attachDiagnostics(error, diagnostics)
     try { await cleanup() } catch (cleanupError) {
-      if (error && typeof error === 'object') error.cleanupError = cleanupError
+      if (error && typeof error === 'object') attachCleanupError(error, cleanupError)
     }
-    try { await rm(sourceDirectory, { recursive: true, force: true }) } catch { /* Preserve the original intake error. */ }
     try { await rmdir(join(stateRoot, 'session-source')) } catch { /* Keep a nonempty shared directory. */ }
     throw error
   }

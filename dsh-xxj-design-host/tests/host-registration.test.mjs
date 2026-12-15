@@ -46,6 +46,7 @@ test('host bundle exports complete display metadata and runtime files', () => {
 const expectedNames = [
   'intake_agent_images',
   'group_agent_images',
+  'delete_agent_task',
   'update_agent_requirements',
   'analyze_agent_products',
   'propose_agent_skus',
@@ -112,7 +113,7 @@ async function confirmSkuCandidates({ stateDirectory, storageKey, anchor, taskId
   })
 }
 
-test('host exports the persistent anchor and registers fifteen strict tools', () => {
+test('host exports the persistent anchor and registers sixteen strict tools', () => {
   assert.equal(typeof FileAgentTaskStateAnchor, 'function')
   const { root, value } = config()
   try {
@@ -146,6 +147,7 @@ test('host exports the persistent anchor and registers fifteen strict tools', ()
     const requiredByTool = {
       intake_agent_images: ['images'],
       group_agent_images: ['taskId', 'expectedRevision'],
+      delete_agent_task: ['taskId', 'expectedRevision'],
       analyze_agent_products: ['taskId', 'expectedRevision'],
       update_agent_requirements: ['taskId', 'expectedRevision', 'requirements'],
       propose_agent_skus: ['taskId', 'expectedRevision', 'productId'],
@@ -170,9 +172,14 @@ test('host exports the persistent anchor and registers fifteen strict tools', ()
     assert.equal(deliveryProduct.properties.attributeDecisions.type, 'array')
     assert.equal(deliveryProduct.properties.attributeDecisions.items.type, 'object')
     assert.equal('referenceImages' in deliveryProduct.properties, false)
-    for (const name of ['start_agent_production', 'complete_agent_production', 'review_agent_assets', 'package_agent_assets']) {
+    for (const name of ['delete_agent_task', 'start_agent_production', 'complete_agent_production', 'review_agent_assets', 'package_agent_assets']) {
       assert.deepEqual(Object.keys(byName.get(name).parameters.properties).sort(), ['expectedRevision', 'taskId'])
     }
+    const deleteOutput = byName.get('delete_agent_task').output.schema
+    assert.deepEqual([...deleteOutput.required].sort(), ['deletedRevision', 'preserved', 'removed', 'status', 'taskId', 'warnings'])
+    assert.equal('phase' in deleteOutput.properties, false)
+    assert.equal('nextAction' in deleteOutput.properties, false)
+    assert.equal(deleteOutput.type, 'object')
   } finally {
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   }
@@ -210,7 +217,7 @@ test('host service exposes stable serializable operations without secrets', asyn
       ...value,
       comfyBaseUrl: 'http://user:password@127.0.0.1:8188/?token=secret#fragment',
     })
-    assert.equal(definitions.service.listTools().length, 15)
+    assert.equal(definitions.service.listTools().length, 16)
     assert.deepEqual(Object.keys(definitions.service.getConfig()).sort(), [
       'allowedSourceRoots', 'categoryId', 'comfyBaseUrl', 'guiEnabled', 'learningDatabasePath',
       'outputDirectory', 'packageDirectory', 'productUnderstandingMode', 'stateDirectory', 'workflowPath',
@@ -420,14 +427,14 @@ test('Cordis apply publishes one shared host service and disposes it with the pl
   const dispose = await apply(ctx, { ...value, guiEnabled: false })
   assert.equal(provided.length, 1)
   assert.equal(provided[0].name, 'xxjDesign')
-  assert.equal(provided[0].service.listTools().length, 15)
+  assert.equal(provided[0].service.listTools().length, 16)
   await dispose()
   assert.equal(skillContext.events.includes('provider-disposed'), true)
   assert.equal(skillContext.events.includes('prompt-disposed'), true)
   assert.equal(disposed.includes('service'), true)
-  assert.equal(disposed.filter((entry) => entry === 'tool').length, 16)
+  assert.equal(disposed.filter((entry) => entry === 'tool').length, 17)
   await dispose()
-  assert.equal(disposed.length, 17)
+  assert.equal(disposed.length, 18)
 })
 
 test('Cordis apply registers every host tool and dispose unregisters in reverse order once', async () => {
@@ -555,13 +562,13 @@ test('Cordis apply preserves thenable tool registrations and tears them down wit
       userQuestions: { ask: async () => ({ answers: [] }) },
       get: () => undefined,
     }, { ...value, guiEnabled: false })
-    assert.equal(registered, 16)
+    assert.equal(registered, 17)
     assert.deepEqual(events, [])
     await dispose()
-    assert.equal(events.filter((event) => event.startsWith('dispose:')).length, 16)
+    assert.equal(events.filter((event) => event.startsWith('dispose:')).length, 17)
     assert.equal(events.some((event) => event.startsWith('then:')), false)
     await dispose()
-    assert.equal(events.filter((event) => event.startsWith('dispose:')).length, 16)
+    assert.equal(events.filter((event) => event.startsWith('dispose:')).length, 17)
   } finally {
     await dispose?.()
     rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })

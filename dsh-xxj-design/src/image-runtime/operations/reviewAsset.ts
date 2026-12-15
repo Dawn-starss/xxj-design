@@ -149,7 +149,7 @@ export async function reviewAsset(assetSpec: AssetSpec, outputPath: string): Pro
     const cornerStats = await Promise.all(cornerBuffers.map((buffer) => sharp(buffer).stats()))
     const cornersWhite = cornerStats.every((corner) => corner.channels.every((channel) => channel.mean > 245 && channel.stdev < 8))
     if (!cornersWhite) addIssue(issues, 'error', 'white-corner-failed', '白底图四角不是稳定纯白：' + cornerStats.map((corner) => corner.channels.map((channel) => ({ mean: Number(channel.mean.toFixed(2)), stdev: Number(channel.stdev.toFixed(2)) }))).map((channels) => JSON.stringify(channels)).join(' | '), assetSpec.id)
-    addIssue(issues, 'info', 'white-background-manual-review', '仅验证纯白画布与尺寸；未进行商品分割，平台白底图合规性仍需人工复核', assetSpec.id)
+    addIssue(issues, 'info', 'white-background-manual-review', '已执行边缘连通背景分割，但未验证吊卡、包装或遮挡区域是否与商品分离；平台白底图合规性仍需人工复核', assetSpec.id)
   }
 
   if (assetSpec.sceneVariant && assetSpec.role !== 'white-background') {

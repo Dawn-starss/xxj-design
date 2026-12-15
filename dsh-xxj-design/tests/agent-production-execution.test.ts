@@ -8,15 +8,18 @@ import sharp from 'sharp'
 import {
   AGENT_TASK_SCHEMA_VERSION,
   createAgentTaskState,
+  legacyAgentTaskIdFromSourceIdentity,
   migrateAgentTaskStateFromV11,
   restoreAgentTaskState,
   runAgentProduction,
   transitionAgentTask,
   verifyAgentProductionExecution,
+  verifySourceImages,
   type AgentAssetReference,
   type AgentProductionContext,
   type AgentProductionExecution,
   type AgentSourceImage,
+  type AgentTaskState,
   type ProductGroup,
 } from '../src/agent/interaction.ts'
 import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
@@ -88,13 +91,26 @@ function sampleProvider(): ImageProvider {
   }
 }
 
-async function productionState(prefix: string) {
+async function createLegacyInitialState(source: AgentSourceImage): Promise<AgentTaskState> {
+  const verified = await verifySourceImages([source])
+  const legacyTaskId = legacyAgentTaskIdFromSourceIdentity(verified)
+  const created = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const historical = JSON.parse(JSON.stringify(created)) as Record<string, unknown>
+  historical.taskId = legacyTaskId
+  delete historical.stateSignature
+  historical.stateSignature = signCanonicalPayload(historical, storageKey)
+  return restoreAgentTaskState(historical, { storageKey, minimumRevision: 0 })
+}
+
+async function productionState(prefix: string, legacyIdentity = false) {
   const sourcePath = join(fixtureDir, prefix + '-source.png')
   const sourceBytes = await productPng(32, 32, '#ffffff')
   writeFileSync(sourcePath, sourceBytes)
   const source: AgentSourceImage = { id: prefix + '-source', path: sourcePath, hash: sha256(sourceBytes), width: 32, height: 32 }
   const group: ProductGroup = { id: prefix + '-group', productId: 'product-1', sourceImageIds: [source.id], primaryImageId: source.id, status: 'grouped' }
-  const initial = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const initial = legacyIdentity
+    ? await createLegacyInitialState(source)
+    : await createAgentTaskState({ sourceImages: [source], now, storageKey })
   const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [group] }, now, { storageKey })
   const analyzed = completeAnalysisForTest(grouped, {
     type: 'analysis-completed',
@@ -295,7 +311,7 @@ test('restarted production uses attempt 2 in context and execution', async () =>
 })
 
 test('v11 migration preserves an existing production run as attempt one', async () => {
-  const state = await productionState('migrate-v11')
+  const state = await productionState('migrate-v11', true)
   const run = await runAgentProduction(state, async (context) => stageProductionAsset(context))
   const reviewed = transitionAgentTask(state, { type: 'production-completed', productionRun: run }, now, { storageKey })
   const { productionAttempt: _productionAttempt, attempts: _attempts, stateSignature: _stateSignature, ...rest } = reviewed

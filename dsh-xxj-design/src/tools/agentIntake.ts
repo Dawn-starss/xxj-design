@@ -1,6 +1,5 @@
 import { z } from 'zod'
 import {
-  createAgentTaskFromImages,
   groupAgentProducts,
   type AgentImageInput,
   semanticProductGroupInputSchema,
@@ -10,7 +9,13 @@ import {
   FileAgentTaskStateStore,
   type AgentTaskStateAnchor,
 } from '../agent/taskStateStore.ts'
-import { getNextAgentTaskAction, transitionAgentTask, type AgentTaskState } from '../agent/interaction.ts'
+import {
+  createAgentTaskStateFromVerifiedSourceImages,
+  getNextAgentTaskAction,
+  intakeVerifiedSourceImages,
+  transitionAgentTask,
+  type AgentTaskState,
+} from '../agent/interaction.ts'
 import { userRequirementsSchema, type UserRequirements } from '../agent/understanding.ts'
 import type { ToolDefinition } from './index.ts'
 
@@ -39,7 +44,7 @@ export interface GroupAgentImagesToolInput {
 }
 
 export interface IntakeAgentImagesToolResult extends AgentTaskToolSummary {
-  readonly status: 'created' | 'exists'
+  readonly status: 'created'
 }
 
 export interface AgentTaskToolSummary {
@@ -57,6 +62,7 @@ export interface AgentIntakeToolDefinitions {
 }
 
 const taskIdSchema = z.string().regex(/^agent_task_[a-f0-9]{24}$/)
+const INTAKE_TASK_CREATION_ATTEMPTS = 5
 const expectedRevisionSchema = z.number().int().nonnegative()
 const agentImageInputSchema = z.object({
   id: z.string().min(1),
@@ -106,17 +112,24 @@ export function createAgentIntakeTools(options: AgentIntakeToolHostOptions): Age
     sideEffects: 'local-write',
     execute: async (input) => {
       const parsed = intakeInputSchema.parse(input)
-      const state = await createAgentTaskFromImages({
-        images: parsed.images,
-        now: options.now?.(),
-        storageKey: options.storageKey,
+      const createdAt = options.now?.()
+      const sourceImages = await intakeVerifiedSourceImages(parsed.images, {
         allowedSourceRoots: options.allowedSourceRoots,
       })
-      const status = await store.createIfAbsent(state)
-      if (status === 'exists') {
-        return Object.freeze({ ...summarize(await store.load(state.taskId)), status })
+      for (let attempt = 0; attempt < INTAKE_TASK_CREATION_ATTEMPTS; attempt += 1) {
+        const state = createAgentTaskStateFromVerifiedSourceImages({
+          sourceImages,
+          ...(createdAt !== undefined ? { now: createdAt } : {}),
+          storageKey: options.storageKey,
+        })
+        const status = await store.createIfAbsent(state)
+        if (status === 'created') {
+          return Object.freeze({ ...summarize(state), status: 'created' })
+        }
+        // A random task ID collision must never load or reuse the existing
+        // historical task; allocate a fresh instance ID and try again.
       }
-      return Object.freeze({ ...summarize(state), status })
+      throw new Error('Agent task ID collision: could not allocate a unique task ID after ' + INTAKE_TASK_CREATION_ATTEMPTS + ' attempts')
     },
   }
 

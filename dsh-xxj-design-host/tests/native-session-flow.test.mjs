@@ -27,7 +27,7 @@ const requirements = {
   assumptions: [{ key: 'quantity', value: '单件', confidence: 'high' }],
 }
 
-async function fixture(t, options = {}) {
+async function fixture(t, hostConfig = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-native-session-flow-'))
   const stateDirectory = join(root, 'state')
   const outputDirectory = join(root, 'output')
@@ -100,7 +100,9 @@ async function fixture(t, options = {}) {
         return {
           answers: request.questions.map((question) => ({
             id: question.id,
-            selected: [question.id === 'understanding-product-type-0' ? '发夹' : '仅本地处理'],
+            selected: [question.id === 'delete-agent-task-confirmation'
+              ? question.options[0].label
+              : question.id === 'understanding-product-type-0' ? '发夹' : '仅本地处理'],
           })),
         }
       },
@@ -113,6 +115,7 @@ async function fixture(t, options = {}) {
     storageKey: 'native-session-flow-storage-key-with-at-least-32-chars',
     allowedSourceRoots: [attachmentRoot],
     productUnderstandingMode,
+    ...hostConfig,
   }
   const definitions = createAgentHostTools(ctx, value)
   t.after(async () => {
@@ -235,51 +238,86 @@ test('native intake rejects mixed local paths and attachments before import or t
   assert.deepEqual(await readdir(f.stateDirectory), stateBefore, 'mixed input must not create a task or provenance directory')
 })
 
-test('existing task intake retry restores missing native provenance and keeps original source accessible', async (t) => {
+test('consecutive native intake calls create independent tasks and each keeps verified provenance', async (t) => {
   const f = await fixture(t)
   const input = { images: [{ id: 'source-image', attachmentId: f.attachment.attachmentId }] }
-  const created = await f.call('intake_agent_images', input)
-  assert.equal(created.status, 'created')
+  const first = await f.call('intake_agent_images', input)
+  assert.equal(first.status, 'created')
+  const second = await f.call('intake_agent_images', input)
+  assert.equal(second.status, 'created')
+  assert.notEqual(second.taskId, first.taskId)
   const provenanceDirectory = join(f.stateDirectory, 'session-source-provenance')
-  const taskProofFiles = (await readdir(provenanceDirectory)).filter((name) => name.startsWith(created.taskId + '-'))
-  assert.equal(taskProofFiles.length, 1)
-  await unlink(join(provenanceDirectory, taskProofFiles[0]))
-
-  const recovered = await f.call('intake_agent_images', input)
-  assert.equal(recovered.status, 'exists')
-  assert.equal(recovered.taskId, created.taskId)
-  const restoredProofs = (await readdir(provenanceDirectory)).filter((name) => name.startsWith(recovered.taskId + '-'))
-  assert.equal(restoredProofs.length, 1)
-
   const sourceTool = f.byName.get('get_agent_source_images')
-  const value = await sourceTool.execute({ taskId: recovered.taskId, expectedRevision: recovered.revision }, { agent: f.agent })
-  assert.equal(value.images.length, 1)
-  assert.equal(value.images[0].id, 'source-image')
+  for (const task of [first, second]) {
+    const files = (await readdir(provenanceDirectory)).filter((name) => name.startsWith(task.taskId + '-'))
+    assert.equal(files.length, 1)
+    const value = await sourceTool.execute({ taskId: task.taskId, expectedRevision: task.revision }, { agent: f.agent })
+    assert.equal(value.images.length, 1)
+  }
+  const firstState = await f.taskStore.load(first.taskId)
+  const secondState = await f.taskStore.load(second.taskId)
+  assert.notEqual(firstState.sourceImages[0].path, secondState.sourceImages[0].path)
+  assert.deepEqual(await readFile(firstState.sourceImages[0].path), f.bytes)
+  assert.deepEqual(await readFile(secondState.sourceImages[0].path), f.bytes)
 })
 
-test('native intake retry completes provenance after a post-creation proof-write failure', async (t) => {
-  const f = await fixture(t)
+test('native intake reports the committed taskId and preserves sources when provenance persistence fails', async (t) => {
+  let failedOptions
+  let failProvenance = true
+  const { ensureNativeTaskProvenance, verifyNativeTaskProvenance } = await import('../native-attachment-intake.js')
+  const f = await fixture(t, {
+    ensureNativeTaskProvenance: async (options) => {
+      failedOptions = options
+      if (failProvenance) throw new Error('injected post-commit provenance failure')
+      return ensureNativeTaskProvenance(options)
+    },
+  })
   const input = { images: [{ id: 'source-image', attachmentId: f.attachment.attachmentId }] }
-  const taskHash = sha256(Buffer.from(JSON.stringify([{ id: 'source-image', hash: f.hash }])))
-  const taskId = 'agent_task_' + taskHash.slice(0, 24)
+  let caught
+  await assert.rejects(f.call('intake_agent_images', input), (error) => {
+    caught = error
+    assert.equal(error.taskCommitted, true)
+    assert.equal(error.importedSourcesPreserved, true)
+    assert.equal(error.manualRecoveryRequired, true)
+    assert.match(error.message, /was committed/)
+    assert.match(error.message, /provenance persistence/)
+    assert.match(error.message, /manual recovery is required/)
+    return true
+  })
+  assert.ok(caught.committedTaskId)
+  assert.equal(caught.taskId, caught.committedTaskId)
+  assert.equal(failedOptions.taskId, caught.committedTaskId)
+  assert.equal(failedOptions.sourceImages.length, 1)
+  const persisted = await f.taskStore.load(caught.committedTaskId)
+  assert.equal(persisted.taskId, caught.committedTaskId)
   const provenanceDirectory = join(f.stateDirectory, 'session-source-provenance')
-  await mkdir(provenanceDirectory, { recursive: true })
-  const blockerPath = join(provenanceDirectory, taskId + '-blocked.json')
-  await writeFile(blockerPath, '{invalid provenance')
-  await assert.rejects(f.call('intake_agent_images', input))
-  assert.equal(f.counters.deriveMessages, 1, 'first attempt must import and commit the task before proof persistence fails')
-  assert.equal((await f.taskStore.load(taskId)).taskId, taskId, 'the task state must remain committed for retry')
-
-  await unlink(blockerPath)
-  const recovered = await f.call('intake_agent_images', input)
-  assert.equal(recovered.status, 'exists')
-  assert.equal(f.counters.deriveMessages, 2)
-  const proofs = (await readdir(provenanceDirectory)).filter((name) => name.startsWith(taskId + '-'))
-  assert.equal(proofs.length, 1)
+  assert.equal((await readdir(provenanceDirectory)).filter((name) => name.startsWith(caught.committedTaskId + '-')).length, 0)
+  for (const source of persisted.sourceImages) assert.deepEqual(await readFile(source.path), f.bytes)
+  const record = failedOptions
+  // The committed task's private copies and isolated staging proof survive for recovery.
+  assert.equal((await readdir(join(f.stateDirectory, 'session-source'))).length, 1)
+  assert.equal((await readdir(provenanceDirectory)).some((name) => name.startsWith('native-')), true)
+  // Without task provenance, the source-image tool fails closed rather than exposing unproven images.
   const sourceTool = f.byName.get('get_agent_source_images')
-  const value = await sourceTool.execute({ taskId: recovered.taskId, expectedRevision: recovered.revision }, { agent: f.agent })
-  assert.equal(value.images.length, 1)
-  assert.equal(value.images[0].id, 'source-image')
+  await assert.rejects(
+    sourceTool.execute({ taskId: caught.committedTaskId, expectedRevision: persisted.revision }, { agent: f.agent }),
+    (error) => error?.code === 'NOT_FOUND',
+  )
+  // A later retry creates a fresh independent task with verified provenance; it never reuses the failed one via exists.
+  failProvenance = false
+  const retried = await f.call('intake_agent_images', input)
+  assert.equal(retried.status, 'created')
+  assert.notEqual(retried.taskId, caught.committedTaskId)
+  assert.equal((await readdir(provenanceDirectory)).filter((name) => name.startsWith(retried.taskId + '-')).length, 1)
+  const verified = await verifyNativeTaskProvenance({
+    stateDirectory: f.stateDirectory,
+    taskId: retried.taskId,
+    sessionId: 'native-session-flow-session',
+    references: record.references,
+  })
+  assert.equal(verified.taskId, retried.taskId)
+  const retriedValue = await sourceTool.execute({ taskId: retried.taskId, expectedRevision: retried.revision }, { agent: f.agent })
+  assert.equal(retriedValue.images.length, 1)
 })
 
 test('Host forwards forged candidate trusted fields to strict core parsing and rejects each without mutation', async (t) => {
@@ -453,4 +491,66 @@ test('stale expectedRevision is rejected before native candidate analysis or sta
   assert.deepEqual(persisted.requirements, requirements)
   assert.equal(f.counters.imageHostPath, 1, 'stale source-image read must fail before resolving attachments')
   assertNoLegacyImageCalls(f)
+})
+test('same image and requirements in two sessions create independent tasks and each reads only its own verified sources', async (t) => {
+  const f = await fixture(t)
+  const input = { images: [{ id: 'source-image', attachmentId: f.attachment.attachmentId }] }
+  const agentA = { ...f.agent, session: { ...f.agent.session, id: 'native-session-a' } }
+  const agentB = { ...f.agent, session: { ...f.agent.session, id: 'native-session-b' } }
+  const intake = f.byName.get('intake_agent_images')
+  const first = await intake.execute(input, { agent: agentA })
+  const second = await intake.execute(input, { agent: agentB })
+  assert.equal(first.status, 'created')
+  assert.equal(second.status, 'created')
+  assert.notEqual(first.taskId, second.taskId)
+  const firstState = await f.taskStore.load(first.taskId)
+  const secondState = await f.taskStore.load(second.taskId)
+  assert.notEqual(firstState.sourceImages[0].path, secondState.sourceImages[0].path)
+  assert.deepEqual(await readFile(firstState.sourceImages[0].path), f.bytes)
+  assert.deepEqual(await readFile(secondState.sourceImages[0].path), f.bytes)
+  const provenanceDirectory = join(f.stateDirectory, 'session-source-provenance')
+  assert.equal((await readdir(provenanceDirectory)).filter((name) => name.startsWith(first.taskId + '-')).length, 1)
+  assert.equal((await readdir(provenanceDirectory)).filter((name) => name.startsWith(second.taskId + '-')).length, 1)
+  const sourceTool = f.byName.get('get_agent_source_images')
+  const firstImages = await sourceTool.execute({ taskId: first.taskId, expectedRevision: first.revision }, { agent: agentA })
+  const secondImages = await sourceTool.execute({ taskId: second.taskId, expectedRevision: second.revision }, { agent: agentB })
+  assert.equal(firstImages.images.length, 1)
+  assert.equal(secondImages.images.length, 1)
+  await assert.rejects(
+    sourceTool.execute({ taskId: first.taskId, expectedRevision: first.revision }, { agent: agentB }),
+    (error) => error?.code === 'CONFLICT' && /different session/i.test(error.message),
+  )
+})
+
+test('deleting one dedicated native task leaves an independent same-image task and its sources unaffected', async (t) => {
+  const f = await fixture(t)
+  const input = { images: [{ id: 'source-image', attachmentId: f.attachment.attachmentId }] }
+  const first = await f.call('intake_agent_images', input)
+  const second = await f.call('intake_agent_images', input)
+  const deleted = await f.call('delete_agent_task', { taskId: first.taskId, expectedRevision: first.revision })
+  assert.equal(deleted.status, 'deleted')
+  await assert.rejects(f.taskStore.load(first.taskId), (error) => error?.code === 'task-deleted')
+  const persistedSecond = await f.taskStore.load(second.taskId)
+  assert.equal(persistedSecond.taskId, second.taskId)
+  assert.deepEqual(await readFile(persistedSecond.sourceImages[0].path), f.bytes)
+  const sourceTool = f.byName.get('get_agent_source_images')
+  const images = await sourceTool.execute({ taskId: second.taskId, expectedRevision: persistedSecond.revision }, { agent: f.agent })
+  assert.equal(images.images.length, 1)
+  assert.equal((await readdir(join(f.stateDirectory, 'session-source-provenance'))).filter((name) => name.startsWith(second.taskId + '-')).length, 1)
+})
+test('native intake retries a transient post-commit provenance write failure a bounded number of times', async (t) => {
+  let calls = 0
+  const { ensureNativeTaskProvenance } = await import('../native-attachment-intake.js')
+  const f = await fixture(t, {
+    ensureNativeTaskProvenance: async (options) => {
+      calls += 1
+      if (calls < 3) throw Object.assign(new Error('temporarily busy'), { code: 'EBUSY' })
+      return ensureNativeTaskProvenance(options)
+    },
+  })
+  const result = await f.call('intake_agent_images', { images: [{ id: 'source-image', attachmentId: f.attachment.attachmentId }] })
+  assert.equal(result.status, 'created')
+  assert.equal(calls, 3)
+  const proofs = (await readdir(join(f.stateDirectory, 'session-source-provenance'))).filter((name) => name.startsWith(result.taskId + '-'))
+  assert.equal(proofs.length, 1)
 })

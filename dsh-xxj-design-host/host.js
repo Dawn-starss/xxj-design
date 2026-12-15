@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
+import { DatabaseSync } from 'node:sqlite'
 import { HostToolError, finalizeToolContent, renderToolOutput } from './errors.js'
 import { invokeDisposer, invokeRegistration, resolveDisposer } from './lifecycle.js'
 import { createDshProductGroupingAdapter, createDshProductUnderstandingAdapter } from './vision-understanding.js'
@@ -10,8 +11,8 @@ import { createSessionModulePlanningAdapter } from './module-planning.js'
 import { createSessionPolishReviewAdapter } from './polish-review.js'
 import { runPolishLoop } from './polish-loop.js'
 import { createTaskCloudBudget } from './cloud-budget.js'
-import { randomBytes, randomUUID } from 'node:crypto'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -500,6 +501,421 @@ function isStrictDescendantPath(parent, child) {
   return Boolean(entry) && entry !== '..' && !entry.startsWith('..' + sep) && !isAbsolute(entry)
 }
 
+const hostTaskLeaseSchemaVersion = 1
+const hostTaskLeaseStaleMs = 120_000
+const hostTaskLeaseHeartbeatMs = 5_000
+const hostTaskLeasePollMs = 25
+const hostTaskLeaseTimeoutMs = 10_000
+const hostTaskLeaseDatabaseName = 'host-task-operations.sqlite'
+
+function pathComparisonKey(path) {
+  const absolute = resolve(path)
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
+}
+
+function sameResolvedPath(left, right) {
+  return pathComparisonKey(left) === pathComparisonKey(right)
+}
+
+function sqliteErrorCode(error) {
+  if (!error || typeof error !== 'object' || !('errcode' in error)) return undefined
+  return typeof error.errcode === 'number' ? error.errcode : undefined
+}
+
+function isSqliteBusy(error) {
+  const code = sqliteErrorCode(error)
+  if (code === 5 || code === 6) return true
+  return /database is locked|SQLITE_BUSY|database table is locked/i.test(String(error?.message ?? error))
+}
+
+function sleepSync(milliseconds) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds)
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return !(error instanceof Error && 'code' in error && error.code === 'ESRCH')
+  }
+}
+
+/**
+ * Cross-process lease store for host task tool operations and task deletion.
+ * Rows are protected by SQLite write transactions (BEGIN IMMEDIATE) so lease
+ * acquisition, stale-lease recovery and deletion exclusion are atomic across
+ * host instances and processes. A lease held by a dead process or one whose
+ * heartbeat exceeded the stale window is reclaimed on the next lease
+ * transaction; live owners refresh their heartbeat while a long tool runs.
+ */
+function createHostTaskLeaseStore(stateDirectory) {
+  const canonicalStateRoot = assertRealDirectoryChainSync(stateDirectory, 'Agent state directory')
+  const stateRootInfo = lstatSync(canonicalStateRoot)
+  if (stateRootInfo.isSymbolicLink() || !stateRootInfo.isDirectory()) {
+    throw new Error('Agent state directory must be a real directory')
+  }
+  const rootIdentity = { path: canonicalStateRoot, dev: stateRootInfo.dev, ino: stateRootInfo.ino }
+  const databasePath = join(rootIdentity.path, hostTaskLeaseDatabaseName)
+  let database
+  let databaseIdentity
+  let closed = false
+  const activeLeases = new Set()
+
+  const assertStateRootIdentity = () => {
+    const canonical = assertRealDirectoryChainSync(rootIdentity.path, 'Agent state directory')
+    const info = lstatSync(rootIdentity.path)
+    if (!sameResolvedPath(canonical, rootIdentity.path) || info.isSymbolicLink() || !info.isDirectory()
+      || info.dev !== rootIdentity.dev || info.ino !== rootIdentity.ino) {
+      throw new Error('Host task operation store root directory identity changed while in use')
+    }
+  }
+
+  const assertContainedInStateRoot = (candidate, label) => {
+    const entry = relative(rootIdentity.path, resolve(candidate))
+    if (!entry || entry === '..' || entry.startsWith('..' + sep) || isAbsolute(entry)) {
+      throw new Error(label + ' must remain inside the agent state directory')
+    }
+  }
+
+  // Validate the main database and every SQLite sidecar before and after
+  // opening/initialization and around every transaction. The canonical main
+  // database identity is pinned on first verification so replacing a cached
+  // connection's file cannot silently split the cross-process lease namespace.
+  const assertDatabaseFiles = () => {
+    assertStateRootIdentity()
+    let mainIdentity
+    for (const suffix of ['', '-wal', '-shm', '-journal']) {
+      const path = databasePath + suffix
+      let info
+      try {
+        info = lstatSync(path)
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+        throw error
+      }
+      if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1) {
+        throw new Error('Host task operation store file must be a regular single-link file')
+      }
+      assertContainedInStateRoot(path, 'Host task operation store')
+      if (!sameResolvedPath(dirname(resolve(path)), rootIdentity.path)) {
+        throw new Error('Host task operation store files must remain directly inside the agent state directory')
+      }
+      const canonical = realpathSync.native(path)
+      assertContainedInStateRoot(canonical, 'Host task operation store')
+      if (!sameResolvedPath(dirname(canonical), rootIdentity.path)) {
+        throw new Error('Host task operation store canonical path escaped the agent state directory')
+      }
+      if (suffix === '') mainIdentity = { path: canonical, dev: info.dev, ino: info.ino }
+    }
+    if (mainIdentity) {
+      if (databaseIdentity) {
+        if (!sameResolvedPath(mainIdentity.path, databaseIdentity.path)
+          || mainIdentity.dev !== databaseIdentity.dev || mainIdentity.ino !== databaseIdentity.ino) {
+          throw new Error('Host task operation store database identity changed while in use')
+        }
+      } else {
+        databaseIdentity = mainIdentity
+      }
+    } else if (databaseIdentity) {
+      throw new Error('Host task operation store database disappeared while in use')
+    }
+    return mainIdentity
+  }
+
+  const assertLeaseSchema = (db) => {
+    const columns = db.prepare('PRAGMA table_info(host_task_leases)').all()
+    const expected = [
+      ['token', 'TEXT', 0, 1],
+      ['task_id', 'TEXT', 1, 0],
+      ['kind', 'TEXT', 1, 0],
+      ['pid', 'INTEGER', 1, 0],
+      ['started_at', 'INTEGER', 1, 0],
+      ['heartbeat_at', 'INTEGER', 1, 0],
+      ['active', 'INTEGER', 1, 0],
+    ]
+    if (columns.length !== expected.length || expected.some(([name, type, notnull, pk], index) => {
+      const actual = columns[index]
+      return !actual || actual.name !== name || String(actual.type).toUpperCase() !== type
+        || Number(actual.notnull) !== notnull || Number(actual.pk) !== pk
+    })) {
+      throw new Error('Host task operation store schema is incompatible')
+    }
+  }
+
+  const initializeDatabase = (db) => {
+    const startedAt = Date.now()
+    while (true) {
+      let transactionStarted = false
+      try {
+        db.exec('PRAGMA synchronous = FULL')
+        db.exec('PRAGMA journal_mode = WAL')
+        db.exec('BEGIN IMMEDIATE')
+        transactionStarted = true
+        const version = Number(db.prepare('PRAGMA user_version').get()?.user_version ?? 0)
+        if (version > hostTaskLeaseSchemaVersion) {
+          throw new Error('Unsupported host task operation store schema version: ' + version)
+        }
+        const table = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'host_task_leases'").get()
+        if (!table) {
+          if (version !== 0) throw new Error('Host task operation store schema is incompatible')
+          db.exec(`CREATE TABLE host_task_leases (
+            token TEXT PRIMARY KEY,
+            task_id TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            started_at INTEGER NOT NULL,
+            heartbeat_at INTEGER NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1
+          )`)
+          db.exec('CREATE INDEX host_task_leases_task_active ON host_task_leases (task_id, active, kind)')
+          db.exec('PRAGMA user_version = ' + hostTaskLeaseSchemaVersion)
+        } else {
+          assertLeaseSchema(db)
+          if (version < hostTaskLeaseSchemaVersion) db.exec('PRAGMA user_version = ' + hostTaskLeaseSchemaVersion)
+        }
+        db.exec('COMMIT')
+        transactionStarted = false
+        return
+      } catch (error) {
+        if (transactionStarted) {
+          try { db.exec('ROLLBACK') } catch { /* Preserve the original error. */ }
+        }
+        if (!isSqliteBusy(error) || Date.now() - startedAt >= hostTaskLeaseTimeoutMs) throw error
+        sleepSync(hostTaskLeasePollMs)
+      }
+    }
+  }
+
+  const requireDatabase = () => {
+    if (closed) throw new HostToolError('SERVICE_UNAVAILABLE', 'Host task operation lease store is closed')
+    assertDatabaseFiles()
+    if (database) {
+      assertDatabaseFiles()
+      return database
+    }
+    // Revalidate before opening, immediately after opening (before any SQLite
+    // initialization write), and again after initialization creates sidecars.
+    assertDatabaseFiles()
+    const db = new DatabaseSync(databasePath, { timeout: Math.max(1, hostTaskLeasePollMs) })
+    try {
+      assertDatabaseFiles()
+      initializeDatabase(db)
+      const identity = assertDatabaseFiles()
+      if (!identity) throw new Error('Host task operation store database was not created')
+    } catch (error) {
+      try { db.close() } catch { /* Preserve the original error. */ }
+      throw error
+    }
+    database = db
+    return db
+  }
+
+  const withTransaction = (work) => {
+    const db = requireDatabase()
+    const startedAt = Date.now()
+    while (true) {
+      assertDatabaseFiles()
+      let transactionStarted = false
+      try {
+        db.exec('BEGIN IMMEDIATE')
+        transactionStarted = true
+        const result = work(db)
+        db.exec('COMMIT')
+        transactionStarted = false
+        assertDatabaseFiles()
+        return result
+      } catch (error) {
+        if (transactionStarted) {
+          try { db.exec('ROLLBACK') } catch { /* Preserve the original error. */ }
+        }
+        if (isSqliteBusy(error) && Date.now() - startedAt < hostTaskLeaseTimeoutMs) {
+          sleepSync(hostTaskLeasePollMs)
+          continue
+        }
+        throw error
+      }
+    }
+  }
+
+  const readActiveRows = (db, taskId, _now) => {
+    const rows = db.prepare('SELECT token, task_id, kind, pid, started_at, heartbeat_at FROM host_task_leases WHERE task_id = ? AND active = 1').all(taskId)
+    for (const row of rows) {
+      // Only a process confirmed dead is safely reclaimable. A live process with
+      // an expired heartbeat stays active and fails closed so a long operation
+      // that is still running cannot be deleted concurrently.
+      const processDead = !isProcessAlive(Number(row.pid))
+      if (processDead) db.prepare('DELETE FROM host_task_leases WHERE token = ?').run(row.token)
+    }
+    return db.prepare('SELECT token, task_id, kind, pid, started_at, heartbeat_at FROM host_task_leases WHERE task_id = ? AND active = 1').all(taskId)
+  }
+
+  const startLease = (row, kind, leaseOptions = {}) => {
+    const lease = {
+      token: row.token,
+      taskId: row.task_id,
+      kind,
+      released: false,
+      heartbeatFailure: undefined,
+      lostNotified: false,
+    }
+    const notifyLost = (error) => {
+      if (lease.lostNotified) return
+      lease.lostNotified = true
+      try { leaseOptions.onLost?.(error) } catch { /* Preserve the lease failure. */ }
+    }
+    const heartbeat = setInterval(() => {
+      if (lease.released || closed || lease.heartbeatFailure) return
+      try {
+        withTransaction((db) => {
+          const updated = db.prepare('UPDATE host_task_leases SET heartbeat_at = ? WHERE token = ? AND task_id = ? AND kind = ? AND active = 1')
+            .run(Date.now(), lease.token, lease.taskId, kind)
+          if (!updated || Number(updated.changes) !== 1) throw new HostToolError('CONFLICT', 'Host task lease ownership was lost')
+        })
+      } catch (error) {
+        lease.heartbeatFailure = error
+        notifyLost(error)
+      }
+    }, hostTaskLeaseHeartbeatMs)
+    heartbeat.unref?.()
+    lease.heartbeat = heartbeat
+    activeLeases.add(lease)
+    lease.assertHeld = () => {
+      if (lease.released) throw new HostToolError('CONFLICT', 'Host task lease is no longer active')
+      if (lease.heartbeatFailure) {
+        notifyLost(lease.heartbeatFailure)
+        throw new HostToolError('CONFLICT', 'Host task lease heartbeat failed: ' + (lease.heartbeatFailure instanceof Error ? lease.heartbeatFailure.message : String(lease.heartbeatFailure)))
+      }
+      try {
+        withTransaction((db) => {
+          const row = db.prepare('SELECT token, task_id, kind FROM host_task_leases WHERE token = ? AND active = 1').get(lease.token)
+          if (!row || row.task_id !== lease.taskId || row.kind !== kind) {
+            throw new HostToolError('CONFLICT', 'Host task lease ownership changed; operation was refused')
+          }
+        })
+      } catch (error) {
+        notifyLost(error)
+        throw error
+      }
+    }
+    lease.release = () => {
+      if (lease.released) return
+      lease.released = true
+      clearInterval(heartbeat)
+      activeLeases.delete(lease)
+      try {
+        withTransaction((db) => {
+          db.prepare('DELETE FROM host_task_leases WHERE token = ? AND task_id = ? AND kind = ?').run(lease.token, lease.taskId, kind)
+        })
+      } catch (error) {
+        console.warn('[xxj-design] Failed to release host task lease: ' + (error instanceof Error ? error.message : String(error)))
+      }
+    }
+    return lease
+  }
+
+  const acquireOperation = (taskId, leaseOptions = {}) => {
+    if (!publicationTaskIdPattern.test(taskId)) throw new Error('Invalid agent task ID: ' + taskId)
+    const token = randomUUID()
+    const now = Date.now()
+    withTransaction((db) => {
+      const rows = readActiveRows(db, taskId, now)
+      if (rows.some((row) => row.kind === 'deletion')) {
+        throw new HostToolError('CONFLICT', 'Agent task deletion is in progress or requires recovery: ' + taskId)
+      }
+      db.prepare('INSERT INTO host_task_leases (token, task_id, kind, pid, started_at, heartbeat_at, active) VALUES (?, ?, ?, ?, ?, ?, 1)')
+        .run(token, taskId, 'operation', process.pid, now, now)
+    })
+    return startLease({ token, task_id: taskId, kind: 'operation' }, 'operation', leaseOptions)
+  }
+
+  const acquireDeletion = (taskId, leaseOptions = {}) => {
+    if (!publicationTaskIdPattern.test(taskId)) throw new Error('Invalid agent task ID: ' + taskId)
+    const token = randomUUID()
+    const now = Date.now()
+    withTransaction((db) => {
+      const rows = readActiveRows(db, taskId, now)
+      if (rows.some((row) => row.kind === 'operation')) {
+        throw new HostToolError('CONFLICT', 'Cannot delete agent task while an active task operation is in progress: ' + taskId)
+      }
+      if (rows.some((row) => row.kind === 'deletion')) {
+        throw new HostToolError('CONFLICT', 'Agent task deletion is already in progress or requires recovery: ' + taskId)
+      }
+      db.prepare('INSERT INTO host_task_leases (token, task_id, kind, pid, started_at, heartbeat_at, active) VALUES (?, ?, ?, ?, ?, ?, 1)')
+        .run(token, taskId, 'deletion', process.pid, now, now)
+    })
+    return startLease({ token, task_id: taskId, kind: 'deletion' }, 'deletion', leaseOptions)
+  }
+
+  const activeOperationCount = (taskId) => {
+    if (!publicationTaskIdPattern.test(taskId)) return 0
+    const now = Date.now()
+    return withTransaction((db) => readActiveRows(db, taskId, now).filter((row) => row.kind === 'operation').length)
+  }
+
+  const hasActiveDeletion = (taskId) => {
+    if (!publicationTaskIdPattern.test(taskId)) return false
+    const now = Date.now()
+    return withTransaction((db) => readActiveRows(db, taskId, now).some((row) => row.kind === 'deletion'))
+  }
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    for (const lease of activeLeases) {
+      try { clearInterval(lease.heartbeat) } catch { /* best-effort */ }
+    }
+    activeLeases.clear()
+    if (database) {
+      const current = database
+      database = undefined
+      try { current.close() } catch { /* Preserve caller cleanup errors. */ }
+    }
+  }
+
+  return Object.freeze({
+    acquireOperation,
+    acquireDeletion,
+    activeOperationCount,
+    hasActiveDeletion,
+    close,
+  })
+}
+
+function cloudBudgetRecordPath(stateDirectory, taskId) {
+  const digest = createHmac('sha256', 'xxj-cloud-budget-task-path-v1').update(taskId).digest('hex')
+  return join(stateDirectory, 'cloud-budget-' + digest + '.json')
+}
+
+function verifiedCloudBudgetRecord(path, canonicalStateDirectory, taskId, storageKey) {
+  let info
+  try {
+    info = lstatSync(path)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return false
+    throw error
+  }
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) return false
+  const canonical = realpathSync.native(path)
+  if (!sameResolvedPath(dirname(canonical), canonicalStateDirectory) || !isStrictDescendantPath(canonicalStateDirectory, canonical)) return false
+  let envelope
+  try {
+    envelope = JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    return false
+  }
+  const payload = envelope?.payload
+  if (!payload || payload.version !== 1 || payload.taskId !== taskId || !Array.isArray(payload.reservations)) return false
+  const key = typeof storageKey === 'string' ? Buffer.from(storageKey, 'utf8') : storageKey instanceof Uint8Array ? Buffer.from(storageKey) : undefined
+  if (!key || key.length < 32) return false
+  const expected = createHmac('sha256', key).update(JSON.stringify(payload)).digest('hex')
+  if (typeof envelope.mac !== 'string' || !/^[0-9a-f]{64}$/.test(envelope.mac)) return false
+  const expectedBytes = Buffer.from(expected, 'hex')
+  const actualBytes = Buffer.from(envelope.mac, 'hex')
+  return expectedBytes.length === actualBytes.length && timingSafeEqual(expectedBytes, actualBytes)
+}
+
 function validatePublicationCleanupToken(token, directory, outputDirectory) {
   if (!token || typeof token !== 'object' || Array.isArray(token) || typeof token.path !== 'string' || typeof token.canonicalParent !== 'string' || typeof token.canonicalPath !== 'string') {
     throw new Error('Invalid production publication cleanup token; assets were preserved')
@@ -829,6 +1245,7 @@ function resolveConfig(config = {}) {
       if (!cleanupToken) throw new Error('Production publication cleanup token is unavailable; assets were preserved')
       return safelyRemoveAgentDirectory(directory, cleanupToken, { allowMissing: true, label: 'Production assets directory' })
     }),
+    ensureNativeTaskProvenance: config.ensureNativeTaskProvenance,
     requireDelivery: config.requireDelivery ?? false,
     productUnderstandingMode: config.productUnderstandingMode === 'dsh-llm' ? 'dsh-llm' : 'native-session',
     getGuiService: config.getGuiService,
@@ -849,7 +1266,7 @@ function sanitizeServiceUrl(value) {
 }
 
 function wrapTool(name, description, parameters, timeoutMs, tool, options = {}) {
-  const { beforeExecute, transform, render } = options
+  const { beforeExecute, transform, render, taskOperations } = options
   return {
     name,
     description,
@@ -867,19 +1284,65 @@ function wrapTool(name, description, parameters, timeoutMs, tool, options = {}) 
         error.name = 'AbortError'
         throw error
       }
-      return executionContext.run({ signal: exec.signal, agent: exec.agent }, async () => {
-        const prepared = beforeExecute ? await beforeExecute(args, exec) : { args }
-        if (exec.signal?.aborted) {
-          const error = new Error(name + ' was cancelled before the operation could commit')
-          error.name = 'AbortError'
-          throw error
+      const taskId = typeof args?.taskId === 'string' && publicationTaskIdPattern.test(args.taskId) ? args.taskId : undefined
+      let operationLease
+      let operationSignal = exec.signal
+      let leaseController
+      let abortListener
+      let leaseLostError
+      try {
+        if (taskOperations && options.trackTaskOperation !== false && taskId) {
+          leaseController = new AbortController()
+          const abortFromParent = () => leaseController.abort(exec.signal?.reason)
+          if (exec.signal) {
+            if (exec.signal.aborted) leaseController.abort(exec.signal.reason)
+            else exec.signal.addEventListener('abort', abortFromParent, { once: true })
+          }
+          abortListener = () => {
+            if (exec.signal) exec.signal.removeEventListener('abort', abortFromParent)
+          }
+          operationLease = taskOperations.acquire(taskId, {
+            onLost: (error) => {
+              if (leaseLostError) return
+              leaseLostError = new HostToolError('CONFLICT', 'Task operation lease was lost before commit; operation was refused')
+              if (error instanceof Error) leaseLostError.cause = error
+              if (!leaseController.signal.aborted) leaseController.abort(leaseLostError)
+            },
+          })
+          operationSignal = leaseController.signal
         }
-        const value = prepared.persisted ?? await tool.execute(prepared.args, { signal: exec.signal, ...(exec.agent !== undefined ? { agent: exec.agent } : {}) })
-        // Cancellation is cooperative inside the operation. Once it returns,
-        // report its real outcome instead of relabelling a committed result as
-        // aborted merely because the caller's signal fired during the commit.
-        return transform ? transform(value, prepared.args, exec, prepared) : value
-      })
+        const throwIfLeaseLost = () => {
+          if (leaseLostError) throw leaseLostError
+          if (operationLease) operationLease.assertHeld()
+        }
+        return await executionContext.run({ signal: operationSignal, agent: exec.agent }, async () => {
+          const operationExec = operationSignal && operationSignal !== exec.signal ? { ...exec, signal: operationSignal } : exec
+          throwIfLeaseLost()
+          const prepared = beforeExecute ? await beforeExecute(args, operationExec) : { args }
+          throwIfLeaseLost()
+          if (exec.signal?.aborted) {
+            const error = new Error(name + ' was cancelled before the operation could commit')
+            error.name = 'AbortError'
+            throw error
+          }
+          throwIfLeaseLost()
+          const value = prepared.persisted ?? await tool.execute(prepared.args, { signal: operationSignal, ...(exec.agent !== undefined ? { agent: exec.agent } : {}) })
+          // A long operation whose cross-process lease was lost must never report
+          // a committed result. Its AbortSignal was aborted on heartbeat loss so
+          // cooperative state commits fail closed before saving.
+          throwIfLeaseLost()
+          // Cancellation is cooperative inside the operation. Once it returns,
+          // report its real outcome instead of relabelling a committed result as
+          // aborted merely because the caller's signal fired during the commit.
+          return transform ? transform(value, prepared.args, exec, prepared) : value
+        })
+      } finally {
+        try {
+          operationLease?.release()
+        } finally {
+          abortListener?.()
+        }
+      }
     },
   }
 }
@@ -949,6 +1412,7 @@ export function createAgentHostTools(ctx, config = {}) {
     learningStore,
   })
   const cloudBudget = createTaskCloudBudget({ store, stateDirectory: resolved.stateDirectory, storageKey: resolved.storageKey })
+  const taskLeaseStore = createHostTaskLeaseStore(resolved.stateDirectory)
   const understanding = resolved.productUnderstandingMode === 'dsh-llm'
     && typeof ctx.llm?.prepareCall === 'function' && typeof ctx.attachments?.saveImage === 'function'
     ? createDshProductUnderstandingAdapter(ctx)
@@ -965,6 +1429,7 @@ export function createAgentHostTools(ctx, config = {}) {
       if (closed) return
       closed = true
       const cleanupErrors = []
+      try { taskLeaseStore.close() } catch (error) { cleanupErrors.push(error) }
       try { learningStore.close() } catch (error) { cleanupErrors.push(error) }
       try { anchor.close() } catch (error) { cleanupErrors.push(error) }
       try { await releaseImageRuntime(imageRuntimeLease) } catch (error) { cleanupErrors.push(error) }
@@ -1410,6 +1875,8 @@ export function createAgentHostTools(ctx, config = {}) {
       }
       await pending.rollback({ expectedRevision: persisted.revision, expectedPhase: persisted.phase, ...(context.state ? { state: context.state } : {}) })
     }
+    const diskPending = pendingPublicationOnDisk(taskId)
+    if (diskPending) throw new HostToolError('PENDING_PUBLICATION', diskPending)
     const sourceDirectories = new Set(assets.map((asset) => dirname(asset.path)))
     if (sourceDirectories.size !== 1) throw new Error('Production assets must share one staging directory')
     const sourceAssetsDirectory = [...sourceDirectories][0]
@@ -1604,6 +2071,1122 @@ export function createAgentHostTools(ctx, config = {}) {
   // revision. The session model generates them non-deterministically, and the ids a
   // preview lists must still exist when the model signs the plan with its selections.
   const deliveryPlanningPins = new Map()
+
+  // Every task tool keeps an in-process count and a cross-process SQLite lease
+  // so deletion fails closed across tool calls, host instances and processes.
+  // The delete tool itself takes an exclusive cross-process deletion lease.
+  const activeTaskOperations = new Map()
+  const deletingTasks = new Set()
+  const taskOperations = {
+    acquire: (taskId, options = {}) => {
+      if (!publicationTaskIdPattern.test(taskId)) return { release: () => {}, assertHeld: () => {} }
+      if (deletingTasks.has(taskId)) {
+        throw new HostToolError('CONFLICT', 'Cannot run a task operation while agent task deletion is in progress: ' + taskId)
+      }
+      activeTaskOperations.set(taskId, (activeTaskOperations.get(taskId) ?? 0) + 1)
+      let lease
+      let released = false
+      const release = () => {
+        if (released) return
+        released = true
+        const count = activeTaskOperations.get(taskId) ?? 0
+        if (count <= 1) activeTaskOperations.delete(taskId)
+        else activeTaskOperations.set(taskId, count - 1)
+        if (lease) {
+          try {
+            lease.release()
+          } catch (error) {
+            console.warn('[xxj-design] Failed to release host task operation lease: ' + (error instanceof Error ? error.message : String(error)))
+          }
+          lease = undefined
+        }
+      }
+      try {
+        lease = taskLeaseStore.acquireOperation(taskId, { onLost: options.onLost })
+        return {
+          release,
+          assertHeld: () => {
+            if (released) throw new HostToolError('CONFLICT', 'Host task operation lease is no longer active')
+            lease.assertHeld()
+          },
+        }
+      } catch (error) {
+        release()
+        throw error
+      }
+    },
+  }
+
+  const pendingPublicationOnDisk = (taskId) => {
+    const directory = inspectPendingPublicationDirectory(resolved.stateDirectory)
+    if (directory === undefined) return undefined
+    const entries = readdirSync(directory.path)
+    assertPendingPublicationDirectoryToken(directory)
+    const receiptName = taskId + '.json'
+    if (entries.some((name) => name === receiptName || name.startsWith(receiptName + '.'))) {
+      return 'A pending production publication receipt exists on disk for agent task ' + taskId
+    }
+    return undefined
+  }
+
+  const pendingPublicationForTask = (taskId) => {
+    if (pendingPublications.has(taskId)) {
+      return 'A pending production publication receipt is present in memory for agent task ' + taskId
+    }
+    return pendingPublicationOnDisk(taskId)
+  }
+
+  const otherTaskSourceReferences = (canonicalStateRoot, taskId) => {
+    const paths = new Set()
+    const rawTexts = []
+    let uncertain = false
+    let reason
+    const failClosed = (detail) => {
+      uncertain = true
+      reason ??= detail
+    }
+    let entries
+    try {
+      entries = readdirSync(canonicalStateRoot, { withFileTypes: true })
+    } catch (error) {
+      failClosed('Shared-source reference scan could not read the task state directory: ' + (error instanceof Error ? error.message : String(error)))
+      return { paths, rawTexts, uncertain, reason }
+    }
+    for (const entry of entries) {
+      const name = entry.name
+      if (/^agent_task_[a-f0-9]{24}\.intent\.json$/.test(name)) {
+        failClosed('A pending task state intent prevents shared-source ownership verification')
+        continue
+      }
+      if (!/^agent_task_[a-f0-9]{24}\.json$/.test(name) || name === taskId + '.json') continue
+      const path = join(canonicalStateRoot, name)
+      let info
+      try {
+        info = lstatSync(path)
+      } catch (error) {
+        failClosed('Peer task state file could not be inspected for shared-source ownership: ' + (error instanceof Error ? error.message : String(error)))
+        continue
+      }
+      if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
+        failClosed('Unsafe peer task state file prevents shared-source ownership verification')
+        continue
+      }
+      let text
+      try {
+        text = readFileSync(path, 'utf8')
+      } catch (error) {
+        failClosed('Peer task state file could not be read for shared-source ownership: ' + (error instanceof Error ? error.message : String(error)))
+        continue
+      }
+      rawTexts.push(text)
+      try {
+        const parsed = JSON.parse(text)
+        for (const image of Array.isArray(parsed?.sourceImages) ? parsed.sourceImages : []) {
+          if (typeof image?.path === 'string') paths.add(pathComparisonKey(image.path))
+        }
+      } catch {
+        failClosed('Peer task state file is corrupt and cannot be verified for shared-source ownership')
+      }
+    }
+    return { paths, rawTexts, uncertain, reason }
+  }
+
+  const cleanupDeletedTaskArtifacts = async ({ taskId, state, assertOwnership, lock }) => {
+    const removed = []
+    const preserved = []
+    const warnings = []
+    const report = { removed, preserved, warnings }
+    const preserve = (item, reason, ownership) => {
+      preserved.push({ item: String(item), reason: String(reason), ...(ownership ? { ownership } : {}) })
+    }
+    const warn = (message) => { warnings.push(String(message)) }
+    const assertDeletionHeld = async () => {
+      if (!lock || typeof lock.assertHeld !== 'function') {
+        throw new HostToolError('CONFLICT', 'Task deletion lease is unavailable; deletion was refused')
+      }
+      lock.assertHeld()
+      await assertOwnership()
+    }
+
+    pendingUserAnswers.delete(taskId)
+    deliveryPlanningPins.delete(taskId)
+
+    const pending = pendingPublicationForTask(taskId)
+    if (pending) {
+      preserve('task-artifacts', pending + '; task artifacts were preserved', 'blocked')
+      warn('Task artifact cleanup was skipped because a pending production publication receipt exists')
+      return report
+    }
+
+    const stateRoot = resolved.stateDirectory
+    const outputRoot = resolved.outputDirectory
+    const packageRoot = resolved.packageDirectory
+    let canonicalStateRoot
+    try {
+      canonicalStateRoot = assertRealDirectoryChainSync(stateRoot, 'Agent state directory')
+    } catch (error) {
+      preserve('task-artifacts', error instanceof Error ? error.message : String(error), 'unsafe')
+      warn('Task artifact cleanup could not verify the agent state directory')
+      return report
+    }
+
+    const outputRootUsable = () => {
+      try {
+        const canonical = assertRealDirectoryChainSync(outputRoot, 'Agent output directory')
+        const current = lstatSync(outputRoot)
+        if (canonical !== outputCanonicalDirectory || current.isSymbolicLink() || !current.isDirectory()
+          || current.dev !== outputRootInfo.dev || current.ino !== outputRootInfo.ino) {
+          throw new Error('Agent output directory changed; output artifacts were preserved')
+        }
+        return true
+      } catch (error) {
+        preserve('output-artifacts', error instanceof Error ? error.message : String(error), 'unsafe')
+        warn('Task output artifacts were preserved because the output directory could not be verified')
+        return false
+      }
+    }
+
+    const removeTaskDirectory = async (root, label) => {
+      await assertDeletionHeld()
+      const rootPath = resolve(root)
+      const target = join(rootPath, taskId)
+      if (dirname(target) !== rootPath || basename(target) !== taskId) {
+        preserve(label, 'Task directory path is outside its controlled root; preserved', 'unsafe')
+        warn('Preserved ' + label + ': task directory path is outside its controlled root')
+        return
+      }
+      let rootCanonical
+      try {
+        rootCanonical = assertRealDirectoryChainSync(rootPath, label + ' root')
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return
+        preserve(label, error instanceof Error ? error.message : String(error), 'unsafe')
+        warn('Preserved ' + label + ': its root directory could not be verified')
+        return
+      }
+      let info
+      try {
+        info = lstatSync(target)
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return
+        preserve(label, error instanceof Error ? error.message : String(error), 'unverified')
+        warn('Preserved ' + label + ': target could not be inspected')
+        return
+      }
+      if (info.isSymbolicLink() || !info.isDirectory()) {
+        preserve(label, 'Target is not a real directory; preserved', 'unsafe')
+        warn('Preserved ' + label + ': target is not a real directory')
+        return
+      }
+      const canonicalTarget = realpathSync.native(target)
+      if (!sameResolvedPath(dirname(canonicalTarget), rootCanonical) || basename(canonicalTarget) !== taskId) {
+        preserve(label, 'Target canonical path is outside its verified parent; preserved', 'unsafe')
+        warn('Preserved ' + label + ': canonical path escaped its root')
+        return
+      }
+      let token
+      try {
+        token = await resolved.createAgentDirectoryCleanupToken(target, rootCanonical, label)
+      } catch (error) {
+        preserve(label, error instanceof Error ? error.message : String(error), 'unsafe')
+        warn('Preserved ' + label + ': cleanup token could not be created')
+        return
+      }
+      await assertDeletionHeld()
+      try {
+        await safelyRemoveAgentDirectory(target, token, { allowMissing: true, label })
+        removed.push(label)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        preserve(label, message, 'cleanup-failed')
+        warn('Task artifact cleanup failed for ' + label + ': ' + message)
+      }
+    }
+
+    if (state) {
+      const expectedProduction = resolve(outputRoot, 'production', taskId)
+      const productionRoot = resolve(outputRoot, 'production')
+      const sharedLegacyProduction = resolve(outputRoot, 'production', 'assets')
+      const sharedAssets = []
+      const externalAssets = []
+      const outsideAssets = []
+      for (const asset of Array.isArray(state.assets) ? state.assets : []) {
+        if (typeof asset?.path !== 'string') continue
+        const assetPath = resolve(asset.path)
+        if (isStrictDescendantPath(expectedProduction, assetPath)) continue
+        const label = typeof asset.assetId === 'string' ? asset.assetId : 'asset'
+        if (isStrictDescendantPath(sharedLegacyProduction, assetPath)) sharedAssets.push(label)
+        else if (!isStrictDescendantPath(productionRoot, assetPath)) externalAssets.push(label)
+        else outsideAssets.push(label)
+      }
+      if (sharedAssets.length > 0) {
+        preserve('production-assets', 'Recorded production assets are in the shared legacy production directory; preserved', 'shared')
+        warn('Preserved shared legacy production assets: ' + sharedAssets.join(', '))
+      }
+      if (externalAssets.length > 0) {
+        preserve('production-assets', 'Recorded production assets are external to the host production directory; preserved', 'external')
+        warn('Preserved external production assets: ' + externalAssets.join(', '))
+      }
+      if (outsideAssets.length > 0) {
+        preserve('production-assets', 'Recorded production assets are outside the task-isolated production directory; preserved', 'unverified')
+        warn('Preserved production assets outside the task-isolated directory: ' + outsideAssets.join(', '))
+      }
+      const expectedSamples = resolve(outputRoot, 'samples', taskId)
+      const samplesRoot = resolve(outputRoot, 'samples')
+      const outsideSamples = []
+      const externalSamples = []
+      for (const [productId, reviews] of Object.entries(state.directionReviews ?? {})) {
+        for (const review of Array.isArray(reviews) ? reviews : []) {
+          if (typeof review?.imagePath !== 'string') continue
+          const samplePath = resolve(review.imagePath)
+          if (isStrictDescendantPath(expectedSamples, samplePath)) continue
+          if (!isStrictDescendantPath(samplesRoot, samplePath)) externalSamples.push(productId)
+          else outsideSamples.push(productId)
+        }
+      }
+      if (externalSamples.length > 0) {
+        preserve('direction-samples', 'Recorded direction samples are external to the host sample directory; preserved', 'external')
+        warn('Preserved external direction samples: ' + [...new Set(externalSamples)].join(', '))
+      }
+      if (outsideSamples.length > 0) {
+        preserve('direction-samples', 'Recorded direction samples are outside the task-isolated sample directory; preserved', 'unverified')
+        warn('Preserved direction samples outside the task-isolated directory: ' + [...new Set(outsideSamples)].join(', '))
+      }
+      if (typeof state.packagePath === 'string') {
+        const expectedPackage = resolve(packageRoot, taskId)
+        if (!sameResolvedPath(state.packagePath, expectedPackage)) {
+          const recordedPackage = resolve(state.packagePath)
+          const packageOutsideRoot = !isStrictDescendantPath(resolve(packageRoot), recordedPackage)
+          preserve(
+            'delivery-package',
+            packageOutsideRoot
+              ? 'Recorded package path is external to the host package directory; preserved'
+              : 'Recorded package path is outside the verified task package directory; preserved',
+            packageOutsideRoot ? 'external' : 'unverified',
+          )
+          warn('Preserved delivery package outside the task package directory for task ' + taskId)
+        }
+      }
+    }
+
+    if (outputRootUsable()) {
+      await removeTaskDirectory(join(outputRoot, 'production'), 'production-assets')
+      await removeTaskDirectory(join(outputRoot, 'samples'), 'direction-samples')
+      await removeTaskDirectory(join(outputRoot, 'detail-pages'), 'detail-pages')
+
+      const directionSamplesRoot = join(outputRoot, 'samples')
+      let canonicalSamplesRoot
+      try {
+        canonicalSamplesRoot = assertRealDirectoryChainSync(directionSamplesRoot, 'Direction sample root')
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+          preserve('direction-staging', error instanceof Error ? error.message : String(error), 'unsafe')
+          warn('Preserved direction staging: its root could not be verified')
+        }
+      }
+      if (canonicalSamplesRoot) {
+        let sampleEntries = []
+        try {
+          sampleEntries = readdirSync(canonicalSamplesRoot)
+        } catch (error) {
+          preserve('direction-staging', error instanceof Error ? error.message : String(error), 'unverified')
+          warn('Preserved direction staging: its directory could not be scanned')
+        }
+        for (const name of sampleEntries) {
+          if (!name.startsWith('.' + taskId + '-') || !name.includes('-staging-')) continue
+          await assertDeletionHeld()
+          const target = join(canonicalSamplesRoot, name)
+          let info
+          try {
+            info = lstatSync(target)
+          } catch (error) {
+            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+            preserve('direction-staging:' + name, error instanceof Error ? error.message : String(error), 'unverified')
+            warn('Preserved direction staging that could not be inspected: ' + name)
+            continue
+          }
+          if (info.isSymbolicLink() || !info.isDirectory()) {
+            preserve('direction-staging:' + name, 'Direction staging path is not a real directory; preserved', 'unsafe')
+            warn('Preserved unsafe direction staging path: ' + name)
+            continue
+          }
+          const canonicalTarget = realpathSync.native(target)
+          if (!sameResolvedPath(dirname(canonicalTarget), canonicalSamplesRoot)) {
+            preserve('direction-staging:' + name, 'Direction staging canonical path escaped its root; preserved', 'unsafe')
+            warn('Preserved direction staging with unsafe canonical path: ' + name)
+            continue
+          }
+          let token
+          try {
+            token = await resolved.createAgentDirectoryCleanupToken(target, canonicalSamplesRoot, 'Direction sample staging directory')
+          } catch (error) {
+            preserve('direction-staging:' + name, error instanceof Error ? error.message : String(error), 'unsafe')
+            warn('Preserved direction staging: cleanup token could not be created for ' + name)
+            continue
+          }
+          await assertDeletionHeld()
+          try {
+            await safelyRemoveAgentDirectory(target, token, { allowMissing: true, label: 'Direction sample staging directory' })
+            if (!removed.includes('direction-staging')) removed.push('direction-staging')
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            preserve('direction-staging:' + name, message, 'cleanup-failed')
+            warn('Direction staging cleanup failed for ' + name + ': ' + message)
+          }
+        }
+      }
+
+      let outputEntries = []
+      try {
+        outputEntries = readdirSync(outputRoot)
+      } catch (error) {
+        preserve('production-staging', error instanceof Error ? error.message : String(error), 'unverified')
+        warn('Preserved production staging: output directory could not be scanned')
+      }
+      const productionStaging = outputEntries.filter((name) => name.startsWith('.agent-production-staging-'))
+      if (productionStaging.length > 0) {
+        preserve(
+          'production-staging',
+          'Crash-left production staging directories have no verifiable task ownership; preserved: ' + productionStaging.join(', '),
+          'unverified',
+        )
+        warn('Preserved crash-left production staging directories with unverified ownership: ' + productionStaging.join(', '))
+      }
+    }
+    await removeTaskDirectory(packageRoot, 'delivery-package')
+
+    const sourceStagingImports = new Map()
+    const handledPrivateDirectories = new Set()
+    if (state && Array.isArray(state.sourceImages) && state.sourceImages.length > 0) {
+      const privateRoots = [
+        { name: 'session-source', label: 'native-source-copies' },
+        { name: 'gui-uploads', label: 'gui-upload-source-copies' },
+      ]
+      const otherReferences = otherTaskSourceReferences(canonicalStateRoot, taskId)
+      const buckets = new Map()
+      for (const image of state.sourceImages) {
+        const imageId = typeof image?.id === 'string' ? image.id : 'source-image'
+        const rawPath = image?.path
+        if (typeof rawPath !== 'string' || !rawPath.trim() || !isAbsolute(rawPath)) {
+          preserve('source-image:' + imageId, 'Source image path is outside host-controlled directories; preserved', 'unverified')
+          continue
+        }
+        const resolvedPath = resolve(rawPath)
+        const matchedRoot = privateRoots.find((candidate) => isStrictDescendantPath(join(stateRoot, candidate.name), resolvedPath))
+        if (!matchedRoot) {
+          preserve('source-image:' + imageId, 'External source image is outside the task state directories; preserved', 'external')
+          continue
+        }
+        let stagingCandidate
+        if (matchedRoot.name === 'session-source') {
+          const relativeSource = relative(join(stateRoot, 'session-source'), resolvedPath)
+          const segments = relativeSource.split(sep).filter(Boolean)
+          if (segments.length === 2 && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(segments[0])) stagingCandidate = segments[0]
+        }
+        const recordStagingImport = (blockedReason, blockedOwnership) => {
+          if (matchedRoot.name !== 'session-source' || stagingCandidate === undefined) return
+          let entry = sourceStagingImports.get(stagingCandidate)
+          if (!entry) {
+            entry = { expectedKeys: new Set(), blockedReason: undefined, blockedOwnership: undefined }
+            sourceStagingImports.set(stagingCandidate, entry)
+          }
+          if (typeof image.id === 'string' && typeof image.hash === 'string') entry.expectedKeys.add(image.id + ':' + image.hash)
+          if (blockedReason && !entry.blockedReason) {
+            entry.blockedReason = blockedReason
+            entry.blockedOwnership = blockedOwnership ?? 'unverified'
+          }
+        }
+        if (matchedRoot.name === 'session-source' && stagingCandidate === undefined) {
+          preserve('source-image:' + imageId, 'Source image is not inside a private per-import staging directory; preserved', 'unverified')
+          warn('Preserved source image ' + imageId + ': it is not inside a private staging directory')
+          continue
+        }
+        recordStagingImport()
+        if (otherReferences.uncertain) {
+          recordStagingImport(otherReferences.reason ?? 'Shared-source reference scan is uncertain', 'unverified')
+          preserve('source-image:' + imageId, (otherReferences.reason ?? 'Shared-source reference scan is uncertain') + '; source image preserved', 'unverified')
+          warn('Preserved source image ' + imageId + ': shared-source ownership could not be verified')
+          continue
+        }
+        let info
+        try {
+          info = lstatSync(resolvedPath)
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+          recordStagingImport('Source image could not be inspected', 'unverified')
+          preserve('source-image:' + imageId, error instanceof Error ? error.message : String(error), 'unverified')
+          warn('Preserved source image ' + imageId + ': it could not be inspected')
+          continue
+        }
+        if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
+          recordStagingImport('Source image is not a regular single-link file', 'unsafe')
+          preserve('source-image:' + imageId, 'Source image is not a regular single-link file; preserved', 'unsafe')
+          warn('Preserved source image ' + imageId + ': it is not a regular single-link file')
+          continue
+        }
+        let canonicalPrivateRoot
+        try {
+          canonicalPrivateRoot = assertRealDirectoryChainSync(join(stateRoot, matchedRoot.name), matchedRoot.label + ' root')
+        } catch (error) {
+          recordStagingImport('Source image controlled root could not be verified', 'unsafe')
+          preserve('source-image:' + imageId, error instanceof Error ? error.message : String(error), 'unsafe')
+          warn('Preserved source image ' + imageId + ': its controlled root could not be verified')
+          continue
+        }
+        const canonicalFile = realpathSync.native(resolvedPath)
+        const canonicalParent = dirname(canonicalFile)
+        const parentName = basename(canonicalParent)
+        if (!sameResolvedPath(dirname(canonicalParent), canonicalPrivateRoot)
+          || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(parentName)) {
+          recordStagingImport('Source image is not inside a verified private staging directory', 'unverified')
+          preserve('source-image:' + imageId, 'Source image is not inside a private per-import staging directory; preserved', 'unverified')
+          warn('Preserved source image ' + imageId + ': it is not inside a private staging directory')
+          continue
+        }
+        const expectedHash = typeof image.hash === 'string' && /^[a-f0-9]{64}$/.test(image.hash) ? image.hash : undefined
+        if (expectedHash === undefined) {
+          recordStagingImport('Signed task source hash is missing or invalid', 'unverified')
+          preserve('source-image:' + imageId, 'Source image hash is missing from the signed task state; preserved', 'unverified')
+          warn('Preserved source image ' + imageId + ': signed task hash is unavailable')
+          continue
+        }
+        let currentHash
+        try {
+          currentHash = sha256(readFileSync(resolvedPath))
+        } catch (error) {
+          recordStagingImport('Source image content could not be verified', 'unverified')
+          preserve('source-image:' + imageId, 'Source image content could not be verified: ' + (error instanceof Error ? error.message : String(error)), 'unverified')
+          warn('Preserved source image ' + imageId + ': content could not be verified')
+          continue
+        }
+        if (currentHash !== expectedHash) {
+          recordStagingImport('Source image hash does not match signed task state', 'unverified')
+          preserve('source-image:' + imageId, 'Source image hash does not match the signed task state; preserved', 'unverified')
+          warn('Preserved source image ' + imageId + ': hash does not match the signed task state')
+          continue
+        }
+        if (otherReferences.paths.has(pathComparisonKey(resolvedPath))
+          || otherReferences.rawTexts.some((text) => text.includes(parentName))) {
+          recordStagingImport('Source image copy may be shared with another task', 'shared')
+          preserve('source-image:' + imageId, 'Source image copy may be shared with another task; preserved', 'shared')
+          continue
+        }
+        let bucket = buckets.get(matchedRoot.name)
+        if (!bucket) {
+          bucket = { label: matchedRoot.label, canonicalRoot: canonicalPrivateRoot, dirs: new Map() }
+          buckets.set(matchedRoot.name, bucket)
+        }
+        if (!bucket.dirs.has(canonicalParent)) bucket.dirs.set(canonicalParent, [])
+        bucket.dirs.get(canonicalParent).push({
+          id: imageId,
+          hash: typeof image.hash === 'string' ? image.hash : undefined,
+          path: resolvedPath,
+          canonicalPath: canonicalFile,
+        })
+      }
+      for (const bucket of buckets.values()) {
+        let removedForBucket = false
+        for (const [directoryPath, files] of bucket.dirs) {
+          handledPrivateDirectories.add(directoryPath)
+          for (const file of files) {
+            await assertDeletionHeld()
+            try {
+              const beforeInfo = lstatSync(file.path)
+              if (beforeInfo.isSymbolicLink() || !beforeInfo.isFile() || beforeInfo.nlink !== 1) {
+                preserve('source-image:' + file.id, 'Private source copy changed before cleanup; preserved', 'unsafe')
+                warn('Preserved private source copy that changed before deletion: ' + file.id)
+                continue
+              }
+              const beforeCanonical = realpathSync.native(file.path)
+              if (beforeCanonical !== file.canonicalPath || !isStrictDescendantPath(bucket.canonicalRoot, beforeCanonical)) {
+                preserve('source-image:' + file.id, 'Private source copy path changed before cleanup; preserved', 'unsafe')
+                warn('Preserved private source copy with changed canonical path: ' + file.id)
+                continue
+              }
+              const beforeHash = sha256(readFileSync(file.path))
+              if (beforeHash !== file.hash) {
+                preserve('source-image:' + file.id, 'Private source copy hash does not match signed task state; preserved', 'unverified')
+                warn('Preserved private source copy whose hash no longer matches signed task state: ' + file.id)
+                continue
+              }
+              await assertDeletionHeld()
+              const current = lstatSync(file.path)
+              if (current.isSymbolicLink() || !current.isFile() || current.nlink !== 1
+                || current.dev !== beforeInfo.dev || current.ino !== beforeInfo.ino) {
+                preserve('source-image:' + file.id, 'Private source copy identity changed before deletion; preserved', 'unsafe')
+                warn('Preserved private source copy whose identity changed before deletion: ' + file.id)
+                continue
+              }
+              const canonical = realpathSync.native(file.path)
+              if (canonical !== file.canonicalPath || !isStrictDescendantPath(bucket.canonicalRoot, canonical)) {
+                preserve('source-image:' + file.id, 'Private source copy path changed before deletion; preserved', 'unsafe')
+                warn('Preserved private source copy with changed canonical path before deletion: ' + file.id)
+                continue
+              }
+              if (sha256(readFileSync(file.path)) !== file.hash) {
+                preserve('source-image:' + file.id, 'Private source copy content changed before deletion; preserved', 'unverified')
+                warn('Preserved private source copy whose content changed before deletion: ' + file.id)
+                continue
+              }
+              unlinkSync(file.path)
+              removedForBucket = true
+            } catch (error) {
+              if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+              const message = error instanceof Error ? error.message : String(error)
+              if (/Task deletion lock|lost/i.test(message)) throw error
+              preserve('source-image:' + file.id, message, 'cleanup-failed')
+              warn('Private source copy cleanup failed for ' + file.id + ': ' + message)
+            }
+          }
+          let directoryInfo
+          try {
+            directoryInfo = lstatSync(directoryPath)
+            if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
+              preserve('private-source-directory', 'Private source directory changed into an unsafe path; preserved', 'unsafe')
+              warn('Preserved unsafe private source directory path')
+            }
+          } catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+              preserve('private-source-directory', error instanceof Error ? error.message : String(error), 'unverified')
+            }
+            directoryInfo = undefined
+          }
+          await assertDeletionHeld()
+          try {
+            if (directoryInfo !== undefined) {
+              const current = lstatSync(directoryPath)
+              if (current.isSymbolicLink() || !current.isDirectory()
+                || current.dev !== directoryInfo.dev || current.ino !== directoryInfo.ino
+                || !sameResolvedPath(realpathSync.native(directoryPath), directoryPath)) {
+                preserve('private-source-directory', 'Private source directory identity changed before cleanup; preserved', 'unsafe')
+                warn('Preserved private source directory whose identity changed before cleanup')
+                throw Object.assign(new Error('directory identity changed'), { code: 'IDENTITY_CHANGED' })
+              }
+            }
+            const remaining = readdirSync(directoryPath)
+            if (remaining.length === 0) {
+              rmdirSync(directoryPath)
+            } else if (files.some((file) => !existsSync(file.path))) {
+              preserve('private-source-directory', 'Private source directory contains unreferenced files; preserved', 'unverified')
+              warn('Preserved private source directory with unreferenced files')
+            }
+          } catch (error) {
+            if (error instanceof Error && 'code' in error && error.code === 'IDENTITY_CHANGED') continue
+            if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+              const message = error instanceof Error ? error.message : String(error)
+              if (/Task deletion lock|lost/i.test(message)) throw error
+              preserve('private-source-directory', message, 'cleanup-failed')
+              warn('Private source directory cleanup incomplete: ' + message)
+            }
+          }
+        }
+        if (removedForBucket && !removed.includes(bucket.label)) removed.push(bucket.label)
+      }
+      let canonicalSessionSourceRoot
+      try {
+        canonicalSessionSourceRoot = assertRealDirectoryChainSync(join(stateRoot, 'session-source'), 'Native session source')
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+          preserve('private-source-directory', error instanceof Error ? error.message : String(error), 'unsafe')
+          warn('Preserved native source directories: their root could not be verified')
+        }
+      }
+      if (canonicalSessionSourceRoot) {
+        for (const [stagingId, entry] of sourceStagingImports) {
+          const directoryPath = join(canonicalSessionSourceRoot, stagingId)
+          if (handledPrivateDirectories.has(directoryPath)) continue
+          await assertDeletionHeld()
+          let info
+          try {
+            info = lstatSync(directoryPath)
+          } catch (error) {
+            if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+            preserve('private-source-directory:' + stagingId, error instanceof Error ? error.message : String(error), 'unverified')
+            warn('Preserved native source directory that could not be inspected: ' + stagingId)
+            continue
+          }
+          if (info.isSymbolicLink() || !info.isDirectory()) {
+            preserve('private-source-directory:' + stagingId, 'Native source staging path is not a real directory; preserved', 'unsafe')
+            warn('Preserved unsafe native source staging path: ' + stagingId)
+            continue
+          }
+          const canonical = realpathSync.native(directoryPath)
+          if (!sameResolvedPath(dirname(canonical), canonicalSessionSourceRoot)) {
+            preserve('private-source-directory:' + stagingId, 'Native source staging canonical path escaped its root; preserved', 'unsafe')
+            warn('Preserved native source staging directory with unsafe canonical path: ' + stagingId)
+            continue
+          }
+          if (entry.blockedReason) {
+            preserve('private-source-directory:' + stagingId, entry.blockedReason + '; preserved', entry.blockedOwnership ?? 'unverified')
+            warn('Preserved native source staging directory: ' + entry.blockedReason)
+            continue
+          }
+          try {
+            const remaining = readdirSync(canonical)
+            if (remaining.length === 0) {
+              rmdirSync(canonical)
+              if (!removed.includes('native-source-copies')) removed.push('native-source-copies')
+            } else {
+              preserve('private-source-directory:' + stagingId, 'Private source directory contains unreferenced files; preserved', 'unverified')
+              warn('Preserved private source directory with unreferenced files')
+            }
+          } catch (error) {
+            if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+              const message = error instanceof Error ? error.message : String(error)
+              if (/Task deletion lock|lost/i.test(message)) throw error
+              preserve('private-source-directory:' + stagingId, message, 'cleanup-failed')
+              warn('Private source directory cleanup incomplete: ' + message)
+            }
+          }
+        }
+      }
+    }
+
+    const provenanceRootPath = join(stateRoot, 'session-source-provenance')
+    let provenanceRoot
+    try {
+      provenanceRoot = assertRealDirectoryChainSync(provenanceRootPath, 'Native image provenance')
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') provenanceRoot = undefined
+      else {
+        preserve('native-provenance', error instanceof Error ? error.message : String(error), 'unsafe')
+        warn('Preserved native provenance: its directory could not be verified')
+        provenanceRoot = undefined
+      }
+    }
+    if (provenanceRoot) {
+      let entries = []
+      try {
+        entries = readdirSync(provenanceRoot)
+      } catch (error) {
+        preserve('native-provenance', error instanceof Error ? error.message : String(error), 'unverified')
+        warn('Preserved native provenance: its directory could not be scanned')
+      }
+      const signedSourceKeys = state && Array.isArray(state.sourceImages)
+        ? new Set(state.sourceImages
+          .filter((image) => typeof image?.id === 'string' && typeof image?.hash === 'string' && /^[a-f0-9]{64}$/.test(image.hash))
+          .map((image) => image.id + ':' + image.hash))
+        : undefined
+      let removedAny = false
+      for (const name of entries) {
+        if (!name.startsWith(taskId + '-') || !name.endsWith('.json')) continue
+        await assertDeletionHeld()
+        const path = join(provenanceRoot, name)
+        let info
+        try {
+          info = lstatSync(path)
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+          preserve('native-provenance:' + name, error instanceof Error ? error.message : String(error), 'unverified')
+          warn('Preserved native provenance file that could not be inspected: ' + name)
+          continue
+        }
+        if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
+          preserve('native-provenance:' + name, 'Provenance file is not a regular single-link file; preserved', 'unsafe')
+          warn('Preserved unsafe native provenance file: ' + name)
+          continue
+        }
+        const canonical = realpathSync.native(path)
+        if (!sameResolvedPath(dirname(canonical), provenanceRoot)) {
+          preserve('native-provenance:' + name, 'Provenance file canonical path escaped its directory; preserved', 'unsafe')
+          warn('Preserved native provenance file with unsafe canonical path: ' + name)
+          continue
+        }
+        let rawText
+        let parsed
+        try {
+          rawText = readFileSync(path, 'utf8')
+          parsed = JSON.parse(rawText)
+        } catch {
+          preserve('native-provenance:' + name, 'Provenance file is unreadable; preserved', 'unverified')
+          warn('Preserved unreadable native provenance file: ' + name)
+          continue
+        }
+        const importId = name.slice(0, -'.json'.length)
+        if (!parsed || parsed.version !== 1 || parsed.importId !== importId
+          || !importId.startsWith(taskId + '-') || !Array.isArray(parsed.references)) {
+          preserve('native-provenance:' + name, 'Provenance file shape or task binding is unverified; preserved', 'unverified')
+          warn('Preserved unverified native provenance file: ' + name)
+          continue
+        }
+        if (signedSourceKeys) {
+          const refKeys = parsed.references.map((reference) => (typeof reference?.id === 'string' && typeof reference?.sourceHash === 'string'
+            ? reference.id + ':' + reference.sourceHash : undefined))
+          const refsMatchState = refKeys.length > 0 && new Set(refKeys).size === refKeys.length
+            && refKeys.every((key) => key !== undefined && signedSourceKeys.has(key))
+          if (!refsMatchState) {
+            preserve('native-provenance:' + name, 'Provenance references do not match the signed task source hashes; preserved', 'unverified')
+            warn('Preserved native provenance whose hashes do not match the signed task state: ' + name)
+            continue
+          }
+        }
+        try {
+          await assertDeletionHeld()
+          const current = lstatSync(path)
+          if (current.isSymbolicLink() || !current.isFile() || current.nlink !== 1
+            || current.dev !== info.dev || current.ino !== info.ino) {
+            preserve('native-provenance:' + name, 'Provenance file identity changed before deletion; preserved', 'unsafe')
+            warn('Preserved native provenance file whose identity changed: ' + name)
+            continue
+          }
+          if (realpathSync.native(path) !== canonical || readFileSync(path, 'utf8') !== rawText) {
+            preserve('native-provenance:' + name, 'Provenance file changed before deletion; preserved', 'unsafe')
+            warn('Preserved native provenance file whose content changed: ' + name)
+            continue
+          }
+          unlinkSync(path)
+          removedAny = true
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (/Task deletion lock|lost/i.test(message)) throw error
+          preserve('native-provenance:' + name, message, 'cleanup-failed')
+          warn('Native provenance cleanup failed for ' + name + ': ' + message)
+        }
+      }
+      if (removedAny) removed.push('native-provenance')
+      let removedStagingAny = false
+      for (const [stagingId, stagingEntry] of sourceStagingImports) {
+        const name = 'native-' + stagingId + '.json'
+        const path = join(provenanceRoot, name)
+        await assertDeletionHeld()
+        let info
+        try {
+          info = lstatSync(path)
+        } catch (error) {
+          if (error instanceof Error && 'code' in error && error.code === 'ENOENT') continue
+          preserve('native-staging-provenance:' + name, error instanceof Error ? error.message : String(error), 'unverified')
+          warn('Preserved native staging provenance file that could not be inspected: ' + name)
+          continue
+        }
+        if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
+          preserve('native-staging-provenance:' + name, 'Staging provenance file is not a regular single-link file; preserved', 'unsafe')
+          warn('Preserved unsafe native staging provenance file: ' + name)
+          continue
+        }
+        const canonical = realpathSync.native(path)
+        if (!sameResolvedPath(dirname(canonical), provenanceRoot)) {
+          preserve('native-staging-provenance:' + name, 'Staging provenance canonical path escaped its directory; preserved', 'unsafe')
+          warn('Preserved native staging provenance file with unsafe canonical path: ' + name)
+          continue
+        }
+        if (stagingEntry.blockedReason) {
+          preserve('native-staging-provenance:' + name, stagingEntry.blockedReason + '; staging provenance preserved', stagingEntry.blockedOwnership ?? 'unverified')
+          warn('Preserved native staging provenance file: ' + stagingEntry.blockedReason)
+          continue
+        }
+        const expectedKeys = stagingEntry.expectedKeys
+        if (expectedKeys.size === 0) {
+          preserve('native-staging-provenance:' + name, 'Staging provenance cannot be bound to persisted task source images; preserved', 'unverified')
+          warn('Preserved unverified native staging provenance file: ' + name)
+          continue
+        }
+        let rawText
+        let parsed
+        try {
+          rawText = readFileSync(path, 'utf8')
+          parsed = JSON.parse(rawText)
+        } catch {
+          preserve('native-staging-provenance:' + name, 'Staging provenance file is unreadable; preserved', 'unverified')
+          warn('Preserved unreadable native staging provenance file: ' + name)
+          continue
+        }
+        const importId = name.slice(0, -'.json'.length)
+        const keys = Array.isArray(parsed?.references)
+          ? parsed.references.map((reference) => (typeof reference?.id === 'string' && typeof reference?.sourceHash === 'string'
+            ? reference.id + ':' + reference.sourceHash : undefined))
+          : []
+        const validShape = parsed && parsed.version === 1 && parsed.importId === importId
+          && typeof parsed.sessionId === 'string'
+          && keys.length === expectedKeys.size && keys.every((key) => key !== undefined && expectedKeys.has(key))
+          && new Set(keys).size === keys.length
+        if (!validShape) {
+          preserve('native-staging-provenance:' + name, 'Staging provenance shape or source binding is unverified; preserved', 'unverified')
+          warn('Preserved unverified native staging provenance file: ' + name)
+          continue
+        }
+        try {
+          await assertDeletionHeld()
+          const current = lstatSync(path)
+          if (current.isSymbolicLink() || !current.isFile() || current.nlink !== 1
+            || current.dev !== info.dev || current.ino !== info.ino) {
+            preserve('native-staging-provenance:' + name, 'Staging provenance identity changed before deletion; preserved', 'unsafe')
+            warn('Preserved native staging provenance file whose identity changed: ' + name)
+            continue
+          }
+          if (realpathSync.native(path) !== canonical || readFileSync(path, 'utf8') !== rawText) {
+            preserve('native-staging-provenance:' + name, 'Staging provenance changed before deletion; preserved', 'unsafe')
+            warn('Preserved native staging provenance file whose content changed: ' + name)
+            continue
+          }
+          unlinkSync(path)
+          removedStagingAny = true
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (/Task deletion lock|lost/i.test(message)) throw error
+          preserve('native-staging-provenance:' + name, message, 'cleanup-failed')
+          warn('Native staging provenance cleanup failed for ' + name + ': ' + message)
+        }
+      }
+      if (removedStagingAny) removed.push('native-staging-provenance')
+    }
+
+    await assertDeletionHeld()
+    const budgetPath = cloudBudgetRecordPath(stateRoot, taskId)
+    let budgetInfo
+    try {
+      budgetInfo = lstatSync(budgetPath)
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) {
+        preserve('cloud-budget', error instanceof Error ? error.message : String(error), 'unverified')
+        warn('Preserved task cloud budget record: it could not be inspected')
+      }
+    }
+    if (budgetInfo !== undefined) {
+      let verifiedBudget = false
+      try {
+        verifiedBudget = verifiedCloudBudgetRecord(budgetPath, canonicalStateRoot, taskId, resolved.storageKey)
+      } catch {
+        verifiedBudget = false
+      }
+      preserve(
+        'cloud-budget',
+        verifiedBudget
+          ? 'Task cloud budget ledger is retained as spend and replay evidence; preserved by deletion policy'
+          : 'Task cloud budget record exists and is retained as budget evidence; preserved',
+        verifiedBudget ? 'shared' : 'unverified',
+      )
+      if (!verifiedBudget) warn('Preserved task cloud budget record that could not be verified')
+    }
+
+    return report
+  }
+
+  const validateDeleteAgentTaskArgs = (args) => {
+    if (!args || typeof args !== 'object' || Array.isArray(args)) {
+      throw new HostToolError('INVALID_INPUT', 'delete_agent_task requires an object with taskId and expectedRevision')
+    }
+    const keys = Object.keys(args)
+    if (keys.length !== 2 || !keys.includes('taskId') || !keys.includes('expectedRevision')) {
+      throw new HostToolError('INVALID_INPUT', 'delete_agent_task accepts exactly taskId and expectedRevision; deletion confirmation must come from the user through the host question service')
+    }
+    if (typeof args.taskId !== 'string' || !publicationTaskIdPattern.test(args.taskId)) {
+      throw new HostToolError('INVALID_INPUT', 'taskId must be a valid agent task id')
+    }
+    if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 0) {
+      throw new HostToolError('INVALID_INPUT', 'expectedRevision must be a non-negative safe integer')
+    }
+    return { taskId: args.taskId, expectedRevision: args.expectedRevision }
+  }
+
+  const deleteAgentTaskTool = {
+    name: 'delete_agent_task',
+    description: 'Permanently delete one agent task after obtaining explicit confirmation from the real user for that exact task and revision. Never accepts a model-provided confirmation; fails closed on active task operations or pending production publication receipts, preserves external originals, shared ledgers, task budget records and artifacts whose ownership cannot be verified, and reports removed/preserved items.',
+    sideEffects: 'local-write',
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          status: { type: 'string' },
+          taskId: { type: 'string' },
+          deletedRevision: { type: 'integer' },
+          tombstone: { type: 'object', additionalProperties: true },
+          removed: { type: 'array', items: { type: 'string' } },
+          preserved: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: true,
+              properties: { item: { type: 'string' }, reason: { type: 'string' }, ownership: { type: 'string' } },
+              required: ['item', 'reason'],
+            },
+          },
+          warnings: { type: 'array', items: { type: 'string' } },
+        },
+        required: ['status', 'taskId', 'deletedRevision', 'removed', 'preserved', 'warnings'],
+      },
+      render: (_args, value) => renderToolOutput(value),
+    },
+    execute: async (args, exec = {}) => {
+      const { taskId, expectedRevision } = validateDeleteAgentTaskArgs(args)
+      if (typeof store.deleteTask !== 'function') {
+        throw new HostToolError('UNSUPPORTED', 'Task deletion requires a host task store that supports durable deletion')
+      }
+
+      let state
+      let alreadyDeleted = false
+      try {
+        state = await loadTaskForTool(taskId)
+        if (state.revision !== expectedRevision) {
+          throw new Error('Agent task revision conflict: expected ' + expectedRevision + ', found ' + state.revision)
+        }
+      } catch (error) {
+        if (error instanceof Error && error.code === 'task-deleted') {
+          const diagnostic = typeof store.diagnoseTaskDeletion === 'function'
+            ? await store.diagnoseTaskDeletion(taskId, expectedRevision)
+            : undefined
+          if (diagnostic?.status === 'already-deleted') {
+            alreadyDeleted = true
+          } else if (diagnostic?.status === 'revision-conflict') {
+            throw new Error('Agent task revision conflict: expected ' + expectedRevision + ', found ' + diagnostic.revision)
+          } else {
+            throw error
+          }
+        } else if (typeof store.diagnoseTaskDeletion === 'function') {
+          let diagnostic
+          try {
+            diagnostic = await store.diagnoseTaskDeletion(taskId, expectedRevision)
+          } catch {
+            diagnostic = undefined
+          }
+          if (diagnostic?.status === 'not-found') throw new HostToolError('NOT_FOUND', 'Agent task does not exist: ' + taskId)
+          if (diagnostic?.status === 'revision-conflict') {
+            throw new Error('Agent task revision conflict: expected ' + expectedRevision + ', found ' + diagnostic.revision)
+          }
+          if (diagnostic?.status === 'unreadable' || diagnostic?.status === 'blocked') {
+            const detail = diagnostic.reasons?.map((reason) => reason.message).filter(Boolean).join('; ')
+            if (detail) throw new Error(detail)
+          }
+          throw error
+        } else {
+          throw error
+        }
+      }
+
+      if ((activeTaskOperations.get(taskId) ?? 0) > 0) {
+        throw new HostToolError('CONFLICT', 'Cannot delete agent task while an active task operation is in progress: ' + taskId)
+      }
+      const pendingBefore = pendingPublicationForTask(taskId)
+      if (pendingBefore) throw new HostToolError('PENDING_PUBLICATION', pendingBefore)
+      if (taskLeaseStore.activeOperationCount(taskId) > 0) {
+        throw new HostToolError('CONFLICT', 'Cannot delete agent task while another task operation is in progress: ' + taskId)
+      }
+      if (taskLeaseStore.hasActiveDeletion(taskId)) {
+        throw new HostToolError('CONFLICT', 'Agent task deletion is already in progress or requires recovery: ' + taskId)
+      }
+
+      if (typeof ctx.userQuestions?.ask !== 'function') {
+        throw new HostToolError('SERVICE_UNAVAILABLE', 'Deleting an agent task requires the DSH user question service to confirm with the user')
+      }
+      const confirmationId = 'delete-agent-task-confirmation'
+      const confirmOption = '确认永久删除'
+      const cancelOption = '取消'
+      const phaseDescription = alreadyDeleted ? '已删除' : state?.phase
+      const asked = await ctx.userQuestions.ask({
+        questions: [{
+          id: confirmationId,
+          header: '删除任务',
+          question: '确认永久删除任务 ' + taskId + '（revision ' + expectedRevision
+            + (phaseDescription ? '，当前阶段 ' + phaseDescription : '')
+            + '）吗？此操作不可恢复：将移除任务状态及可验证归属的产物；外部原图、共享账本和无法验证归属的文件会保留并报告。',
+          options: [{ label: confirmOption }, { label: cancelOption }],
+          multiSelect: false,
+        }],
+        ...(exec.agent !== undefined ? { agent: exec.agent } : {}),
+        signal: exec.signal,
+      })
+      if (exec.signal?.aborted) {
+        const error = new Error('delete_agent_task was cancelled before deletion could proceed')
+        error.name = 'AbortError'
+        throw error
+      }
+      const answers = Array.isArray(asked?.answers) ? asked.answers : []
+      const matchingAnswers = answers.filter((item) => item && item.id === confirmationId)
+      const answer = matchingAnswers.length === 1 && answers.length === 1 ? matchingAnswers[0] : undefined
+      const selected = Array.isArray(answer?.selected)
+        ? answer.selected.filter((value) => typeof value === 'string').map((value) => value.trim()).filter(Boolean)
+        : []
+      const custom = typeof answer?.custom === 'string' ? answer.custom.trim() : ''
+      const confirmed = answer !== undefined && (
+        (selected.length === 1 && selected[0] === confirmOption && (custom === '' || custom === confirmOption))
+        || (selected.length === 0 && custom === confirmOption)
+      )
+      if (!confirmed) {
+        throw new HostToolError('CONFIRMATION_REQUIRED', 'Task deletion requires explicit user confirmation for the exact task; the user did not confirm deletion of ' + taskId)
+      }
+
+      let gate
+      if (deletingTasks.has(taskId)) {
+        throw new HostToolError('CONFLICT', 'Agent task deletion is already in progress for: ' + taskId)
+      }
+      if ((activeTaskOperations.get(taskId) ?? 0) > 0) {
+        throw new HostToolError('CONFLICT', 'Cannot delete agent task while an active task operation is in progress: ' + taskId)
+      }
+      deletingTasks.add(taskId)
+      let deletionLease
+      try {
+        deletionLease = taskLeaseStore.acquireDeletion(taskId)
+        if ((activeTaskOperations.get(taskId) ?? 0) > 0) {
+          throw new HostToolError('CONFLICT', 'Cannot delete agent task while an active task operation is in progress: ' + taskId)
+        }
+        gate = {
+          assertHeld: () => deletionLease.assertHeld(),
+          release: () => {
+            try {
+              deletionLease.release()
+            } catch (error) {
+              console.warn('[xxj-design] Failed to release task deletion lease: ' + (error instanceof Error ? error.message : String(error)))
+            } finally {
+              deletingTasks.delete(taskId)
+            }
+          },
+        }
+      } catch (error) {
+        if (deletionLease) {
+          try { deletionLease.release() } catch { /* Preserve the original refusal. */ }
+        }
+        deletingTasks.delete(taskId)
+        throw error
+      }
+
+      try {
+        const pendingNow = pendingPublicationForTask(taskId)
+        if (pendingNow) throw new HostToolError('PENDING_PUBLICATION', pendingNow)
+        const result = await store.deleteTask(
+          { kind: 'delete-agent-task', taskId, expectedRevision, userConfirmed: true },
+          {
+            assertDeletable: async (context) => {
+              gate.assertHeld()
+              if ((activeTaskOperations.get(taskId) ?? 0) > 0) {
+                throw new HostToolError('CONFLICT', 'Cannot delete agent task while an active task operation is in progress: ' + taskId)
+              }
+              let activeOperations
+              try {
+                activeOperations = taskLeaseStore.activeOperationCount(taskId)
+              } catch (error) {
+                throw new HostToolError('CONFLICT', error instanceof Error ? error.message : String(error))
+              }
+              if (activeOperations > 0) {
+                throw new HostToolError('CONFLICT', 'Cannot delete agent task while another task operation is in progress: ' + taskId)
+              }
+              const pending = pendingPublicationForTask(taskId)
+              if (pending) throw new HostToolError('PENDING_PUBLICATION', pending)
+              await context.assertOwnership()
+              gate.assertHeld()
+            },
+            cleanupTaskArtifacts: async (context) => {
+              gate.assertHeld()
+              return cleanupDeletedTaskArtifacts({ ...context, lock: gate })
+            },
+          },
+        )
+        const value = result && typeof result === 'object' ? result : {}
+        const deletedRevision = Number.isSafeInteger(value.deletedRevision) ? value.deletedRevision : expectedRevision
+        return {
+          ...value,
+          status: typeof value.status === 'string' ? value.status : 'deleted',
+          taskId: typeof value.taskId === 'string' ? value.taskId : taskId,
+          deletedRevision,
+          removed: Array.isArray(value.removed) ? [...value.removed] : [],
+          preserved: Array.isArray(value.preserved) ? [...value.preserved] : [],
+          warnings: Array.isArray(value.warnings) ? [...value.warnings] : [],
+        }
+      } finally {
+        gate.release()
+      }
+    },
+  }
+
   const nativeSessionTools = resolved.productUnderstandingMode === 'native-session'
     ? createNativeSessionSourceImageTools({ store, stateDirectory: resolved.stateDirectory, attachments: ctx.attachments })
     : undefined
@@ -1626,13 +3209,16 @@ export function createAgentHostTools(ctx, config = {}) {
     learningStore,
   })
 
+  const hostWrapTool = (name, description, parameters, timeoutMs, tool, options = {}) =>
+    wrapTool(name, description, parameters, timeoutMs, tool, { ...options, taskOperations })
+
   const definitions = [
-    ...(nativeSessionTools ? [wrapTool('get_agent_source_images', '读取当前任务的已验证源图，并把原生DSH图片附件展示给会话模型。', {
+    ...(nativeSessionTools ? [hostWrapTool('get_agent_source_images', '读取当前任务的已验证源图，并把原生DSH图片附件展示给会话模型。', {
       type: 'object', additionalProperties: false,
       properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema },
       required: ['taskId', 'expectedRevision'],
     }, 120_000, nativeSessionTools.getAgentSourceImages, { render: nativeSessionTools.getAgentSourceImages.output.render })] : []),
-    wrapTool('intake_agent_images', '验证并导入本机商品图或当前DSH会话图片附件，返回taskId、revision、sourceImages与下一步。', {
+    hostWrapTool('intake_agent_images', '验证并导入本机商品图或当前DSH会话图片附件，返回taskId、revision、sourceImages与下一步。', {
       type: 'object', additionalProperties: false, properties: { images: { type: 'array', items: imageInputSchema } }, required: ['images'],
     }, 120_000, intake.intakeAgentImages, {
       beforeExecute: async (args, exec) => {
@@ -1650,7 +3236,7 @@ export function createAgentHostTools(ctx, config = {}) {
         }
         const sessionId = exec.agent?.sessionId ?? exec.agent?.session?.id ?? exec.agent?.session?.sessionId
         if (typeof sessionId !== 'string' || !sessionId) throw new HostToolError('INVALID_INPUT', 'Native image import requires the current DSH session identity')
-        const { importNativeAgentImages, saveNativeImageProvenance } = await import('./native-attachment-intake.js')
+        const { importNativeAgentImages, ensureNativeTaskProvenance: verifyNativeTaskProvenance } = await import('./native-attachment-intake.js')
         const imported = await importNativeAgentImages({
           images: nativeInputs,
           agent: exec.agent,
@@ -1658,20 +3244,165 @@ export function createAgentHostTools(ctx, config = {}) {
           stateDirectory: resolved.stateDirectory,
           signal: exec.signal,
         })
+        const cleanupUncommittedImport = async (error) => {
+          try {
+            await imported.cleanup()
+            return error
+          } catch (cleanupError) {
+            const cleanupMessage = cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+            let failure = error
+            let annotated = false
+            if (error && typeof error === 'object') {
+              try {
+                failure.message = (error instanceof Error ? error.message : String(error))
+                  + '; cleanup of uncommitted imported copies failed: ' + cleanupMessage
+                failure.cleanupError = cleanupError
+                failure.cleanupFailed = true
+                annotated = true
+              } catch {
+                // Wrap below when the original error cannot be annotated.
+              }
+            }
+            if (!annotated) {
+              const wrapped = new Error('Imported source cleanup failed after uncommitted intake error: ' + cleanupMessage,
+                error instanceof Error ? { cause: error } : undefined)
+              if (error && typeof error === 'object' && 'code' in error) wrapped.code = error.code
+              wrapped.cleanupError = cleanupError
+              wrapped.cleanupFailed = true
+              failure = wrapped
+            }
+            return failure
+          }
+        }
+        const annotateUnknownCommit = (error, candidateTaskId, reason) => {
+          const detail = 'Native image intake failed with unknown commit status'
+            + (candidateTaskId ? ' (candidate task ' + candidateTaskId + ')' : '')
+            + ': ' + (error instanceof Error ? error.message : String(error))
+            + (reason ? '; ' + reason : '')
+            + '; imported source copies and isolated staging proof were preserved for manual inspection'
+          let failure = error
+          let annotated = false
+          if (error instanceof Error) {
+            try {
+              error.message = detail
+              error.commitStatusUnknown = true
+              error.importedSourcesPreserved = true
+              error.manualRecoveryRequired = true
+              if (candidateTaskId) {
+                error.taskId = candidateTaskId
+                error.committedTaskId = candidateTaskId
+              }
+              annotated = true
+            } catch {
+              // Wrap below if the original error cannot be annotated.
+            }
+          }
+          if (!annotated) {
+            const wrapped = new Error(detail, error instanceof Error ? { cause: error } : undefined)
+            if (error && typeof error === 'object' && 'code' in error) wrapped.code = error.code
+            wrapped.commitStatusUnknown = true
+            wrapped.importedSourcesPreserved = true
+            wrapped.manualRecoveryRequired = true
+            if (candidateTaskId) {
+              wrapped.taskId = candidateTaskId
+              wrapped.committedTaskId = candidateTaskId
+            }
+            failure = wrapped
+          }
+          return failure
+        }
+        const findCommittedNativeTask = async (images) => {
+          const stateRoot = assertRealDirectoryChainSync(resolved.stateDirectory, 'Agent state directory')
+          const stagingId = basename(dirname(imported.images[0].path))
+          const importedPaths = new Set(images.map((image) => pathComparisonKey(resolve(image.path))))
+          let entries
+          try {
+            entries = readdirSync(stateRoot, { withFileTypes: true })
+          } catch (error) {
+            return { status: 'unknown', reason: 'state directory scan failed: ' + (error instanceof Error ? error.message : String(error)) }
+          }
+          const candidateIds = new Set()
+          let referenced = false
+          for (const entry of entries) {
+            const match = /^(agent_task_[a-f0-9]{24})/.exec(entry.name)
+            if (!match) continue
+            const candidateTaskId = match[1]
+            const path = join(stateRoot, entry.name)
+            let info
+            try {
+              info = lstatSync(path)
+            } catch (error) {
+              return { status: 'unknown', candidateTaskId, reason: 'task state marker could not be inspected: ' + (error instanceof Error ? error.message : String(error)) }
+            }
+            if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
+              return { status: 'unknown', candidateTaskId, reason: 'task state marker is not a safe regular file' }
+            }
+            let text
+            try {
+              text = readFileSync(path, 'utf8')
+            } catch (error) {
+              return { status: 'unknown', candidateTaskId, reason: 'task state marker could not be read: ' + (error instanceof Error ? error.message : String(error)) }
+            }
+            if (text.includes(stagingId)) {
+              referenced = true
+              candidateIds.add(candidateTaskId)
+            }
+          }
+          if (candidateIds.size > 1) {
+            return { status: 'unknown', candidateTaskId: [...candidateIds][0], reason: 'multiple task files reference the imported copies' }
+          }
+          if (!referenced) return { status: 'not-committed' }
+          const candidateTaskId = [...candidateIds][0]
+          try {
+            const persisted = await loadTaskForTool(candidateTaskId)
+            const persistedPaths = new Set(persisted.sourceImages.map((image) => pathComparisonKey(resolve(image.path))))
+            if (persistedPaths.size !== importedPaths.size || [...importedPaths].some((path) => !persistedPaths.has(path))) {
+              return { status: 'unknown', candidateTaskId, reason: 'persisted task source images do not exactly match imported copies' }
+            }
+            return { status: 'committed', state: persisted, taskId: candidateTaskId }
+          } catch (error) {
+            return { status: 'unknown', candidateTaskId, reason: 'persisted task could not be verified: ' + (error instanceof Error ? error.message : String(error)) }
+          }
+        }
         let committed = false
+        let committedTaskId
+        let preserveImported = false
+        let uncommittedCleanupHandled = false
         try {
           const images = imported.images.map((image) => ({ id: image.id, path: image.path }))
-          const state = await intake.intakeAgentImages.execute({ images })
-          committed = state.status === 'created'
+          let state
+          let recoveredCommitted = false
+          try {
+            state = await intake.intakeAgentImages.execute({ images })
+          } catch (intakeError) {
+            const found = await findCommittedNativeTask(images)
+            if (found.status === 'committed') {
+              state = found.state
+              recoveredCommitted = true
+              committedTaskId = found.taskId
+            } else if (found.status === 'not-committed') {
+              uncommittedCleanupHandled = true
+              throw await cleanupUncommittedImport(intakeError)
+            } else {
+              preserveImported = true
+              throw annotateUnknownCommit(intakeError, found.candidateTaskId, found.reason)
+            }
+          }
+          committed = recoveredCommitted || state.status === 'created'
+          if (!committedTaskId) committedTaskId = state.taskId
           const referencesById = new Map(imported.references.map((reference) => [reference.id, reference]))
           if (referencesById.size !== imported.references.length || state.sourceImages.length !== referencesById.size
             || state.sourceImages.some((source) => referencesById.get(source.id)?.sourceHash !== source.hash)) {
             throw new HostToolError('CONFLICT', 'Imported references do not match the persisted task source images')
           }
-          await saveNativeImageProvenance({
+          // A successful task must have verified, session-bound provenance.
+          // This writes the task proof and re-reads it before reporting success.
+          const ensureProvenance = resolved.ensureNativeTaskProvenance ?? verifyNativeTaskProvenance
+          const provenanceArguments = {
             stateDirectory: resolved.stateDirectory,
             taskId: state.taskId,
             sessionId,
+            sourceImages: state.sourceImages,
             references: imported.references.map((reference) => ({
               attachmentId: reference.attachmentId,
               sourceHash: reference.sourceHash,
@@ -1682,19 +3413,66 @@ export function createAgentHostTools(ctx, config = {}) {
               height: reference.height,
             })),
             signal: exec.signal,
-          })
+          }
+          let provenanceFailure
+          for (let attempt = 1; attempt <= 3; attempt += 1) {
+            try {
+              await ensureProvenance(provenanceArguments)
+              provenanceFailure = undefined
+              break
+            } catch (error) {
+              provenanceFailure = error
+              const retryable = error && typeof error === 'object' && ['EBUSY', 'EAGAIN', 'EMFILE', 'ENFILE', 'EPERM', 'EACCES'].includes(error.code)
+              if (attempt >= 3 || !retryable) break
+              if (exec.signal?.aborted) break
+              await new Promise((resolve) => setTimeout(resolve, 25 * attempt))
+            }
+          }
+          if (provenanceFailure !== undefined) throw provenanceFailure
           if (!committed) await imported.cleanup()
           return { args: { images }, persisted: state }
         } catch (error) {
           // Once core intake commits, its source files are durable task assets.
           // Never delete them merely because provenance persistence failed.
-          if (!committed) await imported.cleanup()
-          throw error
+          if (!committed) {
+            if (preserveImported || uncommittedCleanupHandled) throw error
+            throw await cleanupUncommittedImport(error)
+          }
+          const detail = 'Native image task ' + committedTaskId
+            + ' was committed, but provenance persistence or verification failed: '
+            + (error instanceof Error ? error.message : String(error))
+            + '; the task state, imported source copies and isolated staging proof were preserved; automatic provenance recovery is not available, so manual recovery is required'
+          let failure = error
+          let annotated = false
+          if (error instanceof Error) {
+            try {
+              error.message = detail
+              error.taskId = committedTaskId
+              error.committedTaskId = committedTaskId
+              error.taskCommitted = true
+              error.importedSourcesPreserved = true
+              error.manualRecoveryRequired = true
+              annotated = true
+            } catch {
+              // Wrap below if the original error cannot be annotated.
+            }
+          }
+          if (!annotated) {
+            const wrapped = new Error(detail, error instanceof Error ? { cause: error } : undefined)
+            if (error && typeof error === 'object' && 'code' in error) wrapped.code = error.code
+            wrapped.taskId = committedTaskId
+            wrapped.committedTaskId = committedTaskId
+            wrapped.taskCommitted = true
+            wrapped.importedSourcesPreserved = true
+            wrapped.manualRecoveryRequired = true
+            failure = wrapped
+          }
+          throw failure
         }
       },
       transform: (value, _args, _exec, prepared) => prepared.persisted ?? value,
     }),
-    wrapTool('group_agent_images', '按商品语义把已导入图片分组。native-session 模式先调用 get_agent_source_images 查看图片，再显式提交 groups；dsh-llm 模式可省略 groups 使用插件自动分组。每个 sourceImageId 必须且只能属于一个商品组。', {
+    hostWrapTool('group_agent_images', '按商品语义把已导入图片分组。native-session 模式先调用 get_agent_source_images 查看图片，再显式提交 groups；dsh-llm 模式可省略 groups 使用插件自动分组。每个 sourceImageId 必须且只能属于一个商品组。', {
       type: 'object', additionalProperties: false,
       properties: {
         taskId: taskIdSchema, expectedRevision: expectedRevisionSchema,
@@ -1703,22 +3481,25 @@ export function createAgentHostTools(ctx, config = {}) {
       },
       required: ['taskId', 'expectedRevision'],
     }, 180_000, intake.groupAgentImages),
-    wrapTool('update_agent_requirements', '记录用户需求与处理选择。privacyAcknowledged=true 表示允许当前 DSH 会话处理商品图；cloudProcessing 仅授权后续云端图像生成，local-only 时保持 false。只允许在商品分析前、理解证据提交前更新。', {
+    hostWrapTool('delete_agent_task', deleteAgentTaskTool.description, mutationParameters, 120_000, deleteAgentTaskTool, {
+      trackTaskOperation: false,
+    }),
+    hostWrapTool('update_agent_requirements', '记录用户需求与处理选择。privacyAcknowledged=true 表示允许当前 DSH 会话处理商品图；cloudProcessing 仅授权后续云端图像生成，local-only 时保持 false。只允许在商品分析前、理解证据提交前更新。', {
       type: 'object', additionalProperties: false,
       properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, requirements: requirementsSchema },
       required: ['taskId', 'expectedRevision', 'requirements'],
     }, 120_000, requirements.updateAgentRequirements),
-    wrapTool('analyze_agent_products', '原生Session模式先查看源图并提交候选理解；dsh-llm模式由插件调用视觉模型。candidate 必须符合声明的完整 Schema，不得包含 requirements、model、source、analyzedSourceHashes 或 answersRevision。证据不足时返回阻塞问题，不自动切换 Provider。', {
+    hostWrapTool('analyze_agent_products', '原生Session模式先查看源图并提交候选理解；dsh-llm模式由插件调用视觉模型。candidate 必须符合声明的完整 Schema，不得包含 requirements、model、source、analyzedSourceHashes 或 answersRevision。证据不足时返回阻塞问题，不自动切换 Provider。', {
       type: 'object', additionalProperties: false,
       properties: { ...mutationParameters.properties, candidate: { ...candidateJsonSchema, description: productUnderstandingCandidateSchemaDescription } },
       required: ['taskId', 'expectedRevision'],
     }, 180_000, analysis.analyzeAgentProducts),
-    wrapTool('propose_agent_skus', '为单个商品生成带源图证据的待确认SKU候选与规格矩阵；不会自动确认或生成新图。', {
+    hostWrapTool('propose_agent_skus', '为单个商品生成带源图证据的待确认SKU候选与规格矩阵；不会自动确认或生成新图。', {
       type: 'object', additionalProperties: false,
       properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' } },
       required: ['taskId', 'expectedRevision', 'productId'],
     }, 120_000, sku.proposeAgentSkus),
-    wrapTool('confirm_agent_skus', '提交显式SKU候选决策，校验分类、属性、来源与规格冲突，并冻结确认快照。', {
+    hostWrapTool('confirm_agent_skus', '提交显式SKU候选决策，校验分类、属性、来源与规格冲突，并冻结确认快照。', {
       type: 'object', additionalProperties: false,
       properties: {
         taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' },
@@ -1727,7 +3508,7 @@ export function createAgentHostTools(ctx, config = {}) {
       },
       required: ['taskId', 'expectedRevision', 'productId', 'confirmationRevision', 'decisions'],
     }, 120_000, sku.confirmAgentSkus),
-    wrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性六维评分（商品保真、品牌匹配、平台可读性、构图、差异化、真实感）并自动选优；仅调用本机ComfyUI。全部未过阈值时可为该商品自动重采，最多三轮，额度耗尽则返回明确失败原因。', {
+    hostWrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性六维评分（商品保真、品牌匹配、平台可读性、构图、差异化、真实感）并自动选优；仅调用本机ComfyUI。全部未过阈值时可为该商品自动重采，最多三轮，额度耗尽则返回明确失败原因。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' } }, required: ['taskId', 'expectedRevision', 'productId'],
     }, 1_800_000, directions.sampleAgentDirections, {
       beforeExecute: async (args, exec) => {
@@ -1755,7 +3536,7 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       },
     }),
-    wrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。签署后不可修改，所以分两步：先传 preview:true 预览（不签署），拿到标题/卖点候选、需用户确认的属性和必填物流字段；用 ask_agent_user_once 把这些决定一次问完用户；再不带 preview 提交，并在同一次调用里传入用户的选择。仍有待人工决定的检查项时拒绝签署。可选传入资产矩阵槽位数与平台，由矩阵决定槽位。', {
+    hostWrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。签署后不可修改，所以分两步：先传 preview:true 预览（不签署），拿到标题/卖点候选、需用户确认的属性和必填物流字段；用 ask_agent_user_once 把这些决定一次问完用户；再不带 preview 提交，并在同一次调用里传入用户的选择。仍有待人工决定的检查项时拒绝签署。可选传入资产矩阵槽位数与平台，由矩阵决定槽位。', {
       type: 'object', additionalProperties: false,
       properties: {
         taskId: taskIdSchema, expectedRevision: expectedRevisionSchema,
@@ -1841,6 +3622,7 @@ export function createAgentHostTools(ctx, config = {}) {
         // the revision in between, so the pin follows the inputs the copy was written from.
         const fingerprint = JSON.stringify({
           products: state.productAnalyses,
+          userFacts: args.products.map((product) => [product.productId, product.userFacts ?? []]),
           profile: profile.version,
           requirements: state.requirements,
           directions: state.groups.map((group) => {
@@ -1855,6 +3637,7 @@ export function createAgentHostTools(ctx, config = {}) {
         const moduleAdapter = args.assetMatrix ? createSessionModulePlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal }) : undefined
         if (!copyAdapter && !moduleAdapter && !reuseCopy) return { args }
         const copyPlans = reuseCopy ? { ...pinned.copyPlans } : { ...(args.copyPlans ?? {}) }
+        const copyPlanFallbackReasons = reuseCopy ? { ...pinned.copyPlanFallbackReasons } : { ...(args.copyPlanFallbackReasons ?? {}) }
         const modulePlans = { ...(args.modulePlans ?? {}) }
         for (const product of args.products) {
           if (typeof product?.productId !== 'string') continue
@@ -1877,8 +3660,10 @@ export function createAgentHostTools(ctx, config = {}) {
                 requirements: state.requirements,
                 ...(direction ? { direction } : {}),
               }, { signal: exec.signal })
-            } catch {
-              // The core tool falls back per product and reports source=fallback with a reason.
+            } catch (error) {
+              copyPlanFallbackReasons[product.productId] = error instanceof HostToolError
+                ? error.message
+                : 'Session copy planner failed (' + (typeof error?.name === 'string' ? error.name : 'unknown error') + ')'
             }
           }
           if (moduleAdapter && args.assetMatrix) {
@@ -1896,9 +3681,10 @@ export function createAgentHostTools(ctx, config = {}) {
         }
         const injected = {
           ...(Object.keys(copyPlans).length > 0 ? { copyPlans } : {}),
+          ...(Object.keys(copyPlanFallbackReasons).length > 0 ? { copyPlanFallbackReasons } : {}),
           ...(Object.keys(modulePlans).length > 0 ? { modulePlans } : {}),
         }
-        if (args.preview === true) deliveryPlanningPins.set(args.taskId, { fingerprint, copyPlans, modulePlans })
+        if (args.preview === true) deliveryPlanningPins.set(args.taskId, { fingerprint, copyPlans, copyPlanFallbackReasons, modulePlans })
         return { args: Object.keys(injected).length > 0 ? { ...args, ...injected } : args }
       },
       transform: async (value, args) => {
@@ -1933,7 +3719,7 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       },
     }),
-    wrapTool('ask_agent_user_once', '把当前需要用户决定的问题一次性提交给用户；必须使用此工具而非通用ask_user_question。传了 choices 的问题，用户答案必须是其中一项。返回的 answersToSubmit 必须原样作为 submit_agent_user_answers 的 answers 传入。', {
+    hostWrapTool('ask_agent_user_once', '把当前需要用户决定的问题一次性提交给用户；必须使用此工具而非通用ask_user_question。传了 choices 的问题，用户答案必须是其中一项。返回的 answersToSubmit 必须原样作为 submit_agent_user_answers 的 answers 传入。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, questions: { type: 'array', items: questionInputSchema } }, required: ['taskId', 'expectedRevision', 'questions'],
     }, 1_800_000, questions.askAgentUserOnce, {
       beforeExecute: async (args, exec) => {
@@ -1992,7 +3778,7 @@ export function createAgentHostTools(ctx, config = {}) {
         answersToSubmit: expectedAnswersFromAsk(prepared.userAnswers),
       }),
     }),
-    wrapTool('submit_agent_user_answers', '提交用户明确答案并恢复此前阶段；answers 必须与 ask_agent_user_once 返回的 answersToSubmit 完全一致，不会自动重新分析商品。', {
+    hostWrapTool('submit_agent_user_answers', '提交用户明确答案并恢复此前阶段；answers 必须与 ask_agent_user_once 返回的 answersToSubmit 完全一致，不会自动重新分析商品。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, answers: { type: 'object', additionalProperties: true } }, required: ['taskId', 'expectedRevision', 'answers'],
     }, 120_000, questions.submitAgentUserAnswers, {
       beforeExecute: async (args) => checkSubmittedAnswersMatchAsk(pendingUserAnswers, args),
@@ -2001,15 +3787,18 @@ export function createAgentHostTools(ctx, config = {}) {
         return value
       },
     }),
-    wrapTool('start_agent_production', '仅在全部商品已有通过门禁的选定方向时启动生产；审稿失败后可在无未决发布回执时显式重启新尝试。', mutationParameters, 120_000, production.startAgentProduction, {
+    hostWrapTool('start_agent_production', '仅在全部商品已有通过门禁的选定方向时启动生产；审稿失败后可在无未决发布回执时显式重启新尝试。', mutationParameters, 120_000, production.startAgentProduction, {
       beforeExecute: async (args) => {
-        if (pendingPublications.has(args.taskId)) {
-          throw new Error('A pending production publication must be resolved before starting or restarting production')
-        }
+        await store.withTaskLease(args.taskId, async () => {
+          const pending = pendingPublicationForTask(args.taskId)
+          if (pending) {
+            throw new HostToolError('PENDING_PUBLICATION', 'A pending production publication must be resolved before starting or restarting production: ' + pending)
+          }
+        })
         return { args }
       },
     }),
-    wrapTool('complete_agent_production', '按宿主执行设置生成并原子提交资产：local 模式使用本机 ComfyUI；mixed 模式使用显式授权的云 Provider，每次请求前预留任务共享人民币额度，覆盖失败与打磨，缺少可信单次费用上界时按配置暂停或回退本机。', mutationParameters, 3_600_000, production.completeAgentProduction, {
+    hostWrapTool('complete_agent_production', '按宿主执行设置生成并原子提交资产：local 模式使用本机 ComfyUI；mixed 模式使用显式授权的云 Provider，每次请求前预留任务共享人民币额度，覆盖失败与打磨，缺少可信单次费用上界时按配置暂停或回退本机。', mutationParameters, 3_600_000, production.completeAgentProduction, {
       beforeExecute: async (args) => {
         const state = await loadTaskForTool(args.taskId)
         if (state.revision !== args.expectedRevision) {
@@ -2024,6 +3813,10 @@ export function createAgentHostTools(ctx, config = {}) {
           }
           await pending.rollback({ expectedRevision: state.revision, expectedPhase: state.phase })
         }
+        await store.withTaskLease(args.taskId, async () => {
+          const diskPending = pendingPublicationOnDisk(args.taskId)
+          if (diskPending) throw new HostToolError('PENDING_PUBLICATION', diskPending)
+        })
         return { args }
       },
       transform: async (value) => {
@@ -2072,9 +3865,9 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       },
     }),
-    wrapTool('review_agent_assets', '用宿主本地规则复核全部资产；needs-human按失败处理，绝不自动通过。', mutationParameters, 120_000, production.reviewAgentAssets),
-    wrapTool('evaluate_agent_publish_readiness', '综合交付检查、类目预检与审核证据，生成签署的draft或publish-ready门禁。', mutationParameters, 120_000, readiness),
-    wrapTool('package_agent_assets', '仅在发布就绪门禁通过后生成并复验完整交付文件夹、联系表与证据包，完成任务状态；随后在同一输出根下合成详情长图。', mutationParameters, 120_000, production.packageAgentAssets, {
+    hostWrapTool('review_agent_assets', '用宿主本地规则复核全部资产；needs-human按失败处理，绝不自动通过。', mutationParameters, 120_000, production.reviewAgentAssets),
+    hostWrapTool('evaluate_agent_publish_readiness', '综合交付检查、类目预检与审核证据，生成签署的draft或publish-ready门禁。', mutationParameters, 120_000, readiness),
+    hostWrapTool('package_agent_assets', '仅在发布就绪门禁通过后生成并复验完整交付文件夹、联系表与证据包，完成任务状态；随后在同一输出根下合成详情长图。', mutationParameters, 120_000, production.packageAgentAssets, {
       // The complete-v1 folder contract stays untouched: the long page is written to a
       // sibling directory after packaging commits, so a composition failure can never
       // invalidate an already-verified package.

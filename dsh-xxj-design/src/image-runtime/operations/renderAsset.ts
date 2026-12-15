@@ -3,6 +3,7 @@ import { dirname, extname } from 'node:path'
 import sharp from 'sharp'
 import type { AssetSpec } from '../../core/types.ts'
 import { buildTextOverlay } from '../../render/textLayers.ts'
+import { segmentProduct } from './sceneCanvas.ts'
 
 export interface RenderAssetInput {
   assetSpec: AssetSpec
@@ -56,15 +57,53 @@ export async function renderAsset(input: RenderAssetInput): Promise<void> {
   const card = layoutForRole(assetSpec.role, assetSpec.width, assetSpec.height)
   const contentWidth = Math.max(1, card.width - card.padding * 2)
   const contentHeight = Math.max(1, card.height - card.padding * 2)
-  const resized = await sharp(sourceImagePath)
-    .flatten({ background: '#ffffff' })
-    .resize(contentWidth, contentHeight, { fit: 'inside' })
-    .toBuffer({ resolveWithObject: true })
-  const imageX = card.x + card.padding + Math.round((contentWidth - resized.info.width) / 2)
-  const imageY = card.y + card.padding + Math.round((contentHeight - resized.info.height) / 2)
+  let resizedData: Buffer
+  let resizedWidth: number
+  let resizedHeight: number
+  if (assetSpec.role === 'white-background') {
+    const source = await sharp(sourceImagePath).toColourspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+    if (source.info.channels !== 4) throw new Error('White-background rendering could not decode source image as RGBA')
+    const segmented = segmentProduct(source.data, source.info.width, source.info.height)
+    const cropWidth = segmented.bbox.right - segmented.bbox.left + 1
+    const cropHeight = segmented.bbox.bottom - segmented.bbox.top + 1
+    const boxArea = cropWidth * cropHeight
+    const maskDensity = segmented.coverage / (boxArea / (source.info.width * source.info.height))
+    if (segmented.coverage < 0.04 || maskDensity < 0.2) {
+      throw new Error('White-background segmentation is too sparse to render safely; provide a cleaner source image with the complete product separated from its background')
+    }
+    const cropped = Buffer.alloc(cropWidth * cropHeight * 4)
+    const croppedMask = Buffer.alloc(cropWidth * cropHeight)
+    for (let y = 0; y < cropHeight; y++) {
+      const sourceRow = ((segmented.bbox.top + y) * source.info.width + segmented.bbox.left) * 4
+      const targetRow = y * cropWidth * 4
+      source.data.copy(cropped, targetRow, sourceRow, sourceRow + cropWidth * 4)
+      const sourceMaskRow = (segmented.bbox.top + y) * source.info.width + segmented.bbox.left
+      segmented.mask.copy(croppedMask, y * cropWidth, sourceMaskRow, sourceMaskRow + cropWidth)
+    }
+    for (let pixel = 0; pixel < croppedMask.length; pixel++) {
+      cropped[pixel * 4 + 3] = Math.round(cropped[pixel * 4 + 3]! * croppedMask[pixel]! / 255)
+    }
+    const rendered = await sharp(cropped, { raw: { width: cropWidth, height: cropHeight, channels: 4 } })
+      .resize(contentWidth, contentHeight, { fit: 'inside', kernel: 'lanczos3' })
+      .png()
+      .toBuffer({ resolveWithObject: true })
+    resizedData = rendered.data
+    resizedWidth = rendered.info.width
+    resizedHeight = rendered.info.height
+  } else {
+    const rendered = await sharp(sourceImagePath)
+      .flatten({ background: '#ffffff' })
+      .resize(contentWidth, contentHeight, { fit: 'inside' })
+      .toBuffer({ resolveWithObject: true })
+    resizedData = rendered.data
+    resizedWidth = rendered.info.width
+    resizedHeight = rendered.info.height
+  }
+  const imageX = card.x + card.padding + Math.round((contentWidth - resizedWidth) / 2)
+  const imageY = card.y + card.padding + Math.round((contentHeight - resizedHeight) / 2)
   const composites: Array<{ input: Buffer; top: number; left: number }> = []
   if (assetSpec.role !== 'white-background') composites.push({ input: cardSvg(assetSpec.width, assetSpec.height, card), top: 0, left: 0 })
-  composites.push({ input: resized.data, top: imageY, left: imageX })
+  composites.push({ input: resizedData, top: imageY, left: imageX })
   if (assetSpec.role !== 'white-background') {
     composites.push({
       input: buildTextOverlay({

@@ -5,6 +5,37 @@
 > 报告性质：一次性只读代码审查、有限离线测试与问题整理，不是 Bug 修复报告，也不是生产验收报告  
 > 计数口径：**16 项已确认 Bug、4 项高概率 Bug、4 项潜在缺陷、3 项架构设计问题、4 项技术债务、5 项优化建议**。相同根因引发的现象不重复计数。
 
+## 后续修复进展（2026-12-16）
+
+| 范围 | 进展 |
+| --- | --- |
+| 任务身份与删除 | 每次导入生成独立任务 ID，保留旧确定性 ID 读取和迁移兼容；原生附件 staging 按导入实例隔离；增加带明确确认、revision、租约、签名校验与 tombstone 的删除协议，并限制为清理可验证归属任务的受控文件。 |
+| 离线验证 | 核心全量测试 749 项中 748 通过、0 失败、1 跳过；Host 全量 320/320 通过；定向核心租约测试 111/111、附件/provenance/GUI 上传测试 49/49、preset 4/4 通过；核心 typecheck、build 与 `git diff --check` 通过。 |
+| Desktop 验收 | 2026-12-16 在 DSH 内置“标准模式”的真实 `xxj-design` 会话中完成任务隔离与删除验收。`intake_agent_images`、`get_agent_source_images`、`delete_agent_task` 均实际调用成功；同一原生附件和相同要求生成两个不同 taskId，两个专用任务均返回 `status=deleted`，删除后源图只读复核为 `NOT_FOUND`。本轮关闭云处理且预算为 0，不涵盖图像生成或全链交付。 |
+
+### 标准模式任务隔离与删除实测（2026-12-16）
+
+- 会话使用 DSH 内置“标准模式”，位于 `xxj-design` 工作区。
+- 两次均使用本会话原生附件 `AF97F115CA8296CA03ED3CDBB73E45C4.jpg` 和相同要求“帮我做一张淘宝商品主图”。界面显示两次 source hash 相同，为 `sha256:a1f8ca0e...f9540`。
+- 第一次创建 `agent_task_e63ea23e455ca19a55eec2ec`，revision 0、phase `intake`、1 张源图。初次删除调用在 120 秒后返回 `TOOL_TIMEOUT`，只读复核确认任务仍存在。随后重试返回 `status=deleted`，只读调用 `get_agent_source_images` 返回 `NOT_FOUND`。
+- 第二次创建 `agent_task_5b66947bd28ce8f8f561e1a0`，revision 0、phase `intake`、1 张源图，来源目录为新的 session-source。其 taskId 与第一次不同。删除返回 `status=deleted`，随后 `get_agent_source_images` 返回 `NOT_FOUND`。
+- 删除结果报告已移除 native source copies、native provenance 和 native staging provenance。因所有权无法验证，crash-left 暂存目录 `.agent-production-staging-LNorvw` 与任务状态 JSON 按工具的 fail-closed 行为保留。
+- 本轮 `cloudProcessing=false`、`budgetCny=0`，没有发起图像生成。实测覆盖标准模式下三个 Host 全局工具的可调用性、同图同要求任务隔离和删除后的不可访问性，不代表真实图像生成、审稿、publish-ready 或完整交付验收。
+
+原审查基线与问题证据保留在下文。此前的图像运行时、文案、Timeline 修复进展及 2026-12-14 全链验收记录如下。
+
+| 范围 | 进展 |
+| --- | --- |
+| 图像运行时 | 白底角色执行保守的边缘连通背景分割，稀疏碎片蒙版 fail-closed；分割在初次前景覆盖率低于既有 2% 门槛时，按边界颜色离散度限制背景漂移后重试；provided mask 同时兼容真实 alpha 蒙版与旧的全不透明 RGB/RGBA 黑白蒙版；白底输入统一转 sRGB RGBA，覆盖灰度和 CMYK。 |
+| 文案与 provenance | Host 只向模型提供 high-confidence、非 inferred/reference、无需确认事实；title 别名只在无歧义时归一；adapter 失败原因与完整 SalesCopyPlan 来源写入签名交付状态；用户补充事实改变后不会复用预览 fallback。 |
+| Timeline | canonical skill 明确 Timeline 只作摘要，production/package 只有在审核、readiness、manifest 条件真实完成后才可置 done。 |
+| 离线验证 | 核心定向回归 42/42 通过，Host 新增交付集成 2/2 通过，Host 全量再次验证 270/270 通过；最新分割与迁移补充回归 30/30 通过；核心全量测试 702 项中 701 通过、0 失败、1 跳过；核心 typecheck、build、`git diff --check` 通过。 |
+| 临时文件 | 本任务创建的真实白底预览目录已清理，未修改 `D:/dsh工作区`、DSH 安装、Sharp 二进制或活动 profile。 |
+
+Desktop 官方插件管理器已由用户操作完成重载，用户报告无报错。截图显示 `dsh-xxj-design-host` 启用，插件版本标记为 `v0.1.0`。该版本号不包含工作区修订标识，最新源码是否完整加载仍待真实新任务验证。工作台已连接，并可验证读取部分历史任务，另有两个历史任务无法读取。只读诊断确认其 schema、head/anchor 哈希、源图、样张与资产均完整，阻断发生在历史方向样张 `issues` 与当前确定性评分器结果不一致，原因是旧记录包含现已移除的重复通用提示 `realism is below 70`；未读取密钥或修改任务状态，因此不能据此推断 HMAC 签名有效。插件已有默认数据、输出与打包目录位于用户 `.dsh/data`，可用于不修改 `D:/dsh工作区` 的新会话验收。新 DSH 会话已通过原生附件提交原图和全链验收请求。会话模型 `tokenrhythm` 首轮返回 502 EOF，自动重试 5 次后失败；之后模型切换为 `Hy4 flash · WorkBuddy` 并完成只读调查。当前任务 `agent_task_7976df0405c9578f71b76395` revision 16 使用 `taobao`、`cloudProcessing=false`、预算 0，现有记录显示它已完成商品理解、SKU、三方向采样、文案和 3 项本地生产资产，但这是既有失败任务，不是本次新生产验收。审核为 `failed / needs-human`：detail-story 边缘污染 35.5%（门槛 35%）、两轮打磨未接受，仍报告零售吊卡、非佩戴场景和右侧裁切；main-square 边缘污染 37.9%；white-background 仅验证白画布与尺寸，平台白底合规仍待人工复核。没有 publish-ready 记录或交付包。任务树正确显示 5/8 完成、3 项阻塞（62.5%），未将 production/package 标为完成。ComfyUI 已在本机运行并返回 HTTP 200，本轮未启动或安装 ComfyUI、节点或模型。新的 intake 被 5 个不同 sessionId 的原生 provenance 记录拦截；未删除或修改来源状态文件以绕过保护。当前未执行新生产，也未获用户对人工审核、跨会话状态清理或受控生产重试的明确选择。真实端到端验收未通过，debug 阶段保持开启。
+
+D2-OUT 暂不启动，路线图要求的 OCR 白名单、主色偏移、禁用元素和未确认 Logo 输出侧检测仍待 Desktop 验收完成后开发。检测只告警或阻断，不自动修补。
+
 ## 后续修复进展（2026-12-14）
 
 原审查基线与问题证据保留在下文。后续修复在工作区完成，验收进展如下。
@@ -30,7 +61,7 @@
 - 类型检查、构建与 `git diff --check` 通过。安装锁最终修改后已重跑类型检查、构建和注入式运行时回归，运行时 8/8 通过。
 - 云预算独立回归 11/11 通过，覆盖实际费用、未知结果保守计费、费用越界和重启恢复。
 
-真实验收仍待完成。ComfyUI 0.47.0 在线，DSH 已打开。桌面控制连接持续返回 `surface_replaced` 和 `action_sent=false`，阻断正式插件管理器重载及会话全链操作。当前版本的源图导入、真实会话模型、方向生成、生产、审稿、publish-ready 与交付目录验收尚待执行。珍珠毛边与发夹商品展示卡残留仍待视觉专项修复。ARCH 项和可选 OPT 项保留后续设计范围。
+真实 DSH 会话已执行一次，但全链验收未通过。会话 `session-636c1306-e814-4c74-9ccf-5b95885f6ee9` 关联任务 `agent_task_7976df0405c9578f71b76395`，revision 16，实际运行覆盖源图导入、真实会话模型参与的商品理解与问答、3 张方向样张、交付计划、3 项插件生产资产和逐资产审核。审核最终为 `failed / review-needs-human`：白底资产 `asset_7596ed41e196d719288b` 的本地报告只验证白画布和尺寸，仍要求人工复核；两张场景资产的 edgePollution 分别为 0.3549、0.3794，超过 0.35 门槛，且两轮打磨后 `polishAccepted=false`。任务未进入发布就绪或打包阶段，没有 publish-ready 记录和 complete-v1 包。审核后的 ComfyUI RMBG-2.0/Pillow 白底图片位于 `D:/dsh工作区/商品图任务/final/`，属于独立的会话手工替代交付，不是插件生产资产，也未通过插件发布门禁。会话中曾尝试通过官方插件管理器重启生产，但状态机拒绝了 `needs-human` 任务。真实运行未验证最新 core/Host 是否已重载、HMAC 签名真实性及云预算路径（本任务 `cloudCalls=0`）。本次代码修复已覆盖文案 fallback、白底分割和蒙版兼容问题，用户随后已通过官方插件管理器重载；视觉残卡、场景 edge pollution 与真实会话 fallback 仍需在新 Desktop 会话中复验。ComfyUI 版本、模型与会话日志证据详见后续验收记录；ARCH 项和可选 OPT 项保留后续设计范围。
 
 测试操作记录保留如下。前一轮并行任务误运行完整 `image-runtime-isolation.test.ts`，其中两个用例执行了临时私有 Sharp 安装和运行，临时目录已清理。随后使用注入式运行时回归。DSH 安装与真实 profile 的 Sharp 文件保持原状。
 
@@ -80,7 +111,7 @@ xxj-design 是本地优先、Provider 中立的 DSH 商品页设计插件工作�
 
 ### 1.5 未检查或不能据此确认的内容
 
-- **未执行真实 DSH Desktop、真实会话模型、真实 ComfyUI 或真实云端生成**；没有外部上传、云调用、插件启停、界面截图或跨版本桌面验收。
+- **原始审查未执行真实 DSH Desktop、真实会话模型、真实 ComfyUI 或真实云端生成**；该范围后来由 2026-12-14 的真实会话部分覆盖，实际失败边界记录在本文件顶部。原始审查没有外部上传、云调用、插件启停、界面截图或跨版本桌面验收。
 - 未安装、升级、卸载依赖，未执行 `npm ci`、构建或打包，未启动/修改 ComfyUI。
 - 未访问真实凭据、真实用户答案或生产数据；报告不包含 API Key、Token、密码或密钥值。
 - `node_modules`、忽略的运行数据、`dist` 和真实用户目录不作为源码逐行审查对象；只读核对已存在的构建/依赖状态用于环境判断。
@@ -1005,7 +1036,7 @@ xxj-design 是本地优先、Provider 中立的 DSH 商品页设计插件工作�
 4. XXJ-BUG-0020：同 idempotencyKey 不同请求的动态缓存行为，以及 Host 是否可能生成这种碰撞。
 5. XXJ-POT-0002：目标 Electron 版本对 `registerHooks` 的支持及 dist 私有 Sharp 冷启动。
 6. XXJ-DEBT-0001：干净安装时 Host 旧 lock 元数据对 Sharp 实际解析的影响。
-7. 全部 P0 修复后的真实 DSH Desktop + 会话模型 + ComfyUI 全链；本次没有执行这些验收。
+7. 原始审查时全部 P0 修复后的真实 DSH Desktop + 会话模型 + ComfyUI 全链尚未执行。后续 2026-12-14 已完成一次真实运行至生产与审稿，但因 `review-needs-human` 未通过，未覆盖 publish-ready 与打包；详细结果见本文件顶部。
 
 ### 10.4 执行限制与完整性说明
 

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { canonicalJson, signCanonicalPayload, verifyCanonicalPayloadSignature } from './stateSigning.ts'
 import { readFileSync } from 'node:fs'
 import { open, readFile, realpath } from 'node:fs/promises'
@@ -81,6 +82,7 @@ const nonEmptyString = z.string().trim().min(1)
 const nonNegativeInt = z.number().int().nonnegative()
 const positiveInt = z.number().int().positive()
 const sha256Hex = z.string().regex(/^[a-f0-9]{64}$/)
+const agentTaskIdPattern = /^agent_task_[a-f0-9]{24}$/
 const trustedTaskStates = new WeakSet<object>()
 const verifiedSampleReviews = new WeakSet<object>()
 const verifiedSampleReviewBindings = new WeakMap<object, { sourceImageHash?: string; candidateIds: string[] }>()
@@ -1149,14 +1151,12 @@ export interface AgentProductionOutput {
 export type AgentAssetProducer = (context: AgentProductionContext) => Promise<AgentAssetReference[] | AgentProductionOutput> | AgentAssetReference[] | AgentProductionOutput
 
 export interface CreateAgentTaskInput {
-  taskId?: string | undefined
   sourceImages: AgentSourceImage[]
   now?: string | undefined
   storageKey?: Uint8Array | string | undefined
 }
 
 export interface CreateAgentTaskFromVerifiedSourceImagesInput {
-  taskId?: string | undefined
   sourceImages: VerifiedAgentSourceImages
   now?: string | undefined
   storageKey?: Uint8Array | string | undefined
@@ -1319,8 +1319,10 @@ export function createAgentTaskStateFromVerifiedSourceImages(
 ): AgentTaskState {
   assertVerifiedAgentSourceImages(input.sourceImages)
   const sourceImages = input.sourceImages
+  if (Object.hasOwn(input as object, 'taskId')) {
+    throw new Error('Task ID does not match the verified source image identity: caller-controlled task IDs are not accepted')
+  }
   const taskId = createAgentTaskId(sourceImages)
-  if (input.taskId !== undefined && input.taskId !== taskId) throw new Error('Task ID does not match the verified source image identity')
   const createdAt = input.now ?? new Date().toISOString()
   const state = agentTaskStateSchema.parse({
     schemaVersion: AGENT_TASK_SCHEMA_VERSION,
@@ -2327,9 +2329,7 @@ export async function migrateAgentTaskStateFromV6(input: unknown, options: Migra
     throw new Error('Only pre-analysis legacy agent task states can be migrated')
   }
   const sourceImages = await verifySourceImages(parsed.sourceImages)
-  if (parsed.taskId !== createAgentTaskId(sourceImages)) {
-    throw new Error('Task ID does not match the verified source image identity')
-  }
+  assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
   parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
   const next = agentTaskStateSchema.parse({
     ...parsed,
@@ -2386,7 +2386,7 @@ export async function migrateAgentTaskStateFromV7(input: unknown, options: Migra
     throw new Error('Only v7 states before direction sample review can be migrated')
   }
   const sourceImages = await verifySourceImages(parsed.sourceImages)
-  if (parsed.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+  assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
   parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
   const next = agentTaskStateSchema.parse({
     ...parsed,
@@ -2447,7 +2447,7 @@ export async function migrateAgentTaskStateFromV8(input: unknown, options: Migra
     ...(legacyReadiness ? { publishReadiness: legacyReadiness } : {}),
   }) as AgentTaskState
   const sourceImages = await verifySourceImages(parsed.sourceImages)
-  if (parsed.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+  assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
   parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
   // Keep the completed predecessor binding intact: v8 package contents bind
   // baseRevision=R-1 and baseStateHash to the signed predecessor of revision R.
@@ -2488,7 +2488,7 @@ export async function migrateAgentTaskStateFromV9(input: unknown, options: Migra
     ...(legacyReadiness ? { publishReadiness: legacyReadiness } : {}),
   }) as AgentTaskState
   const sourceImages = await verifySourceImages(parsed.sourceImages)
-  if (parsed.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+  assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
   parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
   // Revision, previousStateHash and transition history deliberately stay unchanged:
   // completed package manifests bind their predecessor, not this migrated snapshot.
@@ -2521,7 +2521,7 @@ export async function migrateAgentTaskStateFromV10(input: unknown, options: Migr
     ...(legacyReadiness ? { publishReadiness: legacyReadiness } : {}),
   }) as AgentTaskState
   const sourceImages = await verifySourceImages(parsed.sourceImages)
-  if (parsed.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+  assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
   parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
   const signed = agentTaskStateSchema.parse({
     ...parsed,
@@ -2566,7 +2566,7 @@ export async function migrateAgentTaskStateFromV11(input: unknown, options: Migr
     ...(productionRun ? { productionRun } : {}),
   }) as AgentTaskState
   const sourceImages = await verifySourceImages(parsed.sourceImages)
-  if (parsed.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+  assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
   parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
   // Revision, previousStateHash and transition history deliberately stay unchanged:
   // completed package manifests bind their predecessor, not this migrated snapshot.
@@ -2603,8 +2603,10 @@ export async function migrateAgentTaskStateFromV12(input: unknown, options: Migr
   const parsed = agentTaskStateSchema.parse({ ...previous, schemaVersion: AGENT_TASK_SCHEMA_VERSION }) as AgentTaskState
   if (parsed.phase !== 'completed') {
     const sourceImages = await verifySourceImages(parsed.sourceImages)
-    if (parsed.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+    assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
     parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
+  } else {
+    assertLegacyAgentTaskIdentity(parsed.taskId, parsed.sourceImages)
   }
   const signed = agentTaskStateSchema.parse({
     ...parsed,
@@ -2637,8 +2639,10 @@ export async function migrateAgentTaskStateFromV13(input: unknown, options: Migr
   }) as AgentTaskState
   if (parsed.phase !== 'completed') {
     const sourceImages = await verifySourceImages(parsed.sourceImages)
-    if (parsed.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+    assertLegacyAgentTaskIdentity(parsed.taskId, sourceImages)
     parsed.sourceImages = sourceImages as unknown as AgentSourceImage[]
+  } else {
+    assertLegacyAgentTaskIdentity(parsed.taskId, parsed.sourceImages)
   }
   const signed = agentTaskStateSchema.parse({
     ...parsed,
@@ -2694,12 +2698,10 @@ export async function restoreAgentTaskState(input: unknown, options: RestoreAgen
     if (state.productionAttempt > 1 && manifest.productionAttempt !== state.productionAttempt) {
       throw new Error('Completed task requires a production attempt binding in its package manifest')
     }
-    if (state.taskId !== agentTaskIdFromSourceIdentity(state.sourceImages)) {
-      throw new Error('Task ID does not match the verified source image identity')
-    }
+    assertAgentTaskIdentity(state.taskId, state.sourceImages)
   } else {
   const sourceImages = await verifySourceImages(state.sourceImages)
-  if (state.taskId !== createAgentTaskId(sourceImages)) throw new Error('Task ID does not match the verified source image identity')
+  assertAgentTaskIdentity(state.taskId, sourceImages)
   state.sourceImages = sourceImages as unknown as AgentSourceImage[]
   assertAgentDeliveryMatchesState(state.delivery, {
     groups: state.groups,
@@ -2761,10 +2763,27 @@ export async function restoreAgentTaskState(input: unknown, options: RestoreAgen
 
 export function createAgentTaskId(sourceImages: VerifiedAgentSourceImages): string {
   assertVerifiedAgentSourceImages(sourceImages)
-  return agentTaskIdFromSourceIdentity(sourceImages)
+  return 'agent_task_' + randomBytes(12).toString('hex')
 }
 
-function agentTaskIdFromSourceIdentity(sourceImages: readonly AgentSourceImage[]): string {
+/**
+ * Current-schema restoration accepts historical deterministic IDs and new
+ * random per-creation instance IDs. The latter cannot be recomputed from
+ * source files, so their authenticity is bound by the signed state.
+ */
+function assertAgentTaskIdentity(taskId: string, sourceImages: readonly AgentSourceImage[]): void {
+  if (taskId === legacyAgentTaskIdFromSourceIdentity(sourceImages) || agentTaskIdPattern.test(taskId)) return
+  throw new Error('Task ID does not match the verified source image identity')
+}
+
+/** Old schema versions always used the deterministic source-image identity; never relax this to format-only. */
+function assertLegacyAgentTaskIdentity(taskId: string, sourceImages: readonly AgentSourceImage[]): void {
+  if (taskId === legacyAgentTaskIdFromSourceIdentity(sourceImages)) return
+  throw new Error('Task ID does not match the verified source image identity')
+}
+
+/** Kept for legacy fixtures and audit tooling; never used for new task IDs. */
+export function legacyAgentTaskIdFromSourceIdentity(sourceImages: readonly AgentSourceImage[]): string {
   const identity = sourceImages.map((image) => ({ id: image.id, hash: image.hash })).sort((a, b) => compareCodeUnits(a.id, b.id))
   return 'agent_task_' + sha256(JSON.stringify(identity)).slice(0, 24)
 }

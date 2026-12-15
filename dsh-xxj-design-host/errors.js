@@ -24,12 +24,32 @@ function sanitizeText(value) {
   return text
 }
 
+const agentTaskDeletionCodeMap = Object.freeze({
+  'task-busy': 'CONFLICT',
+  'task-deleted': 'NOT_FOUND',
+  'revision-conflict': 'REVISION_CONFLICT',
+  'task-not-found': 'NOT_FOUND',
+  'invalid-intent': 'INVALID_INPUT',
+  'legacy-schema': 'UNSUPPORTED',
+  'unsupported-anchor': 'UNSUPPORTED',
+  'state-unreadable': 'STATE_UNREADABLE',
+  'unverifiable-state': 'UNVERIFIABLE_STATE',
+  'tombstone-unreadable': 'TOMBSTONE_UNREADABLE',
+  'anchor-repair-failed': 'ANCHOR_REPAIR_FAILED',
+  'cleanup-failed': 'CLEANUP_FAILED',
+})
+
 export function classifyToolError(error) {
   if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return 'ABORTED'
   if (error?.name === 'ZodError' || error?.code === 'INVALID_ARGS') return 'INVALID_INPUT'
+  if (error && typeof error === 'object' && typeof error.code === 'string' && Object.hasOwn(agentTaskDeletionCodeMap, error.code)) {
+    return agentTaskDeletionCodeMap[error.code]
+  }
   const argumentMessage = String(error?.message ?? error)
   if (/^(?:Error:\s*)?invalid arguments?:|expected (?:array|object|string|number|boolean), received|Invalid input:/i.test(argumentMessage)) return 'INVALID_INPUT'
   const message = argumentMessage
+  if (/currently in use by another operation|agent task is busy/i.test(message)) return 'CONFLICT'
+  if (/has been permanently deleted|agent task was deleted/i.test(message)) return 'NOT_FOUND'
   if (/AUTHORIZATION_REQUIRED|authorization required|requires explicit .*authorization|requires.*privacy|acknowledged .*processing|processing authorization|cloud processing/i.test(message)) return 'AUTHORIZATION_REQUIRED'
   if (/revision conflict|expectedRevision|stale.*revision/i.test(message)) return 'REVISION_CONFLICT'
   if (/not found|does not exist|ENOENT/i.test(message)) return 'NOT_FOUND'
@@ -65,7 +85,7 @@ export function finalizeToolContent(_exec, result) {
   const fallbackMessage = result.error?.message ?? parsed?.error?.message ?? parsed?.message ?? result.content?.find((block) => block?.type === 'text')?.text ?? 'Tool execution failed'
   const fallbackCode = classifyToolError({ message: fallbackMessage, name: result.error?.info?.name ?? result.error?.name, code: result.error?.info?.code ?? result.error?.code })
   const rawCode = result.error?.info?.code ?? parsed?.error?.code ?? parsed?.code ?? fallbackCode
-  const code = /^[A-Z][A-Z0-9_]{0,63}$/.test(rawCode) ? rawCode : 'INTERNAL_ERROR'
+  const code = /^[A-Z][A-Z0-9_]{0,63}$/.test(rawCode) ? rawCode : fallbackCode
   const message = fallbackCode === 'INVALID_INPUT' ? fallbackMessage : result.error?.message ?? parsed?.error?.message ?? parsed?.message ?? 'Tool execution failed'
   return [{ type: 'text', text: JSON.stringify({ ok: false, error: { code, message: sanitizeText(message), retryable: false } }) }]
 }

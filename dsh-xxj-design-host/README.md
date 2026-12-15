@@ -4,7 +4,7 @@
 
 ## 当前状态（2026-12-12）
 
-- **工具**：Host 注册 16 个（15 个业务工具 + 1 个全局技能加载工具）。
+- **工具**：Host 全局注册 16 个业务工具和 1 个技能加载工具；默认 native-session 模式另注册源图读取工具，共 18 个。
 - **基线**：核心方向/状态关键回归 184/184（10 个文件；全量未重跑，上次全量 622/623，唯一失败为已修正旧断言）、Host 237/237、preset 4/4；核心 typecheck/build 通过。
 - **D7 已接线**：用户指定风格优先、方向/风格进入交付与提示词、资产矩阵接管槽位、scene 分支保留 AI 正向提示词。
 - **D1 第 1 批已接线**：AI 方向候选（3 个、视觉差异校验）、AI 文案（4 标题 + 卖点、事实锁）、AI other 槽位模块与顺序；Host 新增 `direction-planning.js` / `copy-planning.js` / `module-planning.js`，无适配器或非法输出时显式回退并返回原因。2026-12-12 修复核心状态门禁：此前 `beforeExecute` 注入的 AI 计划一旦合法，`sample_agent_directions` 会在 3 次真实生成后提交失败；现由采样证据哈希绑定放行（离线验证，真实会话未跑）。
@@ -20,7 +20,7 @@
 
 ## 全模式可用
 
-Host 是顶层 profile bundle，15 个业务工具和以下会话能力均为全局注册：
+Host 是顶层 profile bundle，16 个业务工具和以下会话能力均为全局注册：
 
 - `product-page-designer` 技能 provider；
 - `load_product_page_designer` 技能加载工具；
@@ -38,18 +38,20 @@ Host 是顶层 profile bundle，15 个业务工具和以下会话能力均为全
 
 ## 工具
 
-Host 注册 16 个工具：15 个业务工具加 1 个全局技能加载工具。`ctx.xxjDesign.listTools()` 只返回 15 个业务工具。
+Host 全局注册 16 个业务工具和 1 个技能加载工具。默认 native-session 模式还注册 `get_agent_source_images`，共 18 个工具；`ctx.xxjDesign.listTools()` 返回业务工具。
 
 Cordis 4.x 的 effect disposer 是 callable thenable；Host 注册结果必须同步保存，不能 `await` disposer 本身。所有工具、技能 provider、系统提示词和 GUI 路由统一通过 `lifecycle.js` 调用清理，避免注册后自销毁和停用自死锁。
 
 - load_product_page_designer（全局技能加载）
-- intake_agent_images / group_agent_images
+- intake_agent_images / group_agent_images / update_agent_requirements / delete_agent_task
 - analyze_agent_products / propose_agent_skus / confirm_agent_skus
 - sample_agent_directions
 - plan_agent_delivery
 - ask_agent_user_once / submit_agent_user_answers
 - start_agent_production / complete_agent_production
 - review_agent_assets / evaluate_agent_publish_readiness / package_agent_assets
+
+每次导入都会创建独立任务，同图重复导入也使用新的 taskId。删除历史任务时，`delete_agent_task` 根据 taskId 和当前 revision 定位任务，并通过会话向用户确认；删除结果会报告无法安全清理的文件。
 
 ## DSH GUI 首切片
 
@@ -78,7 +80,7 @@ npm test
 node tests/real-comfy-e2e.mjs
 ```
 
-脚本用模拟的 DSH `tools` / `userQuestions` 服务依次调用十六个工具（含 SKU 提出与显式确认、发布就绪评估），但 Provider、工作流、图片生成、确定性评分、持久化、审查与文件夹交付均走真实本机实现。每次运行在 `.e2e/<timestamp>/` 保存 `e2e-result.json`、状态与产物，并把最新目录写入 `.e2e/latest-path.txt`。`npm test` 的工具与生命周期用例覆盖：十六工具注册、严格输入负向回归、提问失败不落状态、答案提交、opaque Provider 同步身份与 alpha 像素转换、Cordis apply/dispose 逆序释放与幂等性、注册失败清理、真实 Provider 生产后 CAS 失配的 staging 清理、发布后清理失败返回告警回执、rollback 删除失败后保留磁盘回执并在宿主重建时恢复重试、未知回执不得删除任意路径、disposer 清理失败后可重试且不重复成功项，以及标准化真实源图的确定性哈希/尺寸/无 alpha 契约。GUI 切片另覆盖设置原子保存/冲突/冷读、模型发现缓存、工作流导入与链接路径防护、secret 补偿、HTTP 认证与状态码、dispose 重试、真实任务投影脱敏与坏任务隔离、新建任务有界图片上传与安全落盘、UI Core 能力声明和加载/失败状态；上一插件功能切片宿主全量 79/79/0/0（duration 13031.6939 ms）；历史 2 个 Windows 符号链接 skip 已改用 junction fallback 实际执行拒绝边界。当前学习闭环切片宿主全量 103/91/12/0，12 失败为 GUI 单进程跨文件 DOM 污染与 normalized-source spawn EPERM，逐文件 GUI 4/4 通过；GUI settings、taskStore learning guard、state/output/storage-key/pending-publications 路径加固及学习/生产/注册/mixed 测试通过。SKU P0 切片宿主全量 105/93/12/0，12 失败仍为 GUI 单进程跨文件 DOM 污染与 normalized-source spawn EPERM；宿主 SKU E2E、路径加固、学习 guard、生产/注册/mixed 定向 44/44 通过。发布就绪门禁切片宿主逐文件全量 105/104/1/0，唯一失败为 normalized-source 子进程 `spawnSync EPERM`；注册、SKU E2E、学习 guard、路径/发布回滚与 mixed 定向 38/38 通过。审稿失败修订切片宿主逐文件全量 121/120/1/0，唯一失败仍为 normalized-source 子进程 `spawnSync EPERM`，UI core 3/3 单独复跑通过；host-state-path-hardening 35/35、host-registration 17/17、host-sku-e2e 2/2。review-failed 全量重生成时 attempt>=2 使用独立资产目录与带 attempt 的幂等键，失败 attempt 资产与逐资产审核完整归档；pending/回滚在 revision、phase、attempt 错配时保留回执与资产，旧 attempt 永不自动清理。该结果不代表真实桌面验收。当前脚本路径在方向选定后调用 `plan_agent_delivery`，冻结动态图片计划、标题候选、卖点、规格、SKU 来源映射与发布检查，再按计划完成生产与完整逐资产审查；审查后调用 `evaluate_agent_publish_readiness`，只有 `publish-ready` 才允许 `package_agent_assets` 创建目录，draft 与 legacy-unverified 均拒绝交付。目录校验包含 `delivery.json`、`sources/` 来源图与 `deliveryHash`，新流程不再生成 ZIP。2026-12-09 已完成最小完整交付层真实 E2E；2026-12-10 的 D7 冒烟因 ComfyUI 服务挂起阻塞，待重启后重跑。
+脚本用模拟的 DSH `tools` / `userQuestions` 服务依次调用十六个工具（含 SKU 提出与显式确认、发布就绪评估），但 Provider、工作流、图片生成、确定性评分、持久化、审查与文件夹交付均走真实本机实现。每次运行在 `.e2e/<timestamp>/` 保存 `e2e-result.json`、状态与产物，并把最新目录写入 `.e2e/latest-path.txt`。`npm test` 的工具与生命周期用例覆盖：工具注册、严格输入负向回归、提问失败不落状态、答案提交、opaque Provider 同步身份与 alpha 像素转换、Cordis apply/dispose 逆序释放与幂等性、注册失败清理、真实 Provider 生产后 CAS 失配的 staging 清理、发布后清理失败返回告警回执、rollback 删除失败后保留磁盘回执并在宿主重建时恢复重试、未知回执不得删除任意路径、disposer 清理失败后可重试且不重复成功项，以及标准化真实源图的确定性哈希/尺寸/无 alpha 契约。GUI 切片另覆盖设置原子保存/冲突/冷读、模型发现缓存、工作流导入与链接路径防护、secret 补偿、HTTP 认证与状态码、dispose 重试、真实任务投影脱敏与坏任务隔离、新建任务有界图片上传与安全落盘、UI Core 能力声明和加载/失败状态；上一插件功能切片宿主全量 79/79/0/0（duration 13031.6939 ms）；历史 2 个 Windows 符号链接 skip 已改用 junction fallback 实际执行拒绝边界。当前学习闭环切片宿主全量 103/91/12/0，12 失败为 GUI 单进程跨文件 DOM 污染与 normalized-source spawn EPERM，逐文件 GUI 4/4 通过；GUI settings、taskStore learning guard、state/output/storage-key/pending-publications 路径加固及学习/生产/注册/mixed 测试通过。SKU P0 切片宿主全量 105/93/12/0，12 失败仍为 GUI 单进程跨文件 DOM 污染与 normalized-source spawn EPERM；宿主 SKU E2E、路径加固、学习 guard、生产/注册/mixed 定向 44/44 通过。发布就绪门禁切片宿主逐文件全量 105/104/1/0，唯一失败为 normalized-source 子进程 `spawnSync EPERM`；注册、SKU E2E、学习 guard、路径/发布回滚与 mixed 定向 38/38 通过。审稿失败修订切片宿主逐文件全量 121/120/1/0，唯一失败仍为 normalized-source 子进程 `spawnSync EPERM`，UI core 3/3 单独复跑通过；host-state-path-hardening 35/35、host-registration 17/17、host-sku-e2e 2/2。review-failed 全量重生成时 attempt>=2 使用独立资产目录与带 attempt 的幂等键，失败 attempt 资产与逐资产审核完整归档；pending/回滚在 revision、phase、attempt 错配时保留回执与资产，旧 attempt 永不自动清理。该结果不代表真实桌面验收。当前脚本路径在方向选定后调用 `plan_agent_delivery`，冻结动态图片计划、标题候选、卖点、规格、SKU 来源映射与发布检查，再按计划完成生产与完整逐资产审查；审查后调用 `evaluate_agent_publish_readiness`，只有 `publish-ready` 才允许 `package_agent_assets` 创建目录，draft 与 legacy-unverified 均拒绝交付。目录校验包含 `delivery.json`、`sources/` 来源图与 `deliveryHash`，新流程不再生成 ZIP。2026-12-09 已完成最小完整交付层真实 E2E；2026-12-10 的 D7 冒烟因 ComfyUI 服务挂起阻塞，待重启后重跑。
 
 `real-comfy-e2e.mjs` 在不修改生产代码的前提下包装本机 `fetch`，捕获实际发往 `http://127.0.0.1:8188/prompt` 的请求体、SHA-256、HTTP 状态与 prompt ID。三张方向样张必须分别携带唯一 directionId，并逐项包含该候选的 palette、composition、lighting、backgroundGuidance、positiveHint 与可选 negativeHint；因此请求级证据可直接证明方向语义到达真实 ComfyUI，而不是仅凭生成结果或 seed 推断。
 

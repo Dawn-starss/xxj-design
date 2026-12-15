@@ -115,10 +115,12 @@ test('a delivery preview lists what a person must decide and signs only once tho
     'an unknown title reports the ids the plan actually generated',
   )
 
-  const signed = await tool.execute({ taskId, expectedRevision: revision, products: [{ productId: 'product-1', selectedTitleCandidateId: product.titleCandidates[0]!.id, attributeDecisions: decisions, logistics }] })
+  const signed = await tool.execute({ taskId, expectedRevision: revision, products: [{ productId: 'product-1', selectedTitleCandidateId: product.titleCandidates[0]!.id, attributeDecisions: decisions, logistics }], copyPlanFallbackReasons: { 'product-1': 'session copy output did not match the contract' } })
   if ('preview' in signed) throw new Error('expected a signed delivery plan')
   assert.deepEqual(unresolvedDeliveryChecks(signed.delivery!), [])
   assert.equal(signed.delivery!.products[0]!.copy.selectedTitleCandidateId, product.titleCandidates[0]!.id)
+  assert.equal(signed.delivery!.products[0]!.copy.strategy.copySource, 'fallback')
+  assert.equal(signed.delivery!.products[0]!.copy.strategy.copyFallbackReason, 'session copy output did not match the contract')
   assert.equal(signed.nextAction, 'start-production')
   const cold = await new FileAgentTaskStateStore({ directory: stateDirectory, storageKey, anchor }).load(taskId)
   assert.equal(cold.delivery?.products[0]!.copy.selectedTitleCandidateId, product.titleCandidates[0]!.id)

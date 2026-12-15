@@ -6,7 +6,14 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
 import { AGENT_DELIVERY_PACKAGE_STATE_SCHEMA_VERSION, AGENT_LEARNING_RECEIPT_SCHEMA_VERSION, AGENT_PRODUCTION_ATTEMPT_STATE_SCHEMA_VERSION, AGENT_PUBLISH_READINESS_STATE_SCHEMA_VERSION, AGENT_SKU_STATE_SCHEMA_VERSION, AGENT_TASK_SCHEMA_VERSION, AGENT_UNDERSTANDING_STATE_SCHEMA_VERSION, LEGACY_AGENT_TASK_SCHEMA_VERSION, PREVIOUS_AGENT_TASK_SCHEMA_VERSION } from './interaction.ts'
-import type { AgentTaskStateAnchor, AgentTaskStateAnchorRecord } from './taskStateStore.ts'
+import {
+  AgentTaskDeletionError,
+  agentTaskDeletionHighWaterRecord,
+  agentTaskDeletionTombstoneSchema,
+  type AgentTaskDeletionTombstone,
+  type AgentTaskStateAnchor,
+  type AgentTaskStateAnchorRecord,
+} from './taskStateStore.ts'
 
 const taskIdPattern = /^agent_task_[a-f0-9]{24}$/
 const anchorLockSchemaVersion = 1
@@ -35,6 +42,23 @@ interface LockRow {
   heartbeat_at: number
   fence: number
   active: number
+}
+
+function sameAnchorRecord(left: AgentTaskStateAnchorRecord, right: AgentTaskStateAnchorRecord): boolean {
+  return left.schemaVersion === right.schemaVersion
+    && left.taskId === right.taskId
+    && left.revision === right.revision
+    && left.stateHash === right.stateHash
+}
+
+function sameTombstone(left: AgentTaskDeletionTombstone, right: AgentTaskDeletionTombstone): boolean {
+  return left.version === right.version
+    && left.taskId === right.taskId
+    && left.deletedFromSchemaVersion === right.deletedFromSchemaVersion
+    && left.deletedFromRevision === right.deletedFromRevision
+    && left.deletedFromStateHash === right.deletedFromStateHash
+    && left.deletionId === right.deletionId
+    && left.deletedAt === right.deletedAt
 }
 
 export interface FileAgentTaskStateAnchorOptions {
@@ -219,6 +243,40 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
     return this.readRecordSync(taskId)
   }
 
+  async getTombstone(taskId: string): Promise<AgentTaskDeletionTombstone | undefined> {
+    this.assertTaskId(taskId)
+    return this.readTombstoneSync(taskId)
+  }
+
+  async retire(taskId: string, expectedRecord: AgentTaskStateAnchorRecord, tombstone: AgentTaskDeletionTombstone): Promise<AgentTaskDeletionTombstone> {
+    this.assertTaskId(taskId)
+    const expected = anchorRecordSchema.parse(expectedRecord)
+    const parsedTombstone = agentTaskDeletionTombstoneSchema.parse(tombstone)
+    if (expected.taskId !== taskId || parsedTombstone.taskId !== taskId) throw new Error('Agent task state anchor task ID does not match')
+    if (parsedTombstone.deletedFromSchemaVersion !== expected.schemaVersion
+      || parsedTombstone.deletedFromRevision !== expected.revision
+      || parsedTombstone.deletedFromStateHash !== expected.stateHash) {
+      throw new Error('Agent task deletion tombstone does not match the expected anchor record')
+    }
+    return this.withLock(taskId, async (_assertOwnership, lease) => {
+      const existing = this.readTombstoneSync(taskId)
+      let effective: AgentTaskDeletionTombstone
+      if (existing) {
+        if (existing.deletedFromSchemaVersion === expected.schemaVersion
+          && existing.deletedFromRevision === expected.revision
+          && existing.deletedFromStateHash === expected.stateHash) {
+          effective = existing
+        } else {
+          throw new Error('Agent task state deletion tombstone conflicts with an existing deletion record')
+        }
+      } else {
+        effective = parsedTombstone
+      }
+      await this.commitTombstone(taskId, expected, effective, lease, existing !== undefined)
+      return Object.freeze({ ...effective })
+    })
+  }
+
   private readRecordSync(taskId: string): AgentTaskStateAnchorRecord | undefined {
     this.assertTaskId(taskId)
     let serialized: string
@@ -266,11 +324,59 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
     return Object.freeze({ ...parsed })
   }
 
+  private readTombstoneSync(taskId: string): AgentTaskDeletionTombstone | undefined {
+    this.assertTaskId(taskId)
+    let serialized: string
+    const path = this.tombstonePath(taskId)
+    let info
+    try { info = lstatSync(path) }
+    catch (error) { if (hasCode(error, 'ENOENT')) return undefined; throw error }
+    if (info.isSymbolicLink() || !info.isFile() || info.nlink > 1) throw new Error('Agent task state deletion tombstone must be a regular single-link file')
+    let current = resolve(this.directory)
+    while (true) {
+      const directoryInfo = lstatSync(current)
+      if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) throw new Error('Agent task state anchor root must not pass through a symbolic link or non-directory')
+      if (relative(current, realpathSync.native(current)) !== '') throw new Error('Agent task state anchor root must not pass through a symbolic link or junction')
+      const parent = dirname(current)
+      if (parent === current) break
+      current = parent
+    }
+    const canonicalRoot = realpathSync.native(this.directory)
+    const canonicalPath = realpathSync.native(path)
+    const rel = relative(canonicalRoot, canonicalPath)
+    if (!rel || rel === '..' || rel.startsWith('..' + (process.platform === 'win32' ? '\\' : '/')) || isAbsolute(rel)) throw new Error('Agent task state deletion tombstone escapes its root')
+    const descriptor = openSync(canonicalPath, 'r')
+    let failure: unknown
+    try {
+      const opened = fstatSync(descriptor)
+      if (!opened.isFile() || opened.dev !== info.dev || opened.ino !== info.ino || opened.nlink > 1) throw new Error('Agent task state deletion tombstone changed while it was being opened')
+      serialized = readFileSync(descriptor, 'utf8')
+    } catch (error) {
+      failure = error
+      throw error
+    } finally {
+      try { closeSync(descriptor) }
+      catch (error) {
+        if (failure === undefined) throw error
+        attachCleanupError(failure, error)
+      }
+    }
+    let parsed: AgentTaskDeletionTombstone
+    try {
+      parsed = agentTaskDeletionTombstoneSchema.parse(JSON.parse(serialized) as unknown)
+    } catch (error) {
+      throw new Error('Agent task state deletion tombstone is corrupt: ' + taskId, { cause: error })
+    }
+    if (parsed.taskId !== taskId) throw new Error('Agent task state deletion tombstone task ID does not match')
+    return Object.freeze({ ...parsed })
+  }
+
   async advance(taskId: string, record: AgentTaskStateAnchorRecord): Promise<void> {
     this.assertTaskId(taskId)
     const parsed = anchorRecordSchema.parse(record)
     if (parsed.taskId !== taskId) throw new Error('Agent task state anchor task ID does not match')
     await this.withLock(taskId, async (_assertOwnership, lease) => {
+      this.assertNotTombstoned(taskId)
       await this.commitAdvance(taskId, parsed, lease)
     })
   }
@@ -281,8 +387,16 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
     const parsedBase = anchorRecordSchema.parse(base)
     if (parsed.taskId !== taskId || parsedBase.taskId !== taskId) throw new Error('Agent task state anchor task ID does not match')
     await this.withLock(taskId, async (_assertOwnership, lease) => {
+      this.assertNotTombstoned(taskId)
       await this.commitAdvance(taskId, parsed, lease, parsedBase)
     })
+  }
+
+  private assertNotTombstoned(taskId: string): void {
+    const tombstone = this.readTombstoneSync(taskId)
+    if (tombstone) {
+      throw new AgentTaskDeletionError('task-deleted', 'Agent task has been permanently deleted: ' + taskId, { tombstone })
+    }
   }
 
   private assertTaskId(taskId: string): void {
@@ -291,6 +405,10 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
 
   private recordPath(taskId: string): string {
     return join(this.directory, taskId + '.anchor.json')
+  }
+
+  private tombstonePath(taskId: string): string {
+    return join(this.directory, taskId + '.tombstone.json')
   }
 
   private databasePath(): string {
@@ -313,8 +431,12 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
       assertContainedPath(rootIdentity.path, path, 'Agent task state anchor lock database')
       if (!suffix) identity = { path: realpathSync.native(path), dev: info.dev, ino: info.ino }
     }
-    if (identity && this.databaseIdentity) assertSamePath(identity, this.databaseIdentity, 'Agent task state anchor lock database')
-    if (!this.databaseIdentity) this.databaseIdentity = identity
+    if (this.databaseIdentity) {
+      if (!identity) throw new Error('Agent task state anchor lock database disappeared while its cached handle was open')
+      assertSamePath(identity, this.databaseIdentity, 'Agent task state anchor lock database')
+    } else if (identity) {
+      this.databaseIdentity = identity
+    }
   }
 
   private database(): DatabaseSync {
@@ -437,8 +559,17 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
         active = 1`).run(taskId, lease.token, pid, heartbeatAt, fence)
   }
 
-  private isStaleLease(row: LockRow, now: number): boolean {
-    return !isProcessAlive(row.pid) || now - row.heartbeat_at > this.lockStaleMs
+  /**
+   * Only a confirmed-dead owner makes a lease reclaimable. A live process with
+   * an expired heartbeat (long operation or paused process) is never preempted;
+   * acquireLease fails closed instead.
+   */
+  private isStaleLease(row: LockRow): boolean {
+    return !isProcessAlive(row.pid)
+  }
+
+  private isHeartbeatStale(row: LockRow, now: number): boolean {
+    return now - row.heartbeat_at > this.lockStaleMs
   }
 
   private assertNoLegacyLock(taskId: string): void {
@@ -459,7 +590,12 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
         const lease = this.transaction(() => {
           const current = this.readLease(taskId)
           const now = Date.now()
-          if (current?.active && !this.isStaleLease(current, now)) return undefined
+          if (current?.active && !this.isStaleLease(current)) {
+            if (this.isHeartbeatStale(current, now)) {
+              throw new Error('Agent task state anchor lock is held by live process ' + current.pid + ' with an expired heartbeat; refusing to reclaim stale lease: ' + taskId)
+            }
+            return undefined
+          }
           const token = randomUUID()
           const fence = (current?.fence ?? 0) + 1
           this.writeLease(taskId, { token, fence, commitInProgress: false }, process.pid, now, fence)
@@ -612,6 +748,7 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
         throw new Error('Agent task state anchor lock ownership was lost')
       }
       this.assertNoLegacyLock(taskId)
+      this.assertNotTombstoned(taskId)
       database.prepare('UPDATE anchor_locks SET heartbeat_at = ? WHERE task_id = ? AND token = ? AND fence = ? AND active = 1')
         .run(Date.now(), taskId, lease.token, lease.fence)
       const current = this.readRecordSync(taskId)
@@ -659,6 +796,104 @@ export class FileAgentTaskStateAnchor implements AgentTaskStateAnchor {
         lease.commitInProgress = false
       }
     }
+  }
+
+  private async commitTombstone(taskId: string, expected: AgentTaskStateAnchorRecord, tombstone: AgentTaskDeletionTombstone, lease: LockLease, tombstoneAlreadyPersisted: boolean): Promise<void> {
+    const rootIdentity = this.requireRootIdentity()
+    const tombstonePath = this.tombstonePath(taskId)
+    const recordPath = this.recordPath(taskId)
+    const desiredRecord = agentTaskDeletionHighWaterRecord(tombstone)
+    const currentBefore = this.readRecordSync(taskId)
+    if (!currentBefore) {
+      if (!tombstoneAlreadyPersisted) throw new Error('Agent task state anchor record is missing before deletion')
+      const persistedBefore = this.readTombstoneSync(taskId)
+      if (!persistedBefore || !sameTombstone(persistedBefore, tombstone)) {
+        throw new Error('Agent task state deletion tombstone is missing before anchor repair')
+      }
+    } else if (!sameAnchorRecord(currentBefore, expected) && !sameAnchorRecord(currentBefore, desiredRecord)) {
+      throw new Error('Agent task state anchor record changed before deletion')
+    }
+    const needsRecordBump = !currentBefore || !sameAnchorRecord(currentBefore, desiredRecord)
+    const needsTombstoneWrite = !tombstoneAlreadyPersisted
+    let tombstoneTemporary: string | undefined
+    let recordTemporary: string | undefined
+    let database: DatabaseSync | undefined
+    let transactionStarted = false
+    let failure: unknown
+    try {
+      if (needsTombstoneWrite) tombstoneTemporary = this.prepareAtomicRecord(tombstonePath, JSON.stringify(tombstone, null, 2) + '\n', rootIdentity)
+      if (needsRecordBump) recordTemporary = this.prepareAtomicRecord(recordPath, JSON.stringify(desiredRecord, null, 2) + '\n', rootIdentity)
+      database = this.database()
+      this.beginImmediate(database, () => { lease.commitInProgress = true })
+      transactionStarted = true
+      const currentLease = this.readLease(taskId)
+      if (!currentLease || currentLease.active !== 1 || currentLease.token !== lease.token || currentLease.fence !== lease.fence) {
+        throw new Error('Agent task state anchor lock ownership was lost')
+      }
+      this.assertNoLegacyLock(taskId)
+      database.prepare('UPDATE anchor_locks SET heartbeat_at = ? WHERE task_id = ? AND token = ? AND fence = ? AND active = 1')
+        .run(Date.now(), taskId, lease.token, lease.fence)
+      const existing = this.readTombstoneSync(taskId)
+      if (tombstoneAlreadyPersisted) {
+        if (!existing || !sameTombstone(existing, tombstone)) {
+          throw new Error('Agent task state deletion tombstone changed during deletion')
+        }
+      } else if (existing) {
+        if (!sameTombstone(existing, tombstone)) {
+          throw new Error('Agent task state deletion tombstone conflicts with an existing deletion record')
+        }
+        tombstoneTemporary = this.discardTemporaryOrKeep(tombstoneTemporary, rootIdentity)
+      }
+      const current = this.readRecordSync(taskId)
+      if (current) {
+        if (!sameAnchorRecord(current, expected) && !sameAnchorRecord(current, desiredRecord)) {
+          throw new Error('Agent task state anchor record changed before deletion')
+        }
+      } else if (!existing || !sameTombstone(existing, tombstone)) {
+        throw new Error('Agent task state anchor record is missing before deletion')
+      }
+      if (tombstoneTemporary !== undefined) {
+        const identity = this.preparedRecordIdentities.get(tombstoneTemporary)
+        this.onBeforeRecordRename(tombstoneTemporary, tombstonePath)
+        this.renameAtomicSync(tombstoneTemporary, tombstonePath, rootIdentity, identity)
+        this.syncDirectorySync(tombstonePath)
+      }
+      if (recordTemporary !== undefined) {
+        if (!current || !sameAnchorRecord(current, desiredRecord)) {
+          const identity = this.preparedRecordIdentities.get(recordTemporary)
+          this.onBeforeRecordRename(recordTemporary, recordPath)
+          this.renameAtomicSync(recordTemporary, recordPath, rootIdentity, identity)
+          this.syncDirectorySync(recordPath)
+        }
+      }
+      this.commit(database)
+      if (tombstoneTemporary !== undefined) this.preparedRecordIdentities.delete(tombstoneTemporary)
+      if (recordTemporary !== undefined) this.preparedRecordIdentities.delete(recordTemporary)
+    } catch (error) {
+      failure = error
+      if (transactionStarted && database) {
+        try { database.exec('ROLLBACK') } catch (cleanupError) { attachCleanupError(failure, cleanupError) }
+      }
+      throw error
+    } finally {
+      let cleanupFailure: unknown
+      for (const temporary of [tombstoneTemporary, recordTemporary]) {
+        if (temporary === undefined) continue
+        this.preparedRecordIdentities.delete(temporary)
+        try { this.discardTemporary(temporary, undefined, rootIdentity) }
+        catch (cleanupError) {
+          if (failure === undefined) cleanupFailure ??= cleanupError
+          else attachCleanupError(failure, cleanupError)
+        }
+      }
+      lease.commitInProgress = false
+      if (cleanupFailure !== undefined) throw cleanupFailure
+    }
+  }
+
+  private discardTemporaryOrKeep(temporary: string | undefined, rootIdentity: PathIdentity): string | undefined {
+    if (temporary !== undefined) this.discardTemporary(temporary, undefined, rootIdentity)
+    return undefined
   }
 
   private prepareAtomicRecord(path: string, content: string, rootIdentity: PathIdentity): string {

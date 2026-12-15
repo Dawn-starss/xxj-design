@@ -58,7 +58,7 @@
 | 维度 | 状态 | 当前证据 | 未覆盖边界 |
 | --- | --- | --- | --- |
 | 核心 Agent 引擎 | 学习闭环、SKU P0、发布就绪、审稿失败修订、完整目录交付、D7 方向/风格接线、D1 AI 方向/文案/模块大纲、D2 四层事实锁与 prompt-v6 字段级回退、D4 看图打磨证据与字段级重生门禁、D4.5 六维 realism 与版本化外观清单、D5 外观账本与撞车提示、D3 模型档案与 object_info 预检、阶段 2 理解契约代码/离线完成 | 核心 D3 相关回归 87/87（D3 后未重跑全量；上次全量 622/623，唯一失败为已修正的旧 controlHints 断言；含 D1/D2/D3/D4/D4.5/D5 契约、交付接线、详情契约、长图合成与 scene AI 正向词）；阶段 2 独立复审 GO | 真实视觉/ComfyUI E2E（AI 提示词分支）、AI 策划链/D2/D3/D4/D4.5/D5 桌面实跑、自适应工作流 |
-| DSH 宿主集成 | 已接线 15 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付、schema 14 迁移、三个会话模型策划适配器与 D4 视觉打磨链路 | 宿主全量 237/237/0/0（含 D4 polish-review/polish-loop、方向/文案/模块适配器、提示词适配器、方向/风格接线与用户风格优先级）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；AI 策划链/D4 桌面实跑、模型生成停止路径与真实 ComfyUI E2E |
+| DSH 宿主集成 | 已接线 16 个业务工具、全局技能加载工具、Host service、配置/凭据、完整目录交付、schema 14 迁移、三个会话模型策划适配器与 D4 视觉打磨链路 | 宿主全量 237/237/0/0（含 D4 polish-review/polish-loop、方向/文案/模块适配器、提示词适配器、方向/风格接线与用户风格优先级）；桌面真实任务已完成原生上传、intake、分组、需求与候选理解并到达 `sku-confirmation`；`get_agent_source_images` Schema 已修复；技能与加载工具全局注册；父进程零 Sharp/libvips | 全模式与问答/两阶段重分析桌面复验；AI 策划链/D4 桌面实跑、模型生成停止路径与真实 ComfyUI E2E |
 | 方向采样 | 已实现 | 健康检查、ProviderContext、超时 abort、发布锁与失败路径回归通过 | 当前版本真实 ComfyUI 全链 |
 | 生产与交付 | local 与现有 mixed 代码/离线已完成；互补型 mixed 与 cloud-only 待实现 | taskId/attempt 隔离、失败关闭、package 恢复、completed 幂等、publish-ready 门禁；完整目录含资产/来源/预览/证据 | 本地预处理流水线、cloud-only、互补型 mixed、真实 ComfyUI/云端 E2E |
 | Agent 自我学习 | 代码/离线已实现，真实宿主未验 | 新 Agent Outbox、applied 回执、weak/strong 分流、类目/商品隔离、包事件对账、恢复与 legacy v8 迁移回归通过 | 真实 ComfyUI/DSH 会话与生产验收 |
@@ -182,7 +182,7 @@ dsh-xxj-design-host/index.js
 
 ### 5.2 新 Agent 链路
 
-1. `intake_agent_images`：宿主限制允许根目录，复验图片 ID/路径唯一性、SHA-256、尺寸并保存 revision 0。
+1. `intake_agent_images`：宿主限制允许根目录，复验图片 ID/路径唯一性、SHA-256、尺寸并保存 revision 0。每次新建分配独立任务 ID，同源图再次导入也创建新任务。
 2. `group_agent_images`：可提交显式语义分组，或在需求授权后调用当前会话视觉模型自动分组；两种路径都由状态机强制完整分区，不能按文件名或颜色相似度冒充自动分组。
 3. `analyze_agent_products`：视觉适配器只读私有快照，返回证据化观察、事实、分组冲突与最多三个阻断问题；调用前后复验原图和快照，取消或文件变化均不提交。低置信度、待确认与敏感声明不能进入事实锁，重复组只形成建议，必须显式重新分组。
 4. `propose_agent_skus` / `confirm_agent_skus`：提出 low/pending 候选，必须由用户显式确认/拒绝；生成稳定 SKU、规格矩阵与来源映射，未确认不得进入方向采样。
@@ -193,6 +193,8 @@ dsh-xxj-design-host/index.js
 9. `review_agent_assets`：先复验资产，再由宿主 reviewer 判定；模型不能直接提交 verdict。宿主返回完整聚合与逐资产报告。
 10. `evaluate_agent_publish_readiness`：review 通过后显式评估 checklist、preflight、类目、逐资产审核、attempt 与资产哈希；只有 publish-ready 才可打包。
 11. `package_agent_assets`：要求 publish-ready 后生成完整交付文件夹并完成任务；目录包含预览联系表与四类证据，按用户最新口径不输出 ZIP。
+
+历史任务可通过 `delete_agent_task` 删除。该工具使用 taskId 和 expectedRevision，并由会话向用户确认具体任务；删除协议校验状态和租约，保留防复活记录，并报告无法安全清理的文件。外部原图和全局共享账本保留。
 
 ## 6. Agent 状态机
 
@@ -458,7 +460,7 @@ cloud-only 只表示**最终成品图由云端生成**，不代表整个流程�
 
 `capabilities.get`、`settings.get`、`settings.validate`、`settings.save`、`settings.reset`、`secrets.set`、`secrets.clear`、`models.list`、`comfy.health`、`workflows.validate`、`workflows.import`、`workflows.list`、`tasks.list`、`tasks.detail`、`tasks.create`。
 
-宿主默认注册 15 个 Agent 业务工具（含 `update_agent_requirements` 与 `evaluate_agent_publish_readiness`），另有 1 个全局技能加载工具 `load_product_page_designer`；`productUnderstandingMode === 'native-session'` 时额外条件注册 `get_agent_source_images`，因此该模式下业务工具为 16 个。现有 GUI 仍没有生产、方向选择、审核、readiness 或打包写 API。未来前端应优先通过 DSH 会话调用这些工具，侧栏只做辅助；不得仅凭工具工厂存在就宣称 GUI 已具备写操作。
+宿主全局注册 16 个 Agent 业务工具（含 `delete_agent_task`、`update_agent_requirements` 与 `evaluate_agent_publish_readiness`），另有 1 个全局技能加载工具 `load_product_page_designer`；默认的 `productUnderstandingMode === 'native-session'` 模式额外注册 `get_agent_source_images`，因此该模式下业务工具为 17 个。现有 GUI 仍没有生产、方向选择、审核、readiness 或打包写 API。未来前端应优先通过 DSH 会话调用这些工具，侧栏只做辅助；不得仅凭工具工厂存在就宣称 GUI 已具备写操作。
 
 ### 11.3 上传限制
 

@@ -121,7 +121,7 @@ function median(values: number[]): number {
 }
 
 /** Sample all four borders and use their median colour as the background model. */
-function sampleBackground(data: Buffer, width: number, height: number): Rgb {
+function sampleBackground(data: Buffer, width: number, height: number): { color: Rgb; spread: number } {
   const samples: Rgb[] = []
   const step = Math.max(1, Math.floor(Math.min(width, height) / 128))
   const add = (x: number, y: number) => {
@@ -130,74 +130,98 @@ function sampleBackground(data: Buffer, width: number, height: number): Rgb {
   }
   for (let x = 0; x < width; x += step) { add(x, 0); add(x, height - 1) }
   for (let y = 0; y < height; y += step) { add(0, y); add(width - 1, y) }
-  return { r: median(samples.map((sample) => sample.r)), g: median(samples.map((sample) => sample.g)), b: median(samples.map((sample) => sample.b)) }
+  const color = { r: median(samples.map((sample) => sample.r)), g: median(samples.map((sample) => sample.g)), b: median(samples.map((sample) => sample.b)) }
+  const distances = samples.map((sample) => colorDistance(sample, color)).sort((a, b) => a - b)
+  const spread = distances[Math.ceil(distances.length * 0.95) - 1] ?? 0
+  return { color, spread }
 }
 
-function segmentProduct(data: Buffer, width: number, height: number): { mask: Buffer; coverage: number; bbox: { left: number; top: number; right: number; bottom: number } } {
+export function segmentProduct(data: Buffer, width: number, height: number): { mask: Buffer; coverage: number; bbox: { left: number; top: number; right: number; bottom: number } } {
   const pixels = width * height
-  const background = new Uint8Array(pixels)
-  const queue = new Int32Array(pixels)
   const hasAlpha = data.some((value, index) => index % 4 === 3 && value < 255)
-  const backgroundRgb = sampleBackground(data, width, height)
+  const backgroundModel = sampleBackground(data, width, height)
+  const backgroundRgb = backgroundModel.color
   // Seed only border pixels close to the sampled background, then grow through
   // locally similar neighbours. A single global colour distance cannot follow
   // textured/gradient fabric and leaves large patches behind as false product.
   const seedThreshold = 42
   const localThreshold = 16
-  let head = 0
-  let tail = 0
-  const markBackground = (index: number) => {
-    background[index] = 1
-    queue[tail++] = index
-  }
-  const seed = (index: number) => {
-    if (background[index]) return
-    const offset = index * 4
-    if (hasAlpha) {
-      if (data[offset + 3]! > 0) return
-    } else if (colorDistance({ r: data[offset]!, g: data[offset + 1]!, b: data[offset + 2]! }, backgroundRgb) > seedThreshold) {
-      return
+  const maximumBackgroundDistance = backgroundModel.spread + seedThreshold
+  const floodBackground = (boundBackgroundDrift: boolean): Uint8Array => {
+    const background = new Uint8Array(pixels)
+    const queue = new Int32Array(pixels)
+    let head = 0
+    let tail = 0
+    const markBackground = (index: number) => {
+      background[index] = 1
+      queue[tail++] = index
     }
-    markBackground(index)
-  }
-  const visit = (index: number, neighbour: number) => {
-    if (background[index]) return
-    const offset = index * 4
-    if (hasAlpha) {
-      if (data[offset + 3]! > 0) return
-    } else if (colorDistance(
-      { r: data[offset]!, g: data[offset + 1]!, b: data[offset + 2]! },
-      { r: data[neighbour * 4]!, g: data[neighbour * 4 + 1]!, b: data[neighbour * 4 + 2]! },
-    ) > localThreshold) {
-      return
+    const seed = (index: number) => {
+      if (background[index]) return
+      const offset = index * 4
+      if (hasAlpha) {
+        if (data[offset + 3]! > 0) return
+      } else if (colorDistance({ r: data[offset]!, g: data[offset + 1]!, b: data[offset + 2]! }, backgroundRgb) > seedThreshold) {
+        return
+      }
+      markBackground(index)
     }
-    markBackground(index)
+    const visit = (index: number, neighbour: number) => {
+      if (background[index]) return
+      const offset = index * 4
+      if (hasAlpha) {
+        if (data[offset + 3]! > 0) return
+      } else {
+        const color = { r: data[offset]!, g: data[offset + 1]!, b: data[offset + 2]! }
+        const neighbourColor = {
+          r: data[neighbour * 4]!,
+          g: data[neighbour * 4 + 1]!,
+          b: data[neighbour * 4 + 2]!,
+        }
+        if (colorDistance(color, neighbourColor) > localThreshold) return
+        if (boundBackgroundDrift && colorDistance(color, backgroundRgb) > maximumBackgroundDistance) return
+      }
+      markBackground(index)
+    }
+    for (let x = 0; x < width; x++) { seed(x); seed((height - 1) * width + x) }
+    for (let y = 0; y < height; y++) { seed(y * width); seed(y * width + width - 1) }
+    while (head < tail) {
+      const index = queue[head++]!
+      const x = index % width
+      const y = Math.floor(index / width)
+      if (x > 0) visit(index - 1, index)
+      if (x + 1 < width) visit(index + 1, index)
+      if (y > 0) visit(index - width, index)
+      if (y + 1 < height) visit(index + width, index)
+    }
+    return background
   }
-  for (let x = 0; x < width; x++) { seed(x); seed((height - 1) * width + x) }
-  for (let y = 0; y < height; y++) { seed(y * width); seed(y * width + width - 1) }
-  while (head < tail) {
-    const index = queue[head++]!
-    const x = index % width
-    const y = Math.floor(index / width)
-    if (x > 0) visit(index - 1, index)
-    if (x + 1 < width) visit(index + 1, index)
-    if (y > 0) visit(index - width, index)
-    if (y + 1 < height) visit(index + width, index)
+  const countForeground = (background: Uint8Array) => {
+    let foreground = 0
+    for (let index = 0; index < pixels; index++) {
+      if (!background[index] && (!hasAlpha || data[index * 4 + 3]! > 0)) foreground++
+    }
+    return foreground
+  }
+  let background = floodBackground(false)
+  let rawForeground = countForeground(background)
+  let rawCoverage = rawForeground / pixels
+  // Keep existing passing masks unchanged. Retry only when the first flood
+  // consumed nearly all of the product by drifting along a shallow colour ramp.
+  if (rawCoverage < 0.02) {
+    background = floodBackground(true)
+    rawForeground = countForeground(background)
+    rawCoverage = rawForeground / pixels
+  }
+  if (!Number.isFinite(rawCoverage) || rawCoverage < 0.02 || rawCoverage > 0.92) {
+    throw new Error('Scene canvas segmentation failed: product coverage must be between 0.02 and 0.92 (observed ' + rawCoverage.toFixed(4) + ')')
   }
 
   const foregroundMask = Buffer.alloc(pixels)
-  let rawForeground = 0
   for (let index = 0; index < pixels; index++) {
     const offset = index * 4
     const isProduct = !background[index] && (!hasAlpha || data[offset + 3]! > 0)
-    if (isProduct) {
-      foregroundMask[index] = 255
-      rawForeground++
-    }
-  }
-  const rawCoverage = rawForeground / pixels
-  if (!Number.isFinite(rawCoverage) || rawCoverage < 0.02 || rawCoverage > 0.92) {
-    throw new Error('Scene canvas segmentation failed: product coverage must be between 0.02 and 0.92 (observed ' + rawCoverage.toFixed(4) + ')')
+    if (isProduct) foregroundMask[index] = 255
   }
 
   // Complex source backgrounds can contain edge-connected objects such as a table,
@@ -205,10 +229,11 @@ function segmentProduct(data: Buffer, width: number, height: number): { mask: Bu
   // the source border, and ignore tiny specks so they cannot expand the product
   // bounding box. A product that truly touches the border still fails below.
   const labels = new Int32Array(pixels)
+  const queue = new Int32Array(pixels)
   const componentSizes: number[] = []
   const componentTouchesBorder: boolean[] = []
-  head = 0
-  tail = 0
+  let head = 0
+  let tail = 0
   for (let start = 0; start < pixels; start++) {
     if (!foregroundMask[start] || labels[start]) continue
     const label = componentSizes.length + 1
@@ -332,19 +357,28 @@ export async function createSceneCanvas(input: {
     try { maskBytes = await readFile(input.maskPath) } catch (error) {
       throw new Error('Scene canvas cannot read source mask: ' + (error instanceof Error ? error.message : String(error)))
     }
-    const maskDecoded = await sharp(maskBytes).removeAlpha().raw().toBuffer({ resolveWithObject: true })
-    if (maskDecoded.info.width !== sourceWidth || maskDecoded.info.height !== sourceHeight || maskDecoded.info.channels < 1) {
+    const maskMetadata = await sharp(maskBytes).metadata()
+    const maskDecoded = await sharp(maskBytes).raw().toBuffer({ resolveWithObject: true })
+    const maskChannels = maskDecoded.info.channels
+    if (maskDecoded.info.width !== sourceWidth || maskDecoded.info.height !== sourceHeight || maskChannels < 1) {
       throw new Error('Scene canvas source mask dimensions must match the source image')
     }
     const mask = Buffer.alloc(sourceWidth * sourceHeight)
+    const useAlpha = maskMetadata.hasAlpha && maskDecoded.data.some((value, index) => index % maskChannels === maskChannels - 1 && value < 255)
     let left = sourceWidth
     let top = sourceHeight
     let right = -1
     let bottom = -1
     let foreground = 0
     for (let index = 0; index < mask.length; index++) {
-      if (maskDecoded.data[index * maskDecoded.info.channels]! <= 127) continue
-      mask[index] = 255
+      const offset = index * maskChannels
+      const value = useAlpha
+        ? maskDecoded.data[offset + maskChannels - 1]!
+        : maskChannels >= 3
+          ? Math.round(maskDecoded.data[offset]! * 0.299 + maskDecoded.data[offset + 1]! * 0.587 + maskDecoded.data[offset + 2]! * 0.114)
+          : maskDecoded.data[offset]!
+      mask[index] = value
+      if (value <= 127) continue
       foreground++
       const x = index % sourceWidth
       const y = Math.floor(index / sourceWidth)

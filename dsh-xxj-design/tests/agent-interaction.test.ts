@@ -22,6 +22,7 @@ import {
   computeAgentLearningReceiptHash,
   createAgentTaskId,
   createAgentTaskState,
+  legacyAgentTaskIdFromSourceIdentity,
   getNextAgentTaskAction,
   restoreAgentTaskState,
   runAgentProduction,
@@ -78,8 +79,7 @@ function image(id: string): AgentSourceImage {
 }
 
 async function createTask(sourceImages: AgentSourceImage[], at = now, storageKey?: Uint8Array | string) {
-  const verified = await verifySourceImages(sourceImages)
-  return createAgentTaskState({ taskId: createAgentTaskId(verified), sourceImages, now: at, storageKey })
+  return createAgentTaskState({ sourceImages, now: at, storageKey })
 }
 
 async function waitForChildReady(
@@ -334,17 +334,63 @@ test('agent task intake verifies real source files and rejects empty or duplicat
   await assert.rejects(() => createTask([{ ...first, hash: sha256('wrong') }]), /Source image hash does not match/)
   await assert.rejects(() => createTask([{ ...first, width: 2 }]), /Source image dimensions do not match/)
   const verified = await verifySourceImages([image('b'), image('a')])
-  assert.match(createAgentTaskId(verified), /^agent_task_[a-f0-9]{24}$/)
+  const generatedId = createAgentTaskId(verified)
+  assert.match(generatedId, /^agent_task_[a-f0-9]{24}$/)
+  assert.notEqual(createAgentTaskId(verified), generatedId)
   assert.throws(() => createAgentTaskId([image('a')] as never), /must be verified/)
   const derivedA = await createTask([image('a')])
   const derivedAAgain = await createTask([image('a')])
-  assert.equal(derivedA.taskId, derivedAAgain.taskId)
-  await assert.rejects(() => createAgentTaskState({ taskId: 'caller-controlled', sourceImages: [image('a')], now }), /Task ID does not match/)
+  assert.notEqual(derivedA.taskId, derivedAAgain.taskId)
+  assert.deepEqual(derivedA.sourceImages, derivedAAgain.sourceImages)
+  await assert.rejects(() => createAgentTaskState({ taskId: 'caller-controlled', sourceImages: [image('a')], now } as never), /caller-controlled|Task ID does not match/)
+  const callerSuppliedId = createAgentTaskId(await verifySourceImages([image('a')]))
+  await assert.rejects(() => createAgentTaskState({ taskId: callerSuppliedId, sourceImages: [image('a')], now } as never), /caller-controlled|Task ID does not match/)
   const derivedB = await createTask([image('b')])
   assert.notEqual(derivedA.taskId, derivedB.taskId)
   const tamperedTask = JSON.parse(JSON.stringify(derivedA))
   tamperedTask.taskId = 'another-task'
   await assert.rejects(() => restoreAgentTaskState(tamperedTask, { storageKey: 'test-storage-key-with-at-least-32-chars', minimumRevision: 0 }), /requires a state signature/)
+})
+
+test('historical deterministic task IDs remain readable and signature-bound', async () => {
+  const storageKey = 'test-storage-key-with-at-least-32-chars'
+  const source = image('legacy-identity')
+  const verified = await verifySourceImages([source])
+  const legacyTaskId = legacyAgentTaskIdFromSourceIdentity(verified)
+  assert.match(legacyTaskId, /^agent_task_[a-f0-9]{24}$/)
+  const created = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const historical = JSON.parse(JSON.stringify(created)) as Record<string, unknown>
+  historical.taskId = legacyTaskId
+  delete historical.stateSignature
+  historical.stateSignature = signCanonicalPayload(historical, storageKey)
+  const state = await restoreAgentTaskState(historical, { storageKey, minimumRevision: 0 })
+  assert.equal(state.taskId, legacyTaskId)
+  assert.equal(state.sourceImages[0]?.hash, sha256(sourcePng))
+
+  const restored = await restoreAgentTaskState(JSON.parse(JSON.stringify(state)), { storageKey, minimumRevision: 0 })
+  assert.equal(restored.taskId, legacyTaskId)
+  const grouped = transitionAgentTask(restored, {
+    type: 'products-grouped',
+    groups: [{ id: 'legacy-group', productId: 'product-1', sourceImageIds: ['legacy-identity'], primaryImageId: 'legacy-identity', status: 'grouped' }],
+  }, now, { storageKey })
+  assert.equal(grouped.taskId, legacyTaskId)
+  assert.ok(grouped.stateSignature)
+
+  const tamperedTask = JSON.parse(JSON.stringify(grouped))
+  tamperedTask.taskId = 'agent_task_' + 'f'.repeat(24)
+  await assert.rejects(
+    () => restoreAgentTaskState(tamperedTask, { storageKey, minimumRevision: grouped.revision }),
+    /signature is invalid/,
+  )
+
+  const malformedTask = JSON.parse(JSON.stringify(state))
+  malformedTask.taskId = 'not-an-agent-task-id'
+  delete malformedTask.stateSignature
+  malformedTask.stateSignature = signCanonicalPayload(malformedTask, storageKey)
+  await assert.rejects(
+    () => restoreAgentTaskState(malformedTask, { storageKey, minimumRevision: 0 }),
+    /Task ID does not match/,
+  )
 })
 
 test('product grouping must partition every source image exactly once and cannot be empty', async () => {
@@ -1038,7 +1084,7 @@ test('file state store recovers an intent after head persistence fails', async (
   assert.equal((await store.load(initial.taskId)).revision, 1)
 })
 
-test('file state store reclaims a stale SQLite lease even when its owner process is still alive', async (t) => {
+test('file state store fails closed on a stale live-PID SQLite lease and reclaims a dead-PID lease', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-agent-state-live-lease-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const storageKey = 'test-storage-key-with-at-least-32-chars'
@@ -1049,10 +1095,35 @@ test('file state store reclaims a stale SQLite lease even when its owner process
   const database = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
   database.prepare('UPDATE task_state_locks SET token = ?, pid = ?, heartbeat_at = 0, active = 1, fence = fence + 1 WHERE task_id = ?')
     .run('stale-live-owner', process.pid, initial.taskId)
+  const staleLease = database.prepare('SELECT fence FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { fence: number }
   database.close()
   const groups: ProductGroup[] = [{ id: 'live-group', productId: 'product-1', sourceImageIds: ['live-lease'], primaryImageId: 'live-lease', status: 'grouped' }]
   const newer = transitionAgentTask(initial, { type: 'products-grouped', groups }, now, { storageKey })
+  await assert.rejects(() => store.save(newer), /live process .*expired heartbeat.*refusing to reclaim/i)
+  assert.equal((await anchor.get(initial.taskId))?.revision, 0)
+  const preserved = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  try {
+    const row = preserved.prepare('SELECT token, pid, heartbeat_at, fence, active FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { token: string; pid: number; heartbeat_at: number; fence: number; active: number }
+    assert.equal(row.token, 'stale-live-owner')
+    assert.equal(row.pid, process.pid)
+    assert.equal(row.heartbeat_at, 0)
+    assert.equal(row.fence, staleLease.fence)
+    assert.equal(row.active, 1)
+    // Simulate the owner dying so a replacement may recover the lease.
+    preserved.prepare('UPDATE task_state_locks SET pid = ? WHERE task_id = ?').run(999_999_999, initial.taskId)
+  } finally {
+    preserved.close()
+  }
   await store.save(newer)
+  const recovered = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  try {
+    const row = recovered.prepare('SELECT token, fence, active FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { token: string; fence: number; active: number }
+    assert.notEqual(row.token, 'stale-live-owner')
+    assert.equal(row.fence, staleLease.fence + 1)
+    assert.equal(row.active, 0)
+  } finally {
+    recovered.close()
+  }
   assert.equal((await store.load(initial.taskId)).revision, 1)
 })
 
@@ -1146,8 +1217,32 @@ test('file state store cannot delete a replacement intent after losing ownership
   assert.equal(readFileSync(join(dir, initial.taskId + '.intent.json'), 'utf8'), replacementIntent)
 
   const recoveryStore = new FileAgentTaskStateStore({ directory: dir, storageKey, anchor: memory, lockTimeoutMs: 3_000, lockStaleMs: 10 })
+  await assert.rejects(() => recoveryStore.load(initial.taskId), /live process .*expired heartbeat.*refusing to reclaim/i)
+  assert.equal((await memory.get(initial.taskId))?.revision, 0)
+  assert.equal(readFileSync(join(dir, initial.taskId + '.intent.json'), 'utf8'), replacementIntent)
+  const lockDatabase = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  let replacementFence: number
+  try {
+    const row = lockDatabase.prepare('SELECT token, pid, fence, active FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { token: string; pid: number; fence: number; active: number }
+    assert.equal(row.token, 'replacement-owner')
+    assert.equal(row.pid, process.pid)
+    assert.equal(row.active, 1)
+    replacementFence = row.fence
+    lockDatabase.prepare('UPDATE task_state_locks SET pid = ? WHERE task_id = ?').run(999_999_999, initial.taskId)
+  } finally {
+    lockDatabase.close()
+  }
   assert.equal((await recoveryStore.load(initial.taskId)).revision, 0)
   assert.equal(existsSync(join(dir, initial.taskId + '.intent.json')), false)
+  const recovered = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  try {
+    const row = recovered.prepare('SELECT token, fence, active FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { token: string; fence: number; active: number }
+    assert.notEqual(row.token, 'replacement-owner')
+    assert.equal(row.fence, replacementFence + 1)
+    assert.equal(row.active, 0)
+  } finally {
+    recovered.close()
+  }
 })
 
 test('file state store releases the SQLite writer while anchor advance is pending', async (t) => {
@@ -1378,9 +1473,31 @@ test('file state store preserves a recoverable lease when release fails', async 
   failingStore.close()
   const database = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
   database.exec('UPDATE task_state_locks SET heartbeat_at = 0')
+  const staleLease = database.prepare('SELECT token, fence FROM task_state_locks LIMIT 1').get() as { token: string; fence: number }
   database.close()
   const store = new FileAgentTaskStateStore({ directory: dir, storageKey, anchor, lockTimeoutMs: 3_000, lockStaleMs: 1_000 })
+  await assert.rejects(() => store.save(initial), /live process .*expired heartbeat.*refusing to reclaim/i)
+  const preserved = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  try {
+    const row = preserved.prepare('SELECT token, pid, fence, active FROM task_state_locks LIMIT 1').get() as { token: string; pid: number; fence: number; active: number }
+    assert.equal(row.token, staleLease.token)
+    assert.equal(row.pid, process.pid)
+    assert.equal(row.fence, staleLease.fence)
+    assert.equal(row.active, 1)
+    preserved.prepare('UPDATE task_state_locks SET pid = ?').run(999_999_999)
+  } finally {
+    preserved.close()
+  }
   await store.save(initial)
+  const recovered = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  try {
+    const row = recovered.prepare('SELECT token, fence, active FROM task_state_locks LIMIT 1').get() as { token: string; fence: number; active: number }
+    assert.notEqual(row.token, staleLease.token)
+    assert.equal(row.fence, staleLease.fence + 1)
+    assert.equal(row.active, 0)
+  } finally {
+    recovered.close()
+  }
   assert.equal((await store.load(initial.taskId)).revision, 0)
   store.close()
 })
@@ -1569,10 +1686,34 @@ test('file state store cannot quarantine a replacement intent after losing owner
 
   const database = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
   database.prepare('UPDATE task_state_locks SET heartbeat_at = 0 WHERE task_id = ?').run(initial.taskId)
+  const staleLease = database.prepare('SELECT token, fence FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { token: string; fence: number }
   database.close()
   const recoveryStore = new FileAgentTaskStateStore({ directory: dir, storageKey, anchor, lockTimeoutMs: 3_000, lockStaleMs: 10 })
+  await assert.rejects(() => recoveryStore.load(initial.taskId), /live process .*expired heartbeat.*refusing to reclaim/i)
+  assert.equal(readFileSync(intent, 'utf8'), replacementIntent)
+  assert.equal(readdirSync(dir).some((name) => name.includes('.intent.json.corrupt.')), false)
+  const preserved = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  try {
+    const row = preserved.prepare('SELECT token, pid, fence, active FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { token: string; pid: number; fence: number; active: number }
+    assert.equal(row.token, staleLease.token)
+    assert.equal(row.pid, process.pid)
+    assert.equal(row.fence, staleLease.fence)
+    assert.equal(row.active, 1)
+    preserved.prepare('UPDATE task_state_locks SET pid = ? WHERE task_id = ?').run(999_999_999, initial.taskId)
+  } finally {
+    preserved.close()
+  }
   assert.equal((await recoveryStore.load(initial.taskId)).revision, 1)
   assert.equal(existsSync(intent), false)
+  const recovered = new DatabaseSync(join(dir, 'task-state-locks.sqlite'))
+  try {
+    const row = recovered.prepare('SELECT token, fence, active FROM task_state_locks WHERE task_id = ?').get(initial.taskId) as { token: string; fence: number; active: number }
+    assert.notEqual(row.token, staleLease.token)
+    assert.equal(row.fence, staleLease.fence + 1)
+    assert.equal(row.active, 0)
+  } finally {
+    recovered.close()
+  }
 })
 
 test('file state store fails closed on unsupported SQLite lease schema versions', async (t) => {

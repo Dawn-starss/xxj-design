@@ -12,8 +12,11 @@ import type { GenerationRequest, GenerationResult, ImageProvider } from '../src/
 import {
   AGENT_TASK_SCHEMA_VERSION,
   createAgentTaskState,
+  legacyAgentTaskIdFromSourceIdentity,
   migrateAgentTaskStateFromV8,
+  restoreAgentTaskState,
   transitionAgentTask,
+  verifySourceImages,
   type AgentSourceImage,
   type AgentTaskState,
   type ProductGroup,
@@ -112,7 +115,18 @@ function factsFor(source: AgentSourceImage, productId = 'product-1') {
   }]
 }
 
-async function createAnalyzedFixture(label: string, categoryId = 'general/accessory', persistAnalyzed = true) {
+async function createLegacyInitialState(source: AgentSourceImage): Promise<AgentTaskState> {
+  const verified = await verifySourceImages([source])
+  const legacyTaskId = legacyAgentTaskIdFromSourceIdentity(verified)
+  const created = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const historical = JSON.parse(JSON.stringify(created)) as Record<string, unknown>
+  historical.taskId = legacyTaskId
+  delete historical.stateSignature
+  historical.stateSignature = signCanonicalPayload(historical, storageKey)
+  return restoreAgentTaskState(historical, { storageKey, minimumRevision: 0 })
+}
+
+async function createAnalyzedFixture(label: string, categoryId = 'general/accessory', persistAnalyzed = true, legacyIdentity = false) {
   const root = join(fixtureDir, label)
   mkdirSync(root, { recursive: true })
   const sourcePath = join(root, 'source.png')
@@ -120,7 +134,9 @@ async function createAnalyzedFixture(label: string, categoryId = 'general/access
   writeFileSync(sourcePath, sourceBytes)
   const source: AgentSourceImage = { id: 'source-1', path: sourcePath, hash: sha256(sourceBytes), width: 32, height: 32 }
   const group: ProductGroup = { id: 'group-1', productId: 'product-1', sourceImageIds: [source.id], primaryImageId: source.id, status: 'grouped' }
-  const initial = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const initial = legacyIdentity
+    ? await createLegacyInitialState(source)
+    : await createAgentTaskState({ sourceImages: [source], now, storageKey })
   const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [group] }, now, { storageKey })
   const analyzed = transitionAgentTask(grouped, {
     type: 'analysis-completed',
@@ -240,8 +256,8 @@ async function completeProductionAndPackage(fixture: Awaited<ReturnType<typeof c
   return { started, completed, reviewCompleted, reviewed, packaged }
 }
 
-async function createCompletedFixture(label: string) {
-  const fixture = await createAnalyzedFixture(label)
+async function createCompletedFixture(label: string, legacyIdentity = false) {
+  const fixture = await createAnalyzedFixture(label, 'general/accessory', true, legacyIdentity)
   try {
     const sampled = await sampleDirections(fixture)
     const production = await completeProductionAndPackage(fixture, sampled.revision)
@@ -811,7 +827,7 @@ test('completed reads fail closed when an applied outbox payload was tampered wi
 })
 
 test('legacy signed v8 completed states migrate to legacy-unverified and never fabricate learning events', async (t) => {
-  const fixture = await createCompletedFixture('legacy-v8')
+  const fixture = await createCompletedFixture('legacy-v8', true)
   t.after(() => closeStore(fixture.learningStore))
   const migrationNow = '2026-12-04T00:00:00.000Z'
   const originalManifest = fixture.cold.packageManifest!

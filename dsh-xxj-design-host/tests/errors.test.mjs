@@ -103,3 +103,32 @@ test('rendered output is bounded and declares truncation', () => {
   assert.equal(parsed.originalChars > 65_536, true)
   assert.ok(rendered[0].text.length < 66_000)
 })
+test('agent task deletion codes map to stable host error codes in classification and finalization', () => {
+  assert.equal(classifyToolError(new Error('Agent task is currently in use by another operation')), 'CONFLICT')
+  assert.equal(classifyToolError(new Error('Agent task has been permanently deleted')), 'NOT_FOUND')
+  const cases = [
+    ['task-busy', 'Agent task is currently in use by another operation', 'CONFLICT'],
+    ['task-deleted', 'Agent task has been permanently deleted', 'NOT_FOUND'],
+    ['revision-conflict', 'Agent task revision conflict: expected 1, found 2', 'REVISION_CONFLICT'],
+    ['task-not-found', 'Agent task does not exist', 'NOT_FOUND'],
+    ['invalid-intent', 'Agent task deletion requires explicit intent', 'INVALID_INPUT'],
+    ['unsupported-anchor', 'Anchor does not support deletion', 'UNSUPPORTED'],
+    ['state-unreadable', 'Agent task state cannot be verified for deletion', 'STATE_UNREADABLE'],
+    ['unverifiable-state', 'Agent task state cannot be verified without a trusted high-water anchor', 'UNVERIFIABLE_STATE'],
+    ['tombstone-unreadable', 'Agent task deletion tombstone could not be read', 'TOMBSTONE_UNREADABLE'],
+    ['anchor-repair-failed', 'Agent task deletion anchor repair failed', 'ANCHOR_REPAIR_FAILED'],
+    ['cleanup-failed', 'Task artifact cleanup failed', 'CLEANUP_FAILED'],
+  ]
+  for (const [code, message, expected] of cases) {
+    const error = Object.assign(new Error(message), { name: 'AgentTaskDeletionError', code })
+    assert.equal(classifyToolError(error), expected, code)
+    assert.equal(toHostToolError(error).code, expected, code)
+    const content = finalizeToolContent({}, {
+      isError: true,
+      error: { message, info: { name: 'AgentTaskDeletionError', code } },
+      content: [{ type: 'text', text: message }],
+    })
+    const parsed = JSON.parse(content[0].text)
+    assert.equal(parsed.error.code, expected, code + ' finalize')
+  }
+})
