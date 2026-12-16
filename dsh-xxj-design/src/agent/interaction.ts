@@ -1427,7 +1427,16 @@ export async function verifyAgentAssetReferences(assets: readonly AgentAssetRefe
  * local/ComfyUI/cloud producer; the state machine binds its verified outputs to
  * this task, its product groups and the selected directions before accepting them.
  */
-export async function runAgentProduction(state: AgentTaskState, producer: AgentAssetProducer, execution?: AgentProductionExecution): Promise<VerifiedAgentProductionRun> {
+export async function runAgentProduction(
+  state: AgentTaskState,
+  producer: AgentAssetProducer,
+  execution?: AgentProductionExecution,
+  discardUnverified?: (
+    assets: readonly AgentAssetReference[],
+    taskId: string,
+    productionAttempt: number,
+  ) => Promise<void> | void,
+): Promise<VerifiedAgentProductionRun> {
   const current = parseTrustedTaskState(state)
   if (current.phase !== 'production') throw new Error('Production assets can only be produced during the production phase')
   if (current.groups.length === 0 || current.groups.some((group) => current.selectedDirections[group.productId]?.status !== 'selected')) throw new Error('Every product group requires a selected direction before production')
@@ -1442,33 +1451,44 @@ export async function runAgentProduction(state: AgentTaskState, producer: AgentA
     ...(current.delivery ? { delivery: current.delivery } : {}),
   })
   const produced = await producer(context)
-  const assets = await verifyAgentAssetReferences(Array.isArray(produced) ? produced : produced.assets)
-  const polish = Array.isArray(produced) || produced.polish === undefined
-    ? undefined
-    : agentPolishRecordSchema.parse(produced.polish)
-  const productionExecution = Array.isArray(produced) ? execution : produced.execution ?? execution
-  const verifiedExecution = productionExecution ? verifyAgentProductionExecution(productionExecution, assets) : undefined
-  assertAgentAssetsMatchDelivery(current.delivery, assets)
-  for (const group of current.groups) {
-    if (!assets.some((asset) => asset.productId === group.productId)) throw new Error('Production did not produce an asset for product group: ' + group.productId)
+  try {
+    const assets = await verifyAgentAssetReferences(Array.isArray(produced) ? produced : produced.assets)
+    const polish = Array.isArray(produced) || produced.polish === undefined
+      ? undefined
+      : agentPolishRecordSchema.parse(produced.polish)
+    const productionExecution = Array.isArray(produced) ? execution : produced.execution ?? execution
+    const verifiedExecution = productionExecution ? verifyAgentProductionExecution(productionExecution, assets) : undefined
+    assertAgentAssetsMatchDelivery(current.delivery, assets)
+    for (const group of current.groups) {
+      if (!assets.some((asset) => asset.productId === group.productId)) throw new Error('Production did not produce an asset for product group: ' + group.productId)
+    }
+    const directions = Object.fromEntries(current.groups.map((group) => [group.productId, current.selectedDirections[group.productId]!.candidateId!]))
+    const evidence = {
+      taskId: current.taskId,
+      attempt: current.productionAttempt,
+      productIds: current.groups.map((group) => group.productId),
+      directions,
+      sourceImages: current.sourceImages as unknown as VerifiedAgentSourceImages,
+      groups: current.groups,
+      productAnalyses: current.productAnalyses,
+      categoryProfile: current.categoryProfile!,
+      assets,
+      ...(verifiedExecution ? { execution: verifiedExecution } : {}),
+      ...(polish ? { polish } : {}),
+    }
+    const run = deepFreeze(evidence) as unknown as VerifiedAgentProductionRun
+    verifiedProductionRuns.add(run)
+    return run
+  } catch (error) {
+    if (discardUnverified) {
+      try {
+        await discardUnverified(Array.isArray(produced) ? produced : produced.assets, current.taskId, current.productionAttempt)
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'Unverified production output cleanup failed')
+      }
+    }
+    throw error
   }
-  const directions = Object.fromEntries(current.groups.map((group) => [group.productId, current.selectedDirections[group.productId]!.candidateId!]))
-  const evidence = {
-    taskId: current.taskId,
-    attempt: current.productionAttempt,
-    productIds: current.groups.map((group) => group.productId),
-    directions,
-    sourceImages: current.sourceImages as unknown as VerifiedAgentSourceImages,
-    groups: current.groups,
-    productAnalyses: current.productAnalyses,
-    categoryProfile: current.categoryProfile!,
-    assets,
-    ...(verifiedExecution ? { execution: verifiedExecution } : {}),
-    ...(polish ? { polish } : {}),
-  }
-  const run = deepFreeze(evidence) as unknown as VerifiedAgentProductionRun
-  verifiedProductionRuns.add(run)
-  return run
 }
 
 export type AutomaticDirectionSelection =

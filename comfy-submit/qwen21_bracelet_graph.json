@@ -1,0 +1,67 @@
+{
+  "1": {
+    "class_type": "UnetLoaderGGUF",
+    "inputs": {
+      "unet_name": "qwen-image-2.1-Q4_K_M.gguf"
+    }
+  },
+  "2": {
+    "class_type": "CLIPLoaderGGUF",
+    "inputs": {
+      "clip_name": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+      "type": "qwen_image"
+    }
+  },
+  "3": {
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "qwen_image_2.1_vae_bf16.safetensors"
+    }
+  },
+  "4": {
+    "class_type": "LoadImage",
+    "inputs": {
+      "image": "AF97F115CA8296CA03ED3CDBB73E45C4.jpg"
+    }
+  },
+  "8": {
+    "class_type": "KSampler",
+    "inputs": {
+      "model": ["1", 0],
+      "seed": 697347605756508,
+      "steps": 25,
+      "cfg": 3,
+      "sampler_name": "euler",
+      "scheduler": "simple",
+      "positive": ["24", 0],
+      "negative": ["24", 1],
+      "latent_image": ["24", 2],
+      "denoise": 1
+    }
+  },
+  "9": {
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": ["8", 0],
+      "vae": ["3", 0]
+    }
+  },
+  "10": {
+    "class_type": "SaveImage",
+    "inputs": {
+      "images": ["9", 0],
+      "filename_prefix": "Qwen_Img2Img"
+    }
+  },
+  "24": {
+    "class_type": "TextEncodeQwenImage21",
+    "inputs": {
+      "clip": ["2", 0],
+      "prompt": "E-commerce product main photo of the exact same bracelet shown in <image1>. Keep every detail of the bracelet identical: the olive-green and lime translucent faceted glass beads, the clear crystal beads, the pale blue and milky-white frosted beads, the polished silver butterfly charm and the silver star charm, and the small silver spacer beads on a clear elastic cord. Preserve the bracelet's circular arrangement, bead count, bead colors, bead shapes and charm positions exactly - do not add, remove, resize, recolor or rearrange any bead or charm. Present it as a clean premium Taobao product listing main image: center the bracelet, balanced composition, on a seamless soft white-to-light-gray studio background with a subtle natural soft shadow beneath. Soft even studio lighting with gentle specular highlights on the glossy beads and metallic charms, sharp focus, crisp high-detail commercial product photography, realistic natural colors, no text, no watermark, no logo.",
+      "negative_prompt": "changed bracelet, different bracelet, missing beads, extra beads, missing butterfly charm, missing star charm, deformed charms, altered bead colors, faded colors, overexposed, underexposed, blurry, out of focus, low resolution, jpeg artifacts, watermark, text, logo, signature, human hands, phone, desk, yellow table, paint smudges, cluttered background, distorted shape, duplicated charms, cartoon, illustration, CGI, plastic look",
+      "resolution": 864,
+      "images.image_1": ["4", 0],
+      "vae": ["3", 0]
+    }
+  }
+}

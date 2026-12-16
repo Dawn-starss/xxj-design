@@ -12,7 +12,7 @@ import { createSessionPolishReviewAdapter } from './polish-review.js'
 import { runPolishLoop } from './polish-loop.js'
 import { createTaskCloudBudget } from './cloud-budget.js'
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, constants, existsSync, fstatSync, lstatSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -27,6 +27,7 @@ import {
   getCategoryProfile,
   openEphemeralLearningStore,
   safelyRemoveAgentDirectory,
+  safelyRemoveAgentFile,
   safelyRemoveEmptyAgentDirectory,
   buildPrompt,
   PROMPT_VERSION,
@@ -52,6 +53,8 @@ import {
   plannedAppearanceFingerprint,
   readAppearanceLedger,
   APPEARANCE_LEDGER_SCHEMA_VERSION,
+  signCanonicalPayload,
+  verifyCanonicalPayloadSignature,
 } from 'dsh-xxj-design'
 
 const executionContext = new AsyncLocalStorage()
@@ -499,6 +502,419 @@ function createPendingPublicationFile(path, directoryToken, contents) {
 function isStrictDescendantPath(parent, child) {
   const entry = relative(resolve(parent), resolve(child))
   return Boolean(entry) && entry !== '..' && !entry.startsWith('..' + sep) && !isAbsolute(entry)
+}
+
+const productionStagingOwnershipKind = 'agent-production-staging-ownership-v1'
+const productionStagingDirectoryPrefix = '.agent-production-staging-'
+
+function productionStagingOwnershipDirectory(stateDirectory) {
+  return join(stateDirectory, 'production-staging-ownership')
+}
+
+function productionStagingOwnershipPath(stateDirectory, taskId, runId) {
+  if (!publicationTaskIdPattern.test(taskId) || !/^[a-f0-9-]{36}$/.test(runId)) {
+    throw new Error('Invalid production staging ownership identity')
+  }
+  return join(productionStagingOwnershipDirectory(stateDirectory), taskId + '-' + runId + '.json')
+}
+
+function captureProductionStagingOwnershipDirectoryToken(stateDirectory) {
+  const canonicalStateDirectory = assertRealDirectoryChainSync(stateDirectory, 'Agent state directory')
+  const directory = productionStagingOwnershipDirectory(stateDirectory)
+  const canonicalDirectory = assertRealDirectoryChainSync(directory, 'Production staging ownership directory')
+  if (!sameResolvedPath(dirname(canonicalDirectory), canonicalStateDirectory)
+    || basename(canonicalDirectory) !== 'production-staging-ownership') {
+    throw new Error('Production staging ownership directory must remain directly inside the agent state directory')
+  }
+  const stateInfo = lstatSync(canonicalStateDirectory)
+  const directoryInfo = lstatSync(directory)
+  if (stateInfo.isSymbolicLink() || !stateInfo.isDirectory() || directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
+    throw new Error('Production staging ownership directory must be a real directory')
+  }
+  return {
+    path: directory,
+    canonicalParent: canonicalStateDirectory,
+    canonicalPath: canonicalDirectory,
+    parentDevice: stateInfo.dev,
+    parentInode: stateInfo.ino,
+    device: directoryInfo.dev,
+    inode: directoryInfo.ino,
+  }
+}
+
+function assertProductionStagingOwnershipDirectoryToken(token) {
+  if (!token || typeof token.path !== 'string' || typeof token.canonicalParent !== 'string' || typeof token.canonicalPath !== 'string') {
+    throw new Error('Production staging ownership directory identity is unavailable')
+  }
+  const canonicalParent = assertRealDirectoryChainSync(token.canonicalParent, 'Agent state directory')
+  const canonicalPath = assertRealDirectoryChainSync(token.path, 'Production staging ownership directory')
+  if (!sameResolvedPath(canonicalParent, token.canonicalParent)
+    || !sameResolvedPath(canonicalPath, token.canonicalPath)
+    || !sameResolvedPath(dirname(canonicalPath), canonicalParent)
+    || basename(canonicalPath) !== 'production-staging-ownership') {
+    throw new Error('Production staging ownership directory changed; access was refused')
+  }
+  const parentInfo = lstatSync(token.canonicalParent)
+  const directoryInfo = lstatSync(token.path)
+  if (parentInfo.isSymbolicLink() || !parentInfo.isDirectory() || directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()
+    || parentInfo.dev !== token.parentDevice || parentInfo.ino !== token.parentInode
+    || directoryInfo.dev !== token.device || directoryInfo.ino !== token.inode) {
+    throw new Error('Production staging ownership directory identity changed; access was refused')
+  }
+}
+
+function ensureProductionStagingOwnershipDirectory(stateDirectory, files) {
+  if (files.directoryToken !== undefined) {
+    assertProductionStagingOwnershipDirectoryToken(files.directoryToken)
+    return files.directoryToken
+  }
+  const canonicalStateDirectory = assertRealDirectoryChainSync(stateDirectory, 'Agent state directory')
+  const directory = productionStagingOwnershipDirectory(stateDirectory)
+  assertRealDirectoryChainSync(directory, 'Production staging ownership directory', true)
+  try {
+    mkdirSync(directory)
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error
+  }
+  const token = captureProductionStagingOwnershipDirectoryToken(stateDirectory)
+  if (!sameResolvedPath(token.canonicalParent, canonicalStateDirectory)) {
+    throw new Error('Agent state directory changed before production staging ownership setup')
+  }
+  files.directoryToken = token
+  return token
+}
+
+function validateProductionStagingOwnershipPayload(payload, stateDirectory, outputDirectory, taskId, ownershipDirectoryToken) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+    || payload.kind !== productionStagingOwnershipKind || payload.version !== 1
+    || payload.taskId !== taskId || !publicationTaskIdPattern.test(taskId)) {
+    throw new Error('Invalid production staging ownership payload')
+  }
+  if (!Number.isSafeInteger(payload.productionAttempt) || payload.productionAttempt < 1
+    || !/^[a-f0-9-]{36}$/.test(payload.runId)
+    || !Number.isSafeInteger(payload.ownerPid) || payload.ownerPid < 1
+    || typeof payload.ownerToken !== 'string' || !/^[a-f0-9-]{36}$/.test(payload.ownerToken)
+    || !Number.isSafeInteger(payload.stateRevision) || payload.stateRevision < 0
+    || typeof payload.createdAt !== 'string' || !Number.isFinite(Date.parse(payload.createdAt))) {
+    throw new Error('Production staging ownership payload has invalid run metadata')
+  }
+  const token = payload.directoryToken
+  if (!token || typeof token !== 'object' || Array.isArray(token)
+    || typeof token.path !== 'string' || typeof token.canonicalParent !== 'string' || typeof token.canonicalPath !== 'string') {
+    throw new Error('Production staging ownership payload has no directory identity')
+  }
+  for (const field of ['parentDevice', 'parentInode', 'device', 'inode']) {
+    if (!Number.isInteger(token[field]) || token[field] < 0) throw new Error('Production staging ownership payload has invalid directory identity: ' + field)
+  }
+  const outputRoot = payload.outputRoot
+  if (!outputRoot || typeof outputRoot !== 'object' || Array.isArray(outputRoot)
+    || typeof outputRoot.path !== 'string' || typeof outputRoot.canonicalPath !== 'string'
+    || !Number.isInteger(outputRoot.device) || outputRoot.device < 0
+    || !Number.isInteger(outputRoot.inode) || outputRoot.inode < 0) {
+    throw new Error('Production staging ownership payload has invalid output root identity')
+  }
+  const stateRoot = payload.stateRoot
+  const ownershipDirectory = payload.ownershipDirectory
+  if (!stateRoot || typeof stateRoot !== 'object' || Array.isArray(stateRoot)
+    || !sameResolvedPath(stateRoot.path, resolve(stateDirectory))
+    || !sameResolvedPath(stateRoot.canonicalPath, resolve(ownershipDirectoryToken.canonicalParent))
+    || !Number.isInteger(stateRoot.device) || stateRoot.device < 0
+    || !Number.isInteger(stateRoot.inode) || stateRoot.inode < 0
+    || !ownershipDirectory || typeof ownershipDirectory !== 'object' || Array.isArray(ownershipDirectory)
+    || !sameResolvedPath(ownershipDirectory.path, resolve(ownershipDirectoryToken.path))
+    || !sameResolvedPath(ownershipDirectory.canonicalPath, resolve(ownershipDirectoryToken.canonicalPath))
+    || !Number.isInteger(ownershipDirectory.parentDevice) || ownershipDirectory.parentDevice < 0
+    || !Number.isInteger(ownershipDirectory.parentInode) || ownershipDirectory.parentInode < 0
+    || !Number.isInteger(ownershipDirectory.device) || ownershipDirectory.device < 0
+    || !Number.isInteger(ownershipDirectory.inode) || ownershipDirectory.inode < 0) {
+    throw new Error('Production staging ownership payload has invalid ownership directory identity')
+  }
+  const stateInfo = lstatSync(stateDirectory)
+  if (stateInfo.isSymbolicLink() || !stateInfo.isDirectory()
+    || stateInfo.dev !== stateRoot.device || stateInfo.ino !== stateRoot.inode
+    || ownershipDirectory.parentDevice !== stateInfo.dev || ownershipDirectory.parentInode !== stateInfo.ino
+    || ownershipDirectory.device !== ownershipDirectoryToken.device || ownershipDirectory.inode !== ownershipDirectoryToken.inode) {
+    throw new Error('Production staging ownership state root identity changed')
+  }
+  const outputCanonical = assertRealDirectoryChainSync(outputDirectory, 'Agent output directory')
+  const directory = resolve(token.path)
+  const name = basename(directory)
+  const expectedStagingPrefix = productionStagingDirectoryPrefix + taskId + '-' + payload.productionAttempt + '-' + payload.runId + '-'
+  if (!sameResolvedPath(outputRoot.path, resolve(outputDirectory))
+    || !sameResolvedPath(outputRoot.canonicalPath, outputCanonical)
+    || !sameResolvedPath(token.canonicalParent, outputCanonical)
+    || !sameResolvedPath(dirname(directory), resolve(outputDirectory))
+    || !name.startsWith(expectedStagingPrefix)
+    || !isStrictDescendantPath(outputCanonical, resolve(token.canonicalPath))
+    || !sameResolvedPath(dirname(resolve(token.canonicalPath)), outputCanonical)) {
+    throw new Error('Production staging ownership payload has an unsafe directory path')
+  }
+  const outputInfo = lstatSync(outputDirectory)
+  if (outputInfo.isSymbolicLink() || !outputInfo.isDirectory()
+    || outputInfo.dev !== outputRoot.device || outputInfo.ino !== outputRoot.inode
+    || token.parentDevice !== outputInfo.dev || token.parentInode !== outputInfo.ino) {
+    throw new Error('Production staging ownership output root identity changed')
+  }
+  try {
+    if (!sameResolvedPath(realpathSync.native(directory), resolve(token.canonicalPath))) {
+      throw new Error('Production staging ownership directory canonical path changed')
+    }
+    const directoryInfo = lstatSync(directory)
+    if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()
+      || directoryInfo.dev !== token.device || directoryInfo.ino !== token.inode) {
+      throw new Error('Production staging ownership directory identity changed')
+    }
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+  }
+  return Object.freeze({ ...payload, stateRoot: Object.freeze({ ...stateRoot }), ownershipDirectory: Object.freeze({ ...ownershipDirectory }), directoryToken: Object.freeze({ ...token }), outputRoot: Object.freeze({ ...outputRoot }) })
+}
+
+function readProductionStagingOwnershipReceipt(path, stateDirectory, outputDirectory, taskId, storageKey, files) {
+  const directoryToken = files.directoryToken ?? captureProductionStagingOwnershipDirectoryToken(stateDirectory)
+  files.directoryToken = directoryToken
+  assertProductionStagingOwnershipDirectoryToken(directoryToken)
+  if (!sameResolvedPath(dirname(resolve(path)), resolve(directoryToken.path))) {
+    throw new Error('Production staging ownership receipt has an unsafe path')
+  }
+  const fileToken = createAgentFileCleanupTokenSync(path, directoryToken)
+  let descriptor
+  let text
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    const before = fstatSync(descriptor)
+    assertStorageKeyInfo(before, 'Production staging ownership receipt')
+    if (before.dev !== fileToken.device || before.ino !== fileToken.inode || before.nlink !== fileToken.nlink) {
+      throw new Error('Production staging ownership receipt changed while it was being accessed')
+    }
+    text = readFileSync(descriptor, 'utf8')
+    const after = fstatSync(descriptor)
+    assertStorageKeyInfo(after, 'Production staging ownership receipt')
+    if (after.dev !== fileToken.device || after.ino !== fileToken.inode || after.nlink !== fileToken.nlink) {
+      throw new Error('Production staging ownership receipt changed while it was being accessed')
+    }
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor)
+  }
+  assertProductionStagingOwnershipDirectoryToken(directoryToken)
+  assertAgentFileCleanupIdentitySync(path, fileToken, directoryToken)
+  const envelope = JSON.parse(text)
+  if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)
+    || typeof envelope.signature !== 'string' || !/^[a-f0-9]{64}$/.test(envelope.signature)
+    || !verifyCanonicalPayloadSignature(envelope.payload, envelope.signature, storageKey)) {
+    throw new Error('Production staging ownership receipt signature is invalid')
+  }
+  const payload = validateProductionStagingOwnershipPayload(envelope.payload, stateDirectory, outputDirectory, taskId, directoryToken)
+  if (basename(path) !== payload.taskId + '-' + payload.runId + '.json') {
+    throw new Error('Production staging ownership receipt filename does not match its payload')
+  }
+  return { payload, signature: envelope.signature, path, fileToken, directoryToken }
+}
+
+function loadProductionStagingOwnershipReceipts(stateDirectory, outputDirectory, storageKey, files) {
+  const directory = productionStagingOwnershipDirectory(stateDirectory)
+  try {
+    lstatSync(directory)
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return { receipts: [], invalidTaskIds: new Map() }
+    throw error
+  }
+  const directoryToken = files.directoryToken ?? captureProductionStagingOwnershipDirectoryToken(stateDirectory)
+  files.directoryToken = directoryToken
+  assertProductionStagingOwnershipDirectoryToken(directoryToken)
+  const receipts = []
+  const invalidTaskIds = new Map()
+  for (const entry of readdirSync(directoryToken.path, { withFileTypes: true })) {
+    const match = /^(agent_task_[a-f0-9]{24})-([a-f0-9-]{36})\.json$/.exec(entry.name)
+    if (!match) continue
+    if (!entry.isFile() || entry.isSymbolicLink()) {
+      invalidTaskIds.set(match[1], 'Receipt is not a regular file')
+      continue
+    }
+    const path = join(directoryToken.path, entry.name)
+    try {
+      receipts.push(readProductionStagingOwnershipReceipt(path, stateDirectory, outputDirectory, match[1], storageKey, files))
+    } catch (error) {
+      invalidTaskIds.set(match[1], error instanceof Error ? error.message : String(error))
+    }
+  }
+  assertProductionStagingOwnershipDirectoryToken(directoryToken)
+  return { receipts, invalidTaskIds }
+}
+
+function createAgentFileCleanupTokenSync(path, directoryToken) {
+  assertProductionStagingOwnershipDirectoryToken(directoryToken)
+  const info = lstatSync(path)
+  assertStorageKeyInfo(info, 'Production staging ownership receipt')
+  const canonicalPath = realpathSync.native(path)
+  if (!sameResolvedPath(dirname(canonicalPath), directoryToken.canonicalPath)) {
+    throw new Error('Production staging ownership receipt escaped its directory')
+  }
+  const parentInfo = lstatSync(dirname(path))
+  let descriptor
+  let bytes
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    const before = fstatSync(descriptor)
+    assertStorageKeyInfo(before, 'Production staging ownership receipt')
+    if (before.dev !== info.dev || before.ino !== info.ino || before.nlink !== info.nlink || before.size !== info.size) {
+      throw new Error('Production staging ownership receipt changed while it was being accessed')
+    }
+    bytes = readFileSync(descriptor)
+    const after = fstatSync(descriptor)
+    assertStorageKeyInfo(after, 'Production staging ownership receipt')
+    if (after.dev !== info.dev || after.ino !== info.ino || after.nlink !== info.nlink || after.size !== info.size) {
+      throw new Error('Production staging ownership receipt changed while it was being accessed')
+    }
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor)
+  }
+  assertProductionStagingOwnershipDirectoryToken(directoryToken)
+  if (!sameResolvedPath(realpathSync.native(path), canonicalPath)) {
+    throw new Error('Production staging ownership receipt changed while it was being accessed')
+  }
+  return {
+    path: resolve(path), canonicalParent: directoryToken.canonicalPath, canonicalPath,
+    parentDevice: parentInfo.dev, parentInode: parentInfo.ino,
+    device: info.dev, inode: info.ino, nlink: info.nlink,
+    size: info.size, sha256: sha256(bytes), kind: 'file',
+  }
+}
+
+function assertAgentFileCleanupIdentitySync(path, token, directoryToken) {
+  assertProductionStagingOwnershipDirectoryToken(directoryToken)
+  if (!sameResolvedPath(resolve(path), token.path) || !sameResolvedPath(dirname(token.path), resolve(directoryToken.path))) {
+    throw new Error('Production staging ownership receipt identity does not match its path')
+  }
+  const info = lstatSync(path)
+  assertStorageKeyInfo(info, 'Production staging ownership receipt')
+  const parentInfo = lstatSync(dirname(path))
+  let descriptor
+  let bytes
+  try {
+    descriptor = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+    const before = fstatSync(descriptor)
+    assertStorageKeyInfo(before, 'Production staging ownership receipt')
+    if (before.dev !== info.dev || before.ino !== info.ino || before.nlink !== info.nlink || before.size !== info.size) {
+      throw new Error('Production staging ownership receipt changed while it was being accessed')
+    }
+    bytes = readFileSync(descriptor)
+    const after = fstatSync(descriptor)
+    assertStorageKeyInfo(after, 'Production staging ownership receipt')
+    if (after.dev !== info.dev || after.ino !== info.ino || after.nlink !== info.nlink || after.size !== info.size) {
+      throw new Error('Production staging ownership receipt changed while it was being accessed')
+    }
+  } finally {
+    if (descriptor !== undefined) closeSync(descriptor)
+  }
+  if (info.dev !== token.device || info.ino !== token.inode || info.nlink !== token.nlink
+    || info.size !== token.size || sha256(bytes) !== token.sha256
+    || !sameResolvedPath(realpathSync.native(path), token.canonicalPath)
+    || parentInfo.dev !== token.parentDevice || parentInfo.ino !== token.parentInode) {
+    throw new Error('Production staging ownership receipt changed while it was being accessed')
+  }
+}
+
+async function writeProductionStagingOwnershipReceipt(payload, stateDirectory, outputDirectory, storageKey, files) {
+  const directoryToken = ensureProductionStagingOwnershipDirectory(stateDirectory, files)
+  const path = productionStagingOwnershipPath(stateDirectory, payload.taskId, payload.runId)
+  const envelope = { payload, signature: signCanonicalPayload(payload, storageKey) }
+  const temporaryPath = path + '.' + randomUUID() + '.tmp'
+  const contents = JSON.stringify(envelope) + '\n'
+  let descriptor
+  let created
+  let temporaryToken
+  let finalToken
+  let linked = false
+  let published = false
+  try {
+    assertProductionStagingOwnershipDirectoryToken(directoryToken)
+    try {
+      lstatSync(path)
+      throw new Error('Production staging ownership receipt already exists; refusing to replace it')
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error
+    }
+    descriptor = openSync(temporaryPath, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | (constants.O_NOFOLLOW ?? 0), 0o600)
+    created = fstatSync(descriptor)
+    assertStorageKeyInfo(created, 'Production staging ownership receipt')
+    writeFileSync(descriptor, contents, { encoding: 'utf8' })
+    closeSync(descriptor)
+    descriptor = undefined
+    temporaryToken = createAgentFileCleanupTokenSync(temporaryPath, directoryToken)
+    assertProductionStagingOwnershipDirectoryToken(directoryToken)
+    linkSync(temporaryPath, path)
+    linked = true
+    unlinkSync(temporaryPath)
+    published = true
+    finalToken = {
+      ...temporaryToken,
+      path: resolve(path),
+      canonicalPath: join(directoryToken.canonicalPath, basename(path)),
+    }
+    assertAgentFileCleanupIdentitySync(path, finalToken, directoryToken)
+    const receipt = readProductionStagingOwnershipReceipt(path, stateDirectory, outputDirectory, payload.taskId, storageKey, files)
+    files.receiptIdentities.set(path, receipt.fileToken)
+    return receipt
+  } catch (error) {
+    if (descriptor !== undefined) {
+      try {
+        closeSync(descriptor)
+      } catch {
+        // Preserve the original failure; identity-checked cleanup below is best-effort.
+      }
+    }
+    if (linked && !published) {
+      try {
+        const temporaryInfo = lstatSync(temporaryPath)
+        const finalInfo = lstatSync(path)
+        if (created && temporaryInfo.dev === created.dev && temporaryInfo.ino === created.ino
+          && finalInfo.dev === created.dev && finalInfo.ino === created.ino && temporaryInfo.nlink === 2) {
+          unlinkSync(temporaryPath)
+          published = true
+          finalToken = temporaryToken && {
+            ...temporaryToken,
+            path: resolve(path),
+            canonicalPath: join(directoryToken.canonicalPath, basename(path)),
+          }
+        }
+      } catch {
+        // Preserve paths whose identity cannot be proven.
+      }
+    } else if (!temporaryToken && created) {
+      try {
+        assertProductionStagingOwnershipDirectoryToken(directoryToken)
+        const current = lstatSync(temporaryPath)
+        if (!current.isSymbolicLink() && current.isFile() && current.nlink === 1
+          && current.dev === created.dev && current.ino === created.ino) unlinkSync(temporaryPath)
+      } catch {
+        // Never remove a path that cannot be proven to be the file created above.
+      }
+    }
+    if (published && finalToken !== undefined) {
+      try {
+        await safelyRemoveAgentFile(path, finalToken, { allowMissing: true, label: 'Production staging ownership receipt' })
+      } catch {
+        // Preserve receipts whose filesystem identity cannot be proven.
+      }
+    } else if (temporaryToken !== undefined) {
+      try {
+        await safelyRemoveAgentFile(temporaryPath, temporaryToken, { allowMissing: true, label: 'Production staging ownership receipt' })
+      } catch {
+        // Preserve receipts whose filesystem identity cannot be proven.
+      }
+    }
+    throw error
+  }
+}
+
+async function removeProductionStagingOwnershipReceipt(receipt, files) {
+  if (!receipt?.path || !receipt?.fileToken || !receipt?.directoryToken) {
+    throw new Error('Production staging ownership receipt identity is unavailable; receipt was preserved')
+  }
+  assertAgentFileCleanupIdentitySync(receipt.path, receipt.fileToken, receipt.directoryToken)
+  await safelyRemoveAgentFile(receipt.path, receipt.fileToken, { label: 'Production staging ownership receipt' })
+  files.receiptIdentities.delete(receipt.path)
 }
 
 const hostTaskLeaseSchemaVersion = 1
@@ -1111,8 +1527,8 @@ function writePublicationReceipt(receipt, stateDirectory, publicationFiles) {
       path: receiptPath,
       canonicalPath: join(directoryToken.canonicalPath, basename(receiptPath)),
     }
-    assertPendingPublicationFileToken(finalToken, directoryToken)
     publicationFiles.receiptIdentities.set(receipt.taskId, finalToken)
+    assertPendingPublicationFileToken(finalToken, directoryToken)
     return receiptPath
   } catch (error) {
     if (!renamed && temporaryToken !== undefined) {
@@ -1463,9 +1879,16 @@ export function createAgentHostTools(ctx, config = {}) {
     }
   }
   const stagingCleanupTokens = new Map()
+  const stagingOwnershipFiles = { directoryToken: undefined, receiptIdentities: new Map() }
+  const stagingOwnershipReceipts = new Map()
   const removeStagingDirectory = async (directory, cleanupToken = stagingCleanupTokens.get(directory)) => {
     if (!cleanupToken) throw new Error('Production staging cleanup token is unavailable; staging was preserved')
     await safelyRemoveAgentDirectory(directory, cleanupToken, { allowMissing: true, label: 'Production staging directory' })
+    const receipt = stagingOwnershipReceipts.get(directory)
+    if (receipt) {
+      await removeProductionStagingOwnershipReceipt(receipt, stagingOwnershipFiles)
+      if (stagingOwnershipReceipts.get(directory) === receipt) stagingOwnershipReceipts.delete(directory)
+    }
     if (stagingCleanupTokens.get(directory) === cleanupToken) stagingCleanupTokens.delete(directory)
   }
   const executionProvider = (outputDir, executionSettings) => opaqueProvider(new ComfyProvider({
@@ -1524,8 +1947,7 @@ export function createAgentHostTools(ctx, config = {}) {
     }
     return analyses
   }
-  let polishRun = { revisions: new Map(), only: undefined, variant: 'base', stagingDirectory: undefined }
-  const produce = async (context) => {
+  const produce = async (context, polishRun) => {
     const persisted = await loadTaskForTool(context.taskId)
     const productionAttempt = assertHostProductionAttempt(context, persisted)
     const signal = executionContext.getStore()?.signal
@@ -1533,8 +1955,13 @@ export function createAgentHostTools(ctx, config = {}) {
     const guiService = resolved.getGuiService ? resolved.getGuiService() : undefined
     const executionSettings = guiService ? await guiService.getExecutionSettings() : undefined
     assertOutputRootUnchanged()
-    const stagingDirectory = polishRun.stagingDirectory ?? mkdtempSync(join(resolved.outputDirectory, '.agent-production-staging-'))
-    if (!polishRun.stagingDirectory) polishRun.stagingDirectory = stagingDirectory
+    const stagingRunId = polishRun.stagingRunId ?? randomUUID()
+    const stagingPrefix = productionStagingDirectoryPrefix + context.taskId + '-' + productionAttempt + '-' + stagingRunId + '-'
+    const stagingDirectory = polishRun.stagingDirectory ?? mkdtempSync(join(resolved.outputDirectory, stagingPrefix))
+    if (!polishRun.stagingDirectory) {
+      polishRun.stagingDirectory = stagingDirectory
+      polishRun.stagingRunId = stagingRunId
+    }
     const assets = []
     const routes = []
     let stagingToken = stagingCleanupTokens.get(stagingDirectory)
@@ -1542,6 +1969,44 @@ export function createAgentHostTools(ctx, config = {}) {
       if (!stagingToken) {
         stagingToken = await resolved.createAgentDirectoryCleanupToken(stagingDirectory, outputCanonicalDirectory, 'Production staging directory')
         stagingCleanupTokens.set(stagingDirectory, stagingToken)
+      }
+      if (!stagingOwnershipReceipts.has(stagingDirectory)) {
+        const receipt = await writeProductionStagingOwnershipReceipt({
+          kind: productionStagingOwnershipKind,
+          version: 1,
+          taskId: context.taskId,
+          productionAttempt,
+          runId: stagingRunId,
+          ownerPid: process.pid,
+          ownerToken: randomUUID(),
+          stateRevision: persisted.revision,
+          createdAt: new Date().toISOString(),
+          outputRoot: {
+            path: resolve(resolved.outputDirectory),
+            canonicalPath: outputCanonicalDirectory,
+            device: outputRootInfo.dev,
+            inode: outputRootInfo.ino,
+          },
+          stateRoot: {
+            path: resolve(resolved.stateDirectory),
+            canonicalPath: realpathSync.native(resolved.stateDirectory),
+            device: lstatSync(resolved.stateDirectory).dev,
+            inode: lstatSync(resolved.stateDirectory).ino,
+          },
+          ownershipDirectory: (() => {
+            const ownershipToken = ensureProductionStagingOwnershipDirectory(resolved.stateDirectory, stagingOwnershipFiles)
+            return {
+              path: resolve(ownershipToken.path),
+              canonicalPath: ownershipToken.canonicalPath,
+              parentDevice: ownershipToken.parentDevice,
+              parentInode: ownershipToken.parentInode,
+              device: ownershipToken.device,
+              inode: ownershipToken.inode,
+            }
+          })(),
+          directoryToken: stagingToken,
+        }, resolved.stateDirectory, resolved.outputDirectory, resolved.storageKey, stagingOwnershipFiles)
+        stagingOwnershipReceipts.set(stagingDirectory, receipt)
       }
       const productionProvider = createProductionProvider(stagingDirectory, executionSettings)
       let cloudProvider
@@ -1814,50 +2279,62 @@ export function createAgentHostTools(ctx, config = {}) {
   }
 
   const producer = async (context) => {
-    polishRun = { revisions: new Map(), only: undefined, variant: 'base', stagingDirectory: undefined }
-    const base = await produce(context)
-    const reviewAdapter = createSessionPolishReviewAdapter({
-      ctx,
-      agent: executionContext.getStore()?.agent,
-      signal: executionContext.getStore()?.signal,
-    })
-    if (!reviewAdapter) return base
-    const persisted = await loadTaskForTool(context.taskId)
-    const result = await runPolishLoop({
-      assets: base.assets,
-      routes: base.execution?.routes ?? [],
-      review: async (asset) => {
-        const facts = context.productAnalyses.find((item) => item.productId === asset.productId)
-        const spec = specForAsset(context, asset.assetId)
-        if (!facts || !spec) return { findings: [] }
-        const candidateId = context.selectedDirections[asset.productId]?.candidateId
-        const candidate = persisted.directionCandidates?.[asset.productId]?.find((item) => item.id === candidateId)
-        const direction = candidate ? { name: candidate.name, narrative: candidate.structureDraft ?? candidate.rationale } : undefined
-        return reviewAdapter.build({
-          asset,
-          assetSpec: spec,
-          facts,
-          ...(direction ? { direction } : {}),
-        }, { signal: executionContext.getStore()?.signal })
-      },
-      regenerate: async ({ assetIds, revisions, round }) => {
-        polishRun = { revisions, only: new Set(assetIds), variant: 'polish-' + round, stagingDirectory: polishRun.stagingDirectory }
-        const revised = await produce(context)
-        return { assets: revised.assets, routes: revised.execution?.routes ?? [] }
-      },
-    })
-    assertNotCancelled(executionContext.getStore()?.signal)
-    if (!result.polish) return base
-    const cloudAttempted = result.routes.some((route) => route.attempts.includes('openai-compat'))
-    return {
-      ...base,
-      assets: result.assets,
-      execution: base.execution ? {
-        mode: cloudAttempted ? 'mixed' : 'local',
-        primaryProvider: cloudAttempted ? 'openai-compat' : 'comfyui',
-        routes: result.routes,
-      } : undefined,
-      polish: result.polish,
+    const polishRun = { revisions: new Map(), only: undefined, variant: 'base', stagingDirectory: undefined, stagingRunId: undefined }
+    const base = await produce(context, polishRun)
+    try {
+      const reviewAdapter = createSessionPolishReviewAdapter({
+        ctx,
+        agent: executionContext.getStore()?.agent,
+        signal: executionContext.getStore()?.signal,
+      })
+      if (!reviewAdapter) return base
+      const persisted = await loadTaskForTool(context.taskId)
+      const result = await runPolishLoop({
+        assets: base.assets,
+        routes: base.execution?.routes ?? [],
+        review: async (asset) => {
+          const facts = context.productAnalyses.find((item) => item.productId === asset.productId)
+          const spec = specForAsset(context, asset.assetId)
+          if (!facts || !spec) return { findings: [] }
+          const candidateId = context.selectedDirections[asset.productId]?.candidateId
+          const candidate = persisted.directionCandidates?.[asset.productId]?.find((item) => item.id === candidateId)
+          const direction = candidate ? { name: candidate.name, narrative: candidate.structureDraft ?? candidate.rationale } : undefined
+          return reviewAdapter.build({
+            asset,
+            assetSpec: spec,
+            facts,
+            ...(direction ? { direction } : {}),
+          }, { signal: executionContext.getStore()?.signal })
+        },
+        regenerate: async ({ assetIds, revisions, round }) => {
+          Object.assign(polishRun, { revisions, only: new Set(assetIds), variant: 'polish-' + round })
+          const revised = await produce(context, polishRun)
+          return { assets: revised.assets, routes: revised.execution?.routes ?? [] }
+        },
+      })
+      assertNotCancelled(executionContext.getStore()?.signal)
+      if (!result.polish) return base
+      const cloudAttempted = result.routes.some((route) => route.attempts.includes('openai-compat'))
+      return {
+        ...base,
+        assets: result.assets,
+        execution: base.execution ? {
+          mode: cloudAttempted ? 'mixed' : 'local',
+          primaryProvider: cloudAttempted ? 'openai-compat' : 'comfyui',
+          routes: result.routes,
+        } : undefined,
+        polish: result.polish,
+      }
+    } catch (error) {
+      try {
+        const stagingDirectory = polishRun.stagingDirectory
+        const stagingToken = stagingCleanupTokens.get(stagingDirectory)
+        if (stagingDirectory && stagingToken) await removeStagingDirectory(stagingDirectory, stagingToken)
+        else if (stagingDirectory && existsSync(stagingDirectory)) throw new Error('Production staging cleanup token is unavailable; staging was preserved')
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'Production polishing failed and staging cleanup failed')
+      }
+      throw error
     }
   }
 
@@ -1923,14 +2400,20 @@ export function createAgentHostTools(ctx, config = {}) {
         cleanupToken: publicationToken,
       }, resolved.outputDirectory, taskId)
       receipt = createPublicationReceipt(record, resolved.stateDirectory, resolved.outputDirectory, resolved.rollbackPublishedAssets, pendingPublications, store, publicationFiles)
-      writePublicationReceipt(record, resolved.stateDirectory, publicationFiles)
       pendingPublications.set(taskId, receipt)
+      writePublicationReceipt(record, resolved.stateDirectory, publicationFiles)
       const warnings = []
       try {
         await resolved.cleanupPublishedStaging(stagingDirectory, stagingToken)
+        if (existsSync(stagingDirectory)) throw new Error('Production staging cleanup callback returned while the staging directory still exists')
+        const stagingOwnerReceipt = stagingOwnershipReceipts.get(stagingDirectory)
+        if (stagingOwnerReceipt) {
+          await removeProductionStagingOwnershipReceipt(stagingOwnerReceipt, stagingOwnershipFiles)
+          if (stagingOwnershipReceipts.get(stagingDirectory) === stagingOwnerReceipt) stagingOwnershipReceipts.delete(stagingDirectory)
+        }
         if (stagingCleanupTokens.get(stagingDirectory) === stagingToken) stagingCleanupTokens.delete(stagingDirectory)
       } catch (error) {
-        warnings.push('Production assets were published, but staging cleanup failed: ' + (error instanceof Error ? error.message : String(error)))
+        warnings.push('Production assets were published, but staging cleanup failed or ownership receipt cleanup failed: ' + (error instanceof Error ? error.message : String(error)))
       }
       receipt.warnings = warnings
       return receipt
@@ -1938,9 +2421,13 @@ export function createAgentHostTools(ctx, config = {}) {
       const cleanupErrors = []
       if (published) {
         try {
-          if (receipt && pendingPublications.get(taskId) === receipt) await receipt.rollback({ expectedRevision: persisted.revision, expectedPhase: persisted.phase, ...(context.state ? { state: context.state } : {}) })
-          else if (publicationToken) await safelyRemoveAgentDirectory(finalAssetsDirectory, publicationToken, { allowMissing: true, label: 'Production assets directory' })
-          else throw new Error('Production publication cleanup token is unavailable; assets were preserved')
+          if (receipt && pendingPublications.get(taskId) === receipt && publicationFiles.receiptIdentities.has(taskId)) {
+            await receipt.rollback({ expectedRevision: persisted.revision, expectedPhase: persisted.phase, ...(context.state ? { state: context.state } : {}) })
+          } else {
+            if (receipt && pendingPublications.get(taskId) === receipt) pendingPublications.delete(taskId)
+            if (publicationToken) await safelyRemoveAgentDirectory(finalAssetsDirectory, publicationToken, { allowMissing: true, label: 'Production assets directory' })
+            else throw new Error('Production publication cleanup token is unavailable; assets were preserved')
+          }
         } catch (cleanupError) {
           cleanupErrors.push(cleanupError)
         }
@@ -1954,13 +2441,27 @@ export function createAgentHostTools(ctx, config = {}) {
       throw error
     }
   }
-  const discardAssets = async (assets) => {
+  const discardAssets = async (assets, taskId, productionAttempt) => {
     const roots = new Set(assets.map((asset) => dirname(dirname(asset.path))))
+    if (roots.size === 0 && typeof taskId === 'string' && Number.isSafeInteger(productionAttempt)) {
+      for (const [directory, receipt] of stagingOwnershipReceipts) {
+        if (receipt.payload.taskId !== taskId || receipt.payload.productionAttempt !== productionAttempt) continue
+        const token = stagingCleanupTokens.get(directory)
+        if (token) await removeStagingDirectory(directory, token)
+        else if (existsSync(directory)) throw new Error('Production staging cleanup token is unavailable; staging was preserved')
+      }
+      return
+    }
     for (const root of roots) {
       const representative = assets.find((asset) => dirname(dirname(asset.path)) === root)
       const resolvedRoot = resolve(root)
       if (!representative || basename(dirname(representative.path)) !== 'assets' || !isStrictDescendantPath(resolved.outputDirectory, resolvedRoot)) {
         throw new Error('Refusing to discard production assets outside the host staging root')
+      }
+      if (!existsSync(resolvedRoot)) continue
+      const receipt = stagingOwnershipReceipts.get(resolvedRoot)
+      if (taskId && receipt && (receipt.payload.taskId !== taskId || receipt.payload.productionAttempt !== productionAttempt)) {
+        throw new Error('Production staging ownership does not match the task being discarded')
       }
       await removeStagingDirectory(resolvedRoot)
     }
@@ -2436,6 +2937,46 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       }
 
+      const verifiedStagingPaths = new Set()
+      let ownershipReceipts = { receipts: [], invalidTaskIds: new Map() }
+      try {
+        ownershipReceipts = loadProductionStagingOwnershipReceipts(stateRoot, outputRoot, resolved.storageKey, stagingOwnershipFiles)
+      } catch (error) {
+        preserve('production-staging-ownership', error instanceof Error ? error.message : String(error), 'unsafe')
+        warn('Production staging ownership records could not be safely scanned')
+      }
+      for (const receipt of ownershipReceipts.receipts) {
+        const stagingPath = resolve(receipt.payload.directoryToken.path)
+        verifiedStagingPaths.add(pathComparisonKey(stagingPath))
+        if (receipt.payload.taskId !== taskId) continue
+        const currentAttempt = state?.productionRun?.attempt ?? state?.productionAttempt ?? 1
+        if (!state || receipt.payload.stateRevision > state.revision || receipt.payload.productionAttempt > currentAttempt) {
+          preserve('production-staging:' + receipt.payload.runId, 'Production staging receipt does not match the task revision or attempt history; preserved', 'unverified')
+          warn('Preserved production staging with an unverifiable task revision or attempt binding for task ' + taskId)
+          continue
+        }
+        // The task deletion lease excludes every active operation for this task. PID liveness
+        // alone cannot distinguish an active owner from this Host process or a recycled PID.
+        await assertDeletionHeld()
+        try {
+          await safelyRemoveAgentDirectory(stagingPath, receipt.payload.directoryToken, {
+            allowMissing: true,
+            label: 'Production staging directory',
+          })
+          if (existsSync(stagingPath)) throw new Error('Production staging directory still exists after cleanup')
+          await removeProductionStagingOwnershipReceipt(receipt, stagingOwnershipFiles)
+          removed.push('production-staging')
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          preserve('production-staging:' + receipt.payload.runId, message, 'cleanup-failed')
+          warn('Production staging cleanup failed for run ' + receipt.payload.runId + ': ' + message)
+        }
+      }
+      if (ownershipReceipts.invalidTaskIds.has(taskId)) {
+        const reason = ownershipReceipts.invalidTaskIds.get(taskId)
+        preserve('production-staging-ownership', reason + '; staging was preserved', 'unverified')
+        warn('Preserved production staging because a task ownership receipt could not be verified: ' + reason)
+      }
       let outputEntries = []
       try {
         outputEntries = readdirSync(outputRoot)
@@ -2443,14 +2984,20 @@ export function createAgentHostTools(ctx, config = {}) {
         preserve('production-staging', error instanceof Error ? error.message : String(error), 'unverified')
         warn('Preserved production staging: output directory could not be scanned')
       }
-      const productionStaging = outputEntries.filter((name) => name.startsWith('.agent-production-staging-'))
-      if (productionStaging.length > 0) {
+      const unownedProductionStaging = outputEntries.filter((name) => {
+        if (!name.startsWith(productionStagingDirectoryPrefix)) return false
+        const ownerTask = /^\.agent-production-staging-(agent_task_[a-f0-9]{24})-/.exec(name)?.[1]
+        if (ownerTask && ownerTask !== taskId) return false
+        const target = resolve(outputRoot, name)
+        return !verifiedStagingPaths.has(pathComparisonKey(target))
+      })
+      if (unownedProductionStaging.length > 0) {
         preserve(
           'production-staging',
-          'Crash-left production staging directories have no verifiable task ownership; preserved: ' + productionStaging.join(', '),
+          'Production staging directories have no verifiable task ownership; preserved: ' + unownedProductionStaging.join(', '),
           'unverified',
         )
-        warn('Preserved crash-left production staging directories with unverified ownership: ' + productionStaging.join(', '))
+        warn('Preserved production staging directories with unverified ownership: ' + unownedProductionStaging.join(', '))
       }
     }
     await removeTaskDirectory(packageRoot, 'delivery-package')

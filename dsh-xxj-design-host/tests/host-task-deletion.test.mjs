@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { spawn } from 'node:child_process'
-import { createHash, createHmac } from 'node:crypto'
+import { createHash, createHmac, randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { createRequire } from 'node:module'
@@ -13,6 +13,7 @@ import {
   createAgentDirectoryCleanupToken,
   createAgentTaskState,
   sha256,
+  signCanonicalPayload,
 } from 'dsh-xxj-design'
 import { createAgentHostTools, registerHostTools } from '../host.js'
 
@@ -95,6 +96,62 @@ async function fixture(t, overrides = {}, ctxOverrides = {}, setup) {
     closables,
     call: (name, args, exec = {}) => byName.get(name).execute(args, exec),
   }
+}
+
+async function writeProductionStagingOwnership(f, taskId, { ownerPid = 9999999, payloadTaskId = taskId } = {}) {
+  const runId = randomUUID()
+  const stagingDirectory = mkdtempSync(join(f.outputDirectory, '.agent-production-staging-' + taskId + '-1-' + runId + '-'))
+  writeFileSync(join(stagingDirectory, 'partial.png'), 'staged output')
+  const directoryToken = await createAgentDirectoryCleanupToken(stagingDirectory, realpathSync.native(f.outputDirectory), 'Production staging directory')
+  const directory = join(f.stateDirectory, 'production-staging-ownership')
+  mkdirSync(directory, { recursive: true })
+  const stateInfo = lstatSync(f.stateDirectory)
+  const ownershipInfo = lstatSync(directory)
+  const outputInfo = lstatSync(f.outputDirectory)
+  const payload = {
+    kind: 'agent-production-staging-ownership-v1',
+    version: 1,
+    taskId: payloadTaskId,
+    productionAttempt: 1,
+    runId,
+    ownerPid,
+    ownerToken: randomUUID(),
+    stateRevision: 0,
+    createdAt: new Date().toISOString(),
+    outputRoot: {
+      path: f.outputDirectory,
+      canonicalPath: realpathSync.native(f.outputDirectory),
+      device: outputInfo.dev,
+      inode: outputInfo.ino,
+    },
+    stateRoot: {
+      path: f.stateDirectory,
+      canonicalPath: realpathSync.native(f.stateDirectory),
+      device: stateInfo.dev,
+      inode: stateInfo.ino,
+    },
+    ownershipDirectory: {
+      path: directory,
+      canonicalPath: realpathSync.native(directory),
+      parentDevice: stateInfo.dev,
+      parentInode: stateInfo.ino,
+      device: ownershipInfo.dev,
+      inode: ownershipInfo.ino,
+    },
+    directoryToken,
+  }
+  const receiptPath = join(directory, taskId + '-' + runId + '.json')
+  writeFileSync(receiptPath, JSON.stringify({ payload, signature: signCanonicalPayload(payload, storageKey) }) + '\n', { flag: 'wx', mode: 0o600 })
+  return { runId, stagingDirectory, receiptPath, payload }
+}
+
+async function restartHost(f) {
+  await f.definitions.close()
+  const definitions = createAgentHostTools(f.ctx, f.value)
+  f.closables.push(definitions)
+  f.definitions = definitions
+  f.byName = new Map(definitions.map((definition) => [definition.name, definition]))
+  f.call = (name, args, exec = {}) => f.byName.get(name).execute(args, exec)
 }
 
 test('delete_agent_task validates strict input and never trusts a model confirmation field', async (t) => {
@@ -865,6 +922,90 @@ test('delete_agent_task reports unverified production staging as preserved while
   assert.equal(preservedStaging.ownership, 'unverified')
   assert.equal(deleted.warnings.some((warning) => /production staging/i.test(warning)), true)
   assert.equal(existsSync(join(f.stateDirectory, intake.taskId + '.json')), true, 'unverified production staging retains verified state')
+})
+
+test('delete_agent_task recovers signed staging ownership after host restart', async (t) => {
+  const f = await fixture(t)
+  const intake = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
+  const staging = await writeProductionStagingOwnership(f, intake.taskId)
+  await restartHost(f)
+
+  const deleted = await f.call('delete_agent_task', { taskId: intake.taskId, expectedRevision: intake.revision })
+  assert.equal(deleted.status, 'deleted')
+  assert.equal(existsSync(staging.stagingDirectory), false)
+  assert.equal(existsSync(staging.receiptPath), false)
+  assert.equal(deleted.removed.includes('production-staging'), true)
+  assert.equal(deleted.preserved.some((item) => item.item.startsWith('production-staging')), false)
+  assert.equal(existsSync(join(f.stateDirectory, intake.taskId + '.json')), false)
+})
+
+test('delete_agent_task cleans staging with a same-process owner after the task lease is acquired', async (t) => {
+  const f = await fixture(t)
+  const intake = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
+  const staging = await writeProductionStagingOwnership(f, intake.taskId, { ownerPid: process.pid })
+  await restartHost(f)
+
+  const deleted = await f.call('delete_agent_task', { taskId: intake.taskId, expectedRevision: intake.revision })
+  assert.equal(deleted.status, 'deleted')
+  assert.equal(existsSync(staging.stagingDirectory), false, JSON.stringify(deleted))
+  assert.equal(existsSync(staging.receiptPath), false)
+  assert.equal(deleted.removed.includes('production-staging'), true)
+  assert.equal(deleted.preserved.some((item) => item.item.startsWith('production-staging')), false, JSON.stringify(deleted))
+  assert.equal(existsSync(join(f.stateDirectory, intake.taskId + '.json')), false)
+})
+
+test('delete_agent_task ignores another task’s active staging directory', async (t) => {
+  const f = await fixture(t)
+  const first = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
+  const second = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
+  const staging = await writeProductionStagingOwnership(f, second.taskId, { ownerPid: process.pid })
+
+  const deleted = await f.call('delete_agent_task', { taskId: first.taskId, expectedRevision: first.revision })
+  assert.equal(deleted.status, 'deleted')
+  assert.equal(existsSync(staging.stagingDirectory), true)
+  assert.equal(existsSync(staging.receiptPath), true)
+  assert.equal(deleted.preserved.some((item) => /production-staging/i.test(item.item)), false, JSON.stringify(deleted))
+  assert.equal(existsSync(join(f.stateDirectory, first.taskId + '.json')), false)
+})
+
+test('delete_agent_task preserves staging when its signed ownership receipt is malformed or mismatched', async (t) => {
+  const cases = [
+    { name: 'signature', prepare: (staging) => writeFileSync(staging.receiptPath, '{"payload":{},"signature":"invalid"}') },
+    { name: 'task binding', prepare: async (f, intake) => writeProductionStagingOwnership(f, intake.taskId, { payloadTaskId: 'agent_task_' + 'a'.repeat(24) }) },
+  ]
+  for (const scenario of cases) {
+    const f = await fixture(t)
+    const intake = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
+    const staging = scenario.name === 'signature'
+      ? await writeProductionStagingOwnership(f, intake.taskId)
+      : await scenario.prepare(f, intake)
+    if (scenario.name === 'signature') scenario.prepare(staging)
+    await restartHost(f)
+
+    const deleted = await f.call('delete_agent_task', { taskId: intake.taskId, expectedRevision: intake.revision })
+    assert.equal(deleted.status, 'deleted', scenario.name)
+    assert.equal(existsSync(staging.stagingDirectory), true, scenario.name)
+    assert.equal(existsSync(join(f.stateDirectory, intake.taskId + '.json')), true, scenario.name)
+    assert.equal(deleted.warnings.some((warning) => /unverified ownership|ownership receipt/i.test(warning)), true, scenario.name)
+  }
+})
+
+test('delete_agent_task preserves staging when its signed directory identity has changed', async (t) => {
+  const f = await fixture(t)
+  const intake = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
+  const staging = await writeProductionStagingOwnership(f, intake.taskId)
+  const movedDirectory = staging.stagingDirectory + '-moved'
+  renameSync(staging.stagingDirectory, movedDirectory)
+  mkdirSync(staging.stagingDirectory)
+  writeFileSync(join(staging.stagingDirectory, 'replacement.png'), 'replacement')
+  await restartHost(f)
+
+  const deleted = await f.call('delete_agent_task', { taskId: intake.taskId, expectedRevision: intake.revision })
+  assert.equal(deleted.status, 'deleted')
+  assert.equal(existsSync(staging.stagingDirectory), true)
+  assert.equal(existsSync(movedDirectory), true)
+  assert.equal(existsSync(join(f.stateDirectory, intake.taskId + '.json')), true)
+  assert.equal(deleted.warnings.some((warning) => /unverified ownership/i.test(warning)), true)
 })
 
 test('lost operation lease aborts the long operation before it can commit task state', async (t) => {

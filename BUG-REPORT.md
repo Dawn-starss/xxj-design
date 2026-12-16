@@ -2,15 +2,15 @@
 
 > 检查日期：2026-12-13  
 > 检查基线：Git `9e12575`，工作区初始无未提交变更  
-> 报告性质：一次性只读代码审查、有限离线测试与问题整理，不是 Bug 修复报告，也不是生产验收报告  
+> 报告性质：保留历史只读代码审查与问题证据，并记录后续修复、离线测试及有限 Desktop 验收进展；不等同于完整生产验收报告
 > 计数口径：**16 项已确认 Bug、4 项高概率 Bug、4 项潜在缺陷、3 项架构设计问题、4 项技术债务、5 项优化建议**。相同根因引发的现象不重复计数。
 
 ## 后续修复进展（2026-12-16）
 
 | 范围 | 进展 |
 | --- | --- |
-| 任务身份与删除 | 每次导入生成独立任务 ID，保留旧确定性 ID 读取和迁移兼容；原生附件 staging 按导入实例隔离；增加带明确确认、revision、租约、签名校验与 tombstone 的删除协议，并限制为清理可验证归属任务的受控文件。 |
-| 离线验证 | 核心全量测试 749 项中 748 通过、0 失败、1 跳过；Host 全量 320/320 通过；定向核心租约测试 111/111、附件/provenance/GUI 上传测试 49/49、preset 4/4 通过；核心 typecheck、build 与 `git diff --check` 通过。 |
+| 任务身份与删除（首轮实现） | 每次导入生成独立任务 ID，保留旧确定性 ID 读取和迁移兼容；原生附件 staging 按导入实例隔离；增加带明确确认、revision、租约、签名校验与 tombstone 的删除协议，并限制为清理可验证归属任务的受控文件。 |
+| 离线验证（首轮实现时） | 首轮统计：核心全量测试 749 项中 748 通过、0 失败、1 跳过；Host 全量 320/320 通过；定向核心租约测试 111/111、附件/provenance/GUI 上传测试 49/49、preset 4/4 通过；核心 typecheck、build 与 `git diff --check` 通过。当前 staging ownership 后续验证见下节。 |
 | Desktop 验收 | 2026-12-16 在 DSH 内置“标准模式”的真实 `xxj-design` 会话中完成任务隔离与删除验收。`intake_agent_images`、`get_agent_source_images`、`delete_agent_task` 均实际调用成功；同一原生附件和相同要求生成两个不同 taskId，两个专用任务均返回 `status=deleted`，删除后源图只读复核为 `NOT_FOUND`。本轮关闭云处理且预算为 0，不涵盖图像生成或全链交付。 |
 
 ### 标准模式任务隔离与删除实测（2026-12-16）
@@ -19,8 +19,18 @@
 - 两次均使用本会话原生附件 `AF97F115CA8296CA03ED3CDBB73E45C4.jpg` 和相同要求“帮我做一张淘宝商品主图”。界面显示两次 source hash 相同，为 `sha256:a1f8ca0e...f9540`。
 - 第一次创建 `agent_task_e63ea23e455ca19a55eec2ec`，revision 0、phase `intake`、1 张源图。初次删除调用在 120 秒后返回 `TOOL_TIMEOUT`，只读复核确认任务仍存在。随后重试返回 `status=deleted`，只读调用 `get_agent_source_images` 返回 `NOT_FOUND`。
 - 第二次创建 `agent_task_5b66947bd28ce8f8f561e1a0`，revision 0、phase `intake`、1 张源图，来源目录为新的 session-source。其 taskId 与第一次不同。删除返回 `status=deleted`，随后 `get_agent_source_images` 返回 `NOT_FOUND`。
-- 删除结果报告已移除 native source copies、native provenance 和 native staging provenance。因所有权无法验证，crash-left 暂存目录 `.agent-production-staging-LNorvw` 与任务状态 JSON 按工具的 fail-closed 行为保留。
+- 删除结果报告已移除 native source copies、native provenance 和 native staging provenance。因生产暂存目录所有权无法验证，删除流程按 fail-closed 行为保留该目录，并延后清理相应任务状态 JSON。
+- 删除后的定向只读核验显示，两项任务各自的 `.deleted.json` 与 `.tombstone.json` 一致；保留的任务状态 JSON 原始 SHA-256 与 tombstone 的 `deletedFromStateHash` 一致，`.head.json` 也匹配。`.anchor.json` 为 revision 1，符合 revision 0 删除后推进高水位的设计，其 hash 与 `agentTaskDeletionHighWaterRecord` 计算结果一致（`dsh-xxj-design/src/agent/taskStateStore.ts:68-91`；回归断言位于 `dsh-xxj-design/tests/task-state-deletion.test.ts:335-349`）。
+- 输出目录中的 `.agent-production-staging-LNorvw` 创建于 `2026-12-12T14:08:32Z`，早于这两项测试任务，包含 14 个 PNG、共 17,670,651 字节。当时 production staging 的所有权 token 只保存在进程内，异常退出后无法可靠归属；删除逻辑因此保留该目录并延后清理状态 JSON（当时实现见 `dsh-xxj-design-host/host.js` 的 staging 创建/清理与 `dsh-xxj-design/src/agent/taskStateStore.ts:1694-1714`）。该目录没有被归因到本轮测试任务，也未读取图像内容或执行清理。
 - 本轮 `cloudProcessing=false`、`budgetCny=0`，没有发起图像生成。实测覆盖标准模式下三个 Host 全局工具的可调用性、同图同要求任务隔离和删除后的不可访问性，不代表真实图像生成、审稿、publish-ready 或完整交付验收。
+
+## 崩溃后 production staging 所有权恢复（2026-12-16）
+
+- 新建 staging 在生成前写入位于受控 state 子目录的 HMAC 签名 ownership receipt，绑定 taskId、productionAttempt、runId、创建 revision、owner、state/output root 身份、收据目录身份及 staging 目录 cleanup token。签名复用核心 `signCanonicalPayload` / `verifyCanonicalPayloadSignature`，并从核心包入口导出。
+- 删除恢复仅凭有效签名 receipt 与记录的文件系统身份清理对应任务目录；持有独占 task deletion lease 后验证任务无活动操作，因此不以裸 PID 存活判断阻塞恢复（避免同进程 PID 或 PID 重用造成永久阻塞）。收据损坏、绑定/身份不匹配、未知 legacy staging 仍 fail-closed 保留。扫描其他任务的 task-scoped staging 不再阻塞本任务删除。
+- Host polish 状态改为每次生产本地持有；生产输出验证失败或 polish 后处理中断时尝试清理 staging。核心失败回调传入 taskId/attempt，重复 discard 对已移除 staging 幂等，空输出也可通过签名收据定位清理。收据临时文件采用独占硬链接发布，不覆盖已存在目标；删除 staging 目录后才删除归属收据，便于失败重试。发布收据写入中断则保留可回滚身份或安全回滚资产与收据。
+- 离线回归：核心生产定向测试 59/59、Host 删除与生产定向测试 50/50 通过；Host 全量 325/325 通过。核心全量测试 749 项中 748 通过、0 失败、1 跳过；跳过项为构建后私有 Sharp 子进程运行测试。核心 `npm run typecheck`、`npm run build`、Host `node --check` 与 `git diff --check` 通过。
+- 本次为实现与离线测试记录；不代表额外 Desktop 验收，也没有清理历史 `.agent-production-staging-LNorvw` 目录。
 
 原审查基线与问题证据保留在下文。此前的图像运行时、文案、Timeline 修复进展及 2026-12-14 全链验收记录如下。
 

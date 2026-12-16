@@ -849,6 +849,8 @@ test('host production discards staging when CAS fails after real provider genera
     await assert.rejects(byName.get('complete_agent_production').execute({ taskId: analyzed.taskId, expectedRevision: started.revision }, {}), /changed while production assets were generated/)
     assert.equal(changed, true)
     assert.deepEqual(readdirSync(value.outputDirectory), ['samples'], 'host CAS failure must keep direction evidence but remove production staging and published assets')
+    const stagingOwnershipDirectory = join(value.stateDirectory, 'production-staging-ownership')
+    assert.equal(existsSync(stagingOwnershipDirectory) ? readdirSync(stagingOwnershipDirectory).length : 0, 0, 'CAS cleanup removes its durable staging ownership receipt')
     assert.equal((await store.load(analyzed.taskId)).phase, 'failed')
   } finally {
     globalThis.fetch = nativeFetch
@@ -999,6 +1001,13 @@ test('host production returns a rollback-capable receipt when post-publish stagi
     assert.equal(completed.warnings.length, 1)
     assert.match(completed.warnings[0], /staging cleanup failed/)
     assert.equal(readdirSync(join(value.outputDirectory, 'production', analyzed.taskId, 'assets')).length, 1)
+    const stagingOwnershipDirectory = join(value.stateDirectory, 'production-staging-ownership')
+    const stagingOwnershipFiles = readdirSync(stagingOwnershipDirectory).filter((name) => name.startsWith(analyzed.taskId + '-') && name.endsWith('.json'))
+    assert.equal(stagingOwnershipFiles.length, 1, 'a staging cleanup failure retains its signed ownership receipt')
+    const stagingOwnership = JSON.parse(readFileSync(join(stagingOwnershipDirectory, stagingOwnershipFiles[0]), 'utf8'))
+    assert.equal(stagingOwnership.payload.taskId, analyzed.taskId)
+    assert.equal(stagingOwnership.payload.productionAttempt, 1)
+    assert.equal(existsSync(stagingOwnership.payload.directoryToken.path), true)
     assert.equal((await store.load(analyzed.taskId)).phase, 'review')
     assert.equal(existsSync(join(value.stateDirectory, 'pending-publications', analyzed.taskId + '.json')), false)
   } finally {
@@ -1075,9 +1084,8 @@ test('host production rebuilds a durable rollback receipt after restart and retr
           const finalAssets = join(value.outputDirectory, 'production', analyzed.taskId, 'assets')
           const first = readdirSync(finalAssets)[0]
           writeFileSync(join(finalAssets, first), 'corrupted-after-publication')
-        } else {
-          rmSync(stagingDirectory, { recursive: true, force: true })
         }
+        rmSync(stagingDirectory, { recursive: true, force: true })
       },
       rollbackPublishedAssets: (directory) => {
         rollbackAttempts += 1

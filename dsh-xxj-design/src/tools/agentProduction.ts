@@ -61,7 +61,7 @@ export interface AgentProductionToolHostOptions {
   readonly anchor: AgentTaskStateAnchor
   readonly producer: AgentAssetProducer
   readonly publishAssets?: ((assets: readonly AgentAssetReference[], context: { readonly taskId: string; readonly productionAttempt: number; readonly state: AgentTaskState }) => Promise<AgentAssetPublication> | AgentAssetPublication) | undefined
-  readonly discardAssets?: ((assets: readonly AgentAssetReference[]) => Promise<void> | void) | undefined
+  readonly discardAssets?: ((assets: readonly AgentAssetReference[], taskId?: string, productionAttempt?: number) => Promise<void> | void) | undefined
   readonly reviewer: (state: AgentTaskState) => Promise<AgentReviewDecision> | AgentReviewDecision
   readonly packageDirectory: string
   readonly learningStore?: LearningStore | undefined
@@ -181,7 +181,7 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
       let publication: AgentAssetPublication | undefined
       let saveAttempted = false
       try {
-        stagedRun = await runAgentProduction(state, options.producer)
+        stagedRun = await runAgentProduction(state, options.producer, undefined, options.discardAssets)
         return await store.withTaskLease(state.taskId, async (latest, saveLeased) => {
           if (latest.revision !== state.revision || stateHash(latest) !== baseHash) throw new Error('Agent task changed while production assets were generated; production was not committed')
           context?.signal?.throwIfAborted()
@@ -219,7 +219,7 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
             recoveryErrors.push(recoveryError)
           }
         } else if (stagedRun && options.discardAssets) {
-          try { await options.discardAssets(stagedRun.assets) } catch (discardError) { recoveryErrors.push(discardError) }
+          try { await options.discardAssets(stagedRun.assets, state.taskId, state.productionAttempt) } catch (discardError) { recoveryErrors.push(discardError) }
         }
         if (recoveryErrors.length > 0) {
           throw new AggregateError([error, ...recoveryErrors], 'Production publication recovery is incomplete; publication receipt was preserved')

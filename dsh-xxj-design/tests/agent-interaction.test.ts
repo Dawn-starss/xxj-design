@@ -1843,7 +1843,13 @@ test('production runs are bound to the current task and producer context', async
   })
   assert.ok(Object.isFrozen(run))
   assert.ok(Object.isFrozen(run.assets))
-  await assert.rejects(() => runAgentProduction(state, async () => []), /At least one produced asset/)
+  let discardedUnverifiedOutput = false
+  await assert.rejects(() => runAgentProduction(state, async () => [], undefined, (_assets, taskId, attempt) => {
+    discardedUnverifiedOutput = true
+    assert.equal(taskId, state.taskId)
+    assert.equal(attempt, state.productionAttempt)
+  }), /At least one produced asset/)
+  assert.equal(discardedUnverifiedOutput, true)
 
   const otherImages = [image('other')]
   const otherGroups: ProductGroup[] = [{ ...groups[0]!, sourceImageIds: ['other'], primaryImageId: 'other' }]
