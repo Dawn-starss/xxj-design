@@ -83,9 +83,11 @@ export function createAgentReadinessTool(options: AgentReadinessToolHostOptions)
         review: {
           status: state.review.status,
           ...(state.review.assetReports ? { assetReports: state.review.assetReports } : {}),
+          ...(state.review.pageReports ? { pageReports: state.review.pageReports } : {}),
         },
         productionAttempt: state.productionAttempt,
         assetHashes: Object.fromEntries(state.assets.map((asset) => [asset.assetId, asset.hash])),
+        ...(state.detailPages ? { detailPages: state.detailPages } : {}),
         now,
       })
       if (state.publishReadiness

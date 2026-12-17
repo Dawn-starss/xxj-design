@@ -27,6 +27,8 @@ import { signCanonicalPayload } from '../src/agent/stateSigning.ts'
 import { createAgentDirectionSampleTools } from '../src/tools/agentDirectionSamples.ts'
 import { loadComfyWorkflow } from '../src/providers/comfyWorkflow.ts'
 import { getCategoryProfile } from '../src/category/profile.ts'
+import { resolvePlatformProfile } from '../src/strategy/platformProfile.ts'
+import type { AgentDeliveryContract } from '../src/agent/delivery.ts'
 import { sha256 } from '../src/core/hash.ts'
 import { stableJson } from '../src/core/ids.ts'
 import type { GenerationRequest, GenerationResult, ImageProvider } from '../src/core/types.ts'
@@ -102,7 +104,7 @@ async function createLegacyInitialState(source: AgentSourceImage): Promise<Agent
   return restoreAgentTaskState(historical, { storageKey, minimumRevision: 0 })
 }
 
-async function productionState(prefix: string, legacyIdentity = false) {
+async function productionState(prefix: string, legacyIdentity = false, withPlatform = false) {
   const sourcePath = join(fixtureDir, prefix + '-source.png')
   const sourceBytes = await productPng(32, 32, '#ffffff')
   writeFileSync(sourcePath, sourceBytes)
@@ -143,7 +145,10 @@ async function productionState(prefix: string, legacyIdentity = false) {
   })
   const sampled = await sampleTools.sampleAgentDirections.execute({ taskId: analyzed.taskId, expectedRevision: analyzed.revision, productId: 'product-1' })
   const sampledState = await store.load(sampled.taskId)
-  const planned = planPublishReadyDeliveryForTest(sampledState, now, { storageKey })
+  const planned = planPublishReadyDeliveryForTest(sampledState, now, {
+    storageKey,
+    ...(withPlatform ? { platform: resolvePlatformProfile({ platform: 'taobao' }) } : {}),
+  })
   await store.save(planned)
   const started = transitionAgentTask(planned, { type: 'production-started' }, now, { storageKey })
   await store.save(started)
@@ -161,10 +166,29 @@ async function stageProductionAsset(context: AgentProductionContext): Promise<{ 
       assets.push({ assetId: item.id, productId: product.productId, role: item.role, path: outputPath, hash: sha256(bytes), width: item.width, height: item.height })
     }
   }
+  const plannedById = new Map((context.delivery?.products ?? []).flatMap((product) => product.imagePlan.items).map((item) => [item.id, item]))
   const execution: AgentProductionExecution = {
     mode: 'local',
     primaryProvider: 'comfyui',
-    routes: assets.map((asset) => ({ assetId: asset.assetId, assetHash: asset.hash, providerId: 'comfyui', attempts: ['comfyui'], fallbackUsed: false, cloudCalls: 0 })),
+    routes: assets.map((asset) => {
+      const planned = plannedById.get(asset.assetId)
+      const providerId: 'comfyui' | 'sharp' = planned?.processingRoute === 'white-background-composite' ? 'sharp' : 'comfyui'
+      const attempts: Array<'comfyui' | 'sharp'> = [providerId]
+      return {
+        assetId: asset.assetId,
+        assetHash: asset.hash,
+        providerId,
+        attempts,
+        fallbackUsed: false,
+        cloudCalls: 0,
+        ...(planned?.processingRoute
+          ? {
+              processingRoute: planned.processingRoute,
+              ...(planned.workflowId ? { workflowId: planned.workflowId } : {}),
+            }
+          : {}),
+      }
+    }),
   }
   return { assets, execution }
 }
@@ -413,4 +437,59 @@ test('white-background assets are produced by Sharp and other roles by ComfyUI',
     primaryProvider: 'comfyui',
     routes: [execution.routes[1]!],
   }, [white]), /at least one ComfyUI generation attempt/)
+})
+
+test('production execution evidence binds explicit delivery routes and exempts only legacy delivery', () => {
+  const asset: AgentAssetReference = { assetId: 'asset-main', productId: 'product-1', role: 'main-square', path: '/tmp/main.png', hash: 'a'.repeat(64), width: 1024, height: 1024 }
+  const planned = { id: asset.assetId, kind: 'main', role: 'main-square', processingRoute: 'direct-reference-image', workflowId: 'qwen-image-2.1-direct-v1' }
+  const delivery = {
+    contractVersion: 1,
+    createdAt: now,
+    products: [{ productId: 'product-1', imagePlan: { mainCount: 1, detailCount: 0, items: [planned] } }],
+  } as unknown as AgentDeliveryContract
+  const baseRoute = { assetId: asset.assetId, assetHash: asset.hash, providerId: 'comfyui' as const, attempts: ['comfyui' as const], fallbackUsed: false, cloudCalls: 0 }
+  const execution: AgentProductionExecution = { mode: 'local', primaryProvider: 'comfyui', routes: [baseRoute] }
+
+  assert.throws(() => verifyAgentProductionExecution(execution, [asset], delivery), /must declare processingRoute/)
+  assert.throws(() => verifyAgentProductionExecution({
+    ...execution,
+    routes: [{ ...baseRoute, processingRoute: 'source-preserving-img2img', workflowId: 'product-fidelity-v1' }],
+  }, [asset], delivery), /does not match the planned route/)
+  const matched: AgentProductionExecution = {
+    ...execution,
+    routes: [{ ...baseRoute, processingRoute: 'direct-reference-image', workflowId: 'qwen-image-2.1-direct-v1' }],
+  }
+  assert.doesNotThrow(() => verifyAgentProductionExecution(matched, [asset], delivery))
+  assert.throws(() => verifyAgentProductionExecution({
+    ...matched,
+    routes: [{ ...matched.routes[0]!, workflowId: undefined }],
+  }, [asset], delivery), /Direct-reference production evidence/)
+
+  const legacyDelivery = {
+    contractVersion: 1,
+    createdAt: now,
+    products: [{ productId: 'product-1', imagePlan: { mainCount: 1, detailCount: 0, items: [{ id: asset.assetId, role: 'main-square' }] } }],
+  } as unknown as AgentDeliveryContract
+  assert.doesNotThrow(() => verifyAgentProductionExecution(execution, [asset], legacyDelivery))
+})
+
+test('runAgentProduction rejects explicit delivery evidence missing route fields and accepts matching evidence', async () => {
+  const state = await productionState('explicit-route-binding', false, true)
+  await assert.rejects(runAgentProduction(state, async (context) => {
+    const staged = await stageProductionAsset(context)
+    return {
+      assets: staged.assets,
+      execution: {
+        ...staged.execution,
+        routes: staged.execution.routes.map((route) => {
+          const { processingRoute: _processingRoute, workflowId: _workflowId, ...legacyRoute } = route
+          return legacyRoute
+        }),
+      },
+    }
+  }), /must declare processingRoute/)
+  const run = await runAgentProduction(state, async (context) => stageProductionAsset(context))
+  assert.equal(run.execution?.routes.length, run.assets.length)
+  assert.ok(run.execution?.routes.some((route) => route.processingRoute === 'direct-reference-image' && route.workflowId === 'qwen-image-2.1-direct-v1'))
+  assert.ok(run.execution?.routes.some((route) => route.processingRoute === 'white-background-composite' && route.providerId === 'sharp'))
 })

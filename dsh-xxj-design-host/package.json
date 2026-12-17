@@ -20,6 +20,7 @@
     "cloud-budget.js",
     "prompt-adapter.js",
     "polish-review.js",
+    "detail-page-review.js",
     "polish-loop.js",
     "direction-planning.js",
     "copy-planning.js",

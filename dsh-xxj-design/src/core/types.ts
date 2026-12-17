@@ -169,6 +169,13 @@ export interface SceneVariant {
   denoise: number
 }
 
+export type ImageProcessingRoute =
+  | 'direct-reference-image'
+  | 'source-preserving-img2img'
+  | 'source-preserving-layout'
+  | 'mask-composite'
+  | 'white-background-composite'
+
 export interface AssetSpec {
   id: string
   kind: AssetKind
@@ -187,6 +194,10 @@ export interface AssetSpec {
   /** Detail module and layout chosen by the asset matrix, when one planned the slot. */
   moduleId?: string | undefined
   layoutId?: string | undefined
+  /** Explicit local workflow selection pinned into the frozen delivery plan. */
+  workflowId?: string | undefined
+  /** Explicit image-processing semantics pinned into a new delivery plan. */
+  processingRoute?: ImageProcessingRoute | undefined
   sceneVariant?: SceneVariant | undefined
   priority: number
 }
@@ -260,6 +271,8 @@ export interface GenerationResult {
     attempts: number
     successes: number
     cloudCalls: number
+    /** Actual POST /prompt submission attempts made by a local ComfyUI provider. */
+    promptSubmitAttempts?: number | undefined
     /** Verified CNY charge supplied by the transport, when available. */
     actualCostCny?: number | undefined
     tokens?: number | undefined

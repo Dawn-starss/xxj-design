@@ -1,4 +1,5 @@
-import { join } from 'node:path'
+import { mkdir, mkdtemp, realpath } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { sha256 } from '../core/hash.ts'
 import {
@@ -13,11 +14,20 @@ import {
   type AgentTaskPhase,
   type AgentTaskState,
 } from '../agent/interaction.ts'
-import type { AgentDirectoryCleanupToken } from '../agent/packageDirectory.ts'
+import {
+  assertUniqueDetailPageFileNames,
+  composeAgentDetailPage,
+  defaultDetailPagePath,
+  reviewAgentDetailPages,
+  type AgentDetailPageEvidence,
+  type AgentDetailPageReviewReport,
+} from '../agent/detailPageComposer.ts'
+import { resolvePlatformProfile } from '../strategy/platformProfile.ts'
+import { createAgentDirectoryCleanupToken, safelyRemoveAgentDirectory, type AgentDirectoryCleanupToken } from '../agent/packageDirectory.ts'
 import type { AgentPolishRecord } from '../agent/polish.ts'
 import { cleanupAgentCompletePackage, createAgentCompletePackage } from '../agent/packageDelivery.ts'
 import type { AgentPackageArtifacts } from '../agent/packageArchive.ts'
-import { summarizeAgentDelivery, type AgentDeliveryContract, type AgentDeliverySummary } from '../agent/delivery.ts'
+import { bindAgentDeliveryAssets, summarizeAgentDelivery, type AgentDeliveryContract, type AgentDeliverySummary } from '../agent/delivery.ts'
 import {
   applyAgentLearningProjection,
   deriveAgentPackageLearningEvent,
@@ -44,6 +54,8 @@ export interface AgentReviewDecision {
     readonly checkedAt: string
     readonly reviewer: 'local-rules' | 'vision-ai' | 'human'
   }> | undefined
+  /** Explicit visual detail-page reports; local-rules reports cannot pass a page. */
+  readonly pageReports?: readonly AgentDetailPageReviewReport[] | undefined
   readonly checkedAt?: string | undefined
   readonly reviewer?: 'local-rules' | 'vision-ai' | 'human' | undefined
 }
@@ -66,6 +78,8 @@ export interface AgentProductionToolHostOptions {
   readonly packageDirectory: string
   readonly learningStore?: LearningStore | undefined
   readonly requireDelivery?: boolean
+  /** Root directory for frozen detail page files; defaults to the production output root derived from asset paths. */
+  readonly detailPageDirectory?: string | undefined
   readonly cleanupPackage?: ((path: string, options?: { recursive?: boolean; force?: boolean }) => Promise<void>) | undefined
   readonly cleanupFile?: ((path: string) => Promise<void>) | undefined
   readonly now?: (() => string) | undefined
@@ -93,6 +107,7 @@ export interface AgentProductionToolResult {
   readonly deliverySummary?: AgentDeliverySummary
   readonly delivery?: AgentDeliveryContract
   readonly polish?: AgentPolishRecord
+  readonly detailPages?: readonly AgentDetailPageEvidence[]
   readonly warnings?: readonly string[]
 }
 
@@ -113,6 +128,93 @@ function stateHash(state: unknown): string {
   return sha256(JSON.stringify(state, null, 2) + '\n')
 }
 
+function aggregateReviewStatus(statuses: readonly ('passed' | 'failed' | 'needs-human')[]): 'passed' | 'failed' | 'needs-human' {
+  if (statuses.includes('failed')) return 'failed'
+  if (statuses.includes('needs-human')) return 'needs-human'
+  return 'passed'
+}
+
+function detailPageRootFor(options: AgentProductionToolHostOptions, state: AgentTaskState, assets: readonly AgentAssetReference[]): string {
+  if (options.detailPageDirectory) return join(options.detailPageDirectory, state.taskId)
+  const first = assets[0]
+  if (!first) return join(options.stateDirectory, 'detail-pages', state.taskId)
+  let current = dirname(resolve(first.path))
+  while (true) {
+    if (basename(current) === 'production') return join(dirname(current), 'detail-pages', state.taskId)
+    const parent = dirname(current)
+    if (parent === current) break
+    current = parent
+  }
+  return join(dirname(resolve(first.path)), 'detail-pages', state.taskId)
+}
+
+interface AgentDetailPagePublication {
+  readonly pages: readonly AgentDetailPageEvidence[]
+  readonly productionAttempt: number
+  readonly attemptDirectory: string
+  readonly outputPaths: readonly string[]
+  cleanup(): Promise<void>
+}
+
+async function composeDetailPagesForProduction(
+  state: AgentTaskState,
+  assets: readonly AgentAssetReference[],
+  options: AgentProductionToolHostOptions,
+): Promise<AgentDetailPagePublication | undefined> {
+  if (!state.delivery?.platform) return undefined
+  const platform = state.delivery.platform
+  resolvePlatformProfile(platform)
+  assertUniqueDetailPageFileNames(state.delivery.products.map((product) => product.productId), 'Detail page composition')
+  const taskRoot = detailPageRootFor(options, state, assets)
+  const attemptsRoot = join(taskRoot, 'attempts')
+  const attemptRoot = join(attemptsRoot, String(state.productionAttempt))
+  await mkdir(attemptRoot, { recursive: true })
+  const canonicalAttemptRoot = await realpath(attemptRoot)
+  const attemptDirectory = await mkdtemp(join(canonicalAttemptRoot, 'pages-'))
+  const cleanupToken = await createAgentDirectoryCleanupToken(attemptDirectory, canonicalAttemptRoot, 'Detail page attempt directory')
+  let cleaned = false
+  const cleanup = async (): Promise<void> => {
+    if (cleaned) return
+    await safelyRemoveAgentDirectory(attemptDirectory, cleanupToken, {
+      allowMissing: true,
+      label: 'Detail page attempt directory',
+    })
+    cleaned = true
+  }
+  try {
+    const sourceStateHash = stateHash(state)
+    const boundDelivery = bindAgentDeliveryAssets(state.delivery, assets, 'not-started') ?? state.delivery
+    const compositionState = { ...state, delivery: boundDelivery } as AgentTaskState
+    const pages: AgentDetailPageEvidence[] = []
+    for (const product of boundDelivery.products) {
+      const outputPath = defaultDetailPagePath(attemptDirectory, product.productId)
+      const evidence = await composeAgentDetailPage(compositionState, product.productId, {
+        platform,
+        outputPath,
+        assets,
+        sourceRevision: state.revision,
+        sourceStateHash,
+        ...(options.now ? { now: options.now } : {}),
+      })
+      pages.push(evidence)
+    }
+    return {
+      pages,
+      productionAttempt: state.productionAttempt,
+      attemptDirectory,
+      outputPaths: pages.map((page) => page.outputPath),
+      cleanup,
+    }
+  } catch (error) {
+    try {
+      await cleanup()
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], 'Detail page publication failed and its owned output could not be cleaned')
+    }
+    throw error
+  }
+}
+
 function summarize(state: AgentTaskState): AgentProductionToolResult {
   return deepFreeze({
     taskId: state.taskId,
@@ -131,6 +233,7 @@ function summarize(state: AgentTaskState): AgentProductionToolResult {
     ...(state.packageManifest?.warnings?.length ? { warnings: state.packageManifest.warnings } : {}),
     ...(summarizeAgentDelivery(state.delivery) ? { deliverySummary: summarizeAgentDelivery(state.delivery)! } : {}),
     ...(state.polish ? { polish: state.polish } : {}),
+    ...(state.detailPages ? { detailPages: state.detailPages } : {}),
   })
 }
 
@@ -179,6 +282,7 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
       const baseHash = stateHash(state)
       let stagedRun: Awaited<ReturnType<typeof runAgentProduction>> | undefined
       let publication: AgentAssetPublication | undefined
+      let detailPagePublication: AgentDetailPagePublication | undefined
       let saveAttempted = false
       try {
         stagedRun = await runAgentProduction(state, options.producer, undefined, options.discardAssets)
@@ -192,7 +296,14 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
             ...(stagedRun!.polish ? { polish: stagedRun!.polish } : {}),
           })) : stagedRun!
           context?.signal?.throwIfAborted()
-          const completed = transitionAgentTask(latest, { type: 'production-completed', productionRun: run }, options.now?.(), { storageKey: options.storageKey })
+          detailPagePublication = await composeDetailPagesForProduction(latest, run.assets, options)
+          context?.signal?.throwIfAborted()
+          const detailPages = detailPagePublication?.pages ?? []
+          const completed = transitionAgentTask(latest, {
+            type: 'production-completed',
+            productionRun: run,
+            ...(detailPages.length > 0 ? { detailPages: [...detailPages] } : {}),
+          }, options.now?.(), { storageKey: options.storageKey })
           saveAttempted = true
           await saveLeased(completed)
           applyAgentLearningProjection(learningStore, completed, options.now?.() ?? new Date().toISOString(), options.storageKey)
@@ -204,17 +315,42 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
         })
       } catch (error) {
         const recoveryErrors: unknown[] = []
-        if (publication) {
+        if (publication || detailPagePublication) {
           try {
             await store.withTaskLease(state.taskId, async (cold) => {
-              const committed = saveAttempted && cold.productionAttempt === state.productionAttempt
-                && publication!.assets.every((asset) => cold.assets.some((saved) => saved.assetId === asset.assetId && saved.hash === asset.hash && saved.path === asset.path))
-              if (committed) {
-                if (publication!.commit) await publication!.commit()
-              } else {
-                await publication!.rollback({ state: cold })
+              const cleanupErrors: unknown[] = []
+              if (publication) {
+                try {
+                  const committed = saveAttempted && cold.productionAttempt === state.productionAttempt
+                    && publication!.assets.every((asset) => cold.assets.some((saved) => saved.assetId === asset.assetId && saved.hash === asset.hash && saved.path === asset.path))
+                  if (committed) {
+                    if (publication!.commit) await publication!.commit()
+                  } else {
+                    await publication!.rollback({ state: cold })
+                  }
+                } catch (publicationError) {
+                  cleanupErrors.push(publicationError)
+                }
               }
+              if (detailPagePublication) {
+                try {
+                  const durable = Boolean(cold.detailPages?.some((saved) => detailPagePublication!.pages.some((page) =>
+                    saved.taskId === page.taskId
+                    && saved.productionAttempt === detailPagePublication!.productionAttempt
+                    && saved.productId === page.productId
+                    && saved.outputPath === page.outputPath
+                    && saved.outputHash === page.outputHash)))
+                  if (!durable) await detailPagePublication.cleanup()
+                } catch (detailCleanupError) {
+                  cleanupErrors.push(detailCleanupError)
+                }
+              }
+              if (cleanupErrors.length === 1) throw cleanupErrors[0]
+              if (cleanupErrors.length > 1) throw new AggregateError(cleanupErrors, 'Production publication recovery failed for assets and detail pages')
             })
+            if (!publication && stagedRun && options.discardAssets) {
+              try { await options.discardAssets(stagedRun.assets, state.taskId, state.productionAttempt) } catch (discardError) { recoveryErrors.push(discardError) }
+            }
           } catch (recoveryError) {
             recoveryErrors.push(recoveryError)
           }
@@ -237,11 +373,35 @@ export function createAgentProductionTools(options: AgentProductionToolHostOptio
       const state = await loadExpected(input)
       await verifyAgentAssetReferences(state.assets)
       const decision = await options.reviewer(state)
+      let status = decision.status
+      let reason = decision.reason
+      let pageReports: AgentDetailPageReviewReport[] | undefined
+      if (state.delivery?.platform) {
+        const now = options.now?.() ?? new Date().toISOString()
+        pageReports = await reviewAgentDetailPages(state, {
+          now,
+          reviewer: 'local-rules',
+          ...(decision.pageReports ? { reports: decision.pageReports } : {}),
+        })
+        if (decision.assetReports !== undefined) {
+          const assetStatus = aggregateReviewStatus(decision.assetReports.map((report) => report.status))
+          if (assetStatus !== decision.status) {
+            throw new Error('Aggregate review status must match all asset reports')
+          }
+        }
+        const aggregateStatus = aggregateReviewStatus([decision.status, ...pageReports.map((report) => report.status)])
+        if (aggregateStatus !== status) {
+          const pageIssues = pageReports.flatMap((report) => report.issues.map((issue) => report.productId + ': ' + issue.code + ' ' + issue.message))
+          reason = [decision.reason, ...pageIssues].filter((value): value is string => Boolean(value && value.trim().length > 0)).join('; ')
+          status = aggregateStatus
+        }
+      }
       const reviewed = transitionAgentTask(state, {
         type: 'review-completed',
-        status: decision.status,
-        ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
+        status,
+        ...(reason !== undefined ? { reason } : {}),
         ...(decision.assetReports !== undefined ? { assetReports: decision.assetReports.map((report) => ({ ...report, issues: report.issues.map((issue) => ({ ...issue })) })) } : {}),
+        ...(pageReports !== undefined ? { pageReports } : {}),
         ...(decision.checkedAt !== undefined ? { checkedAt: decision.checkedAt } : {}),
         ...(decision.reviewer !== undefined ? { reviewer: decision.reviewer } : {}),
       }, options.now?.(), { storageKey: options.storageKey })

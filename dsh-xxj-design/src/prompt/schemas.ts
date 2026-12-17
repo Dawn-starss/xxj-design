@@ -51,6 +51,22 @@ export const aiStructuredPromptPatchSchema = z.object({
   reasoningSummary: text,
 }).strict()
 
+/**
+ * Qwen keeps the authored prompt strings byte-for-byte (including leading/trailing
+ * spaces and punctuation). Natural-language validation is applied separately so
+ * the error names the exact prompt field.
+ */
+export const qwenAiStructuredPromptPatchSchema = z.object({
+  positivePrompt: z.string(),
+  negativePrompt: z.string(),
+  sceneBrief: text,
+  lightingBrief: text,
+  compositionBrief: text,
+  colorBrief: text,
+  controlHints: z.array(z.string()),
+  reasoningSummary: text,
+}).strict()
+
 export const promptFailureAttributionSchema = z.object({
   category: z.enum(['prompt', 'facts', 'provider', 'workflow', 'needs-human']),
   code: text, summary: text, evidence: z.array(z.object({

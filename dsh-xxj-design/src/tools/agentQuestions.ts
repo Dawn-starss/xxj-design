@@ -5,6 +5,7 @@ import {
   getNextAgentTaskAction,
   submitUserAnswers,
   type AgentTaskPhase,
+  type AgentTaskState,
   type BlockingQuestion,
 } from '../agent/interaction.ts'
 import { blockingQuestionsFromUnderstanding } from '../agent/understanding.ts'
@@ -43,6 +44,41 @@ function questionsMatchUnderstanding(actual: readonly BlockingQuestion[], expect
     if (!want.choices) return true
     return want.choices.every((choice) => got.choices?.includes(choice))
   })
+}
+
+function cloneQuestion(question: BlockingQuestion): BlockingQuestion {
+  return {
+    ...question,
+    ...(question.choices ? { choices: [...question.choices] } : {}),
+  }
+}
+
+/**
+ * Validates and canonicalizes a question ask before any UI is opened.
+ * In analysis the understanding owns identity, wording and choices; wording,
+ * order and extra descriptive fields from the model may be ignored, and model
+ * extra options must not diverge from what is offered or persisted.
+ */
+export function resolveAgentUserQuestions(state: AgentTaskState, questions: readonly BlockingQuestion[]): BlockingQuestion[] {
+  if (state.phase === 'awaiting-user') throw new Error('Blocking questions must be aggregated into one user request')
+  if (state.blockingQuestions.length > 0) throw new Error('Blocking questions are already pending')
+  if (!['analysis', 'sku-confirmation', 'direction-sampling', 'direction-selection', 'review'].includes(state.phase)) {
+    throw new Error('Blocking questions are not allowed in the current phase')
+  }
+  const expectedQuestions = state.understanding && state.phase === 'analysis'
+    ? blockingQuestionsFromUnderstanding(state.understanding)
+    : undefined
+  if (expectedQuestions !== undefined) {
+    if (!questionsMatchUnderstanding(questions, expectedQuestions)) {
+      throw new Error('Blocking questions must cover the current product understanding: expected '
+        + expectedQuestions.map((question) => question.id
+          + (question.choices ? ' with choices ' + question.choices.join(' / ') : '')).join('; '))
+    }
+    return expectedQuestions.map(cloneQuestion)
+  }
+  const ids = questions.map((question) => question.id)
+  if (new Set(ids).size !== ids.length) throw new Error('Blocking question IDs must be unique')
+  return questions.map(cloneQuestion)
 }
 
 export interface SubmitAgentUserAnswersToolInput {
@@ -112,20 +148,10 @@ export function createAgentQuestionTools(options: AgentQuestionToolHostOptions) 
       if (state.revision !== parsed.expectedRevision) {
         throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
       }
-      const expectedQuestions = state.understanding && state.phase === 'analysis'
-        ? blockingQuestionsFromUnderstanding(state.understanding)
-        : undefined
-      // The model may clarify the wording or echo the product id, but it must not invent or
-      // drop a question: identity, kind and required-ness have to match the understanding, and
-      // any offered choices must still be offered. Requiring byte-identical questions made the
-      // tool unusable in a real session, because a reworded question is a normal reply.
-      if (expectedQuestions !== undefined && !questionsMatchUnderstanding(parsed.questions, expectedQuestions)) {
-        // Name the ids and options the answer gate will accept, so one retry is enough.
-        throw new Error('Blocking questions must cover the current product understanding: expected '
-          + expectedQuestions.map((question) => question.id
-            + (question.choices ? ' with choices ' + question.choices.join(' / ') : '')).join('; '))
-      }
-      const asked = askUserOnce(state, expectedQuestions ? [...expectedQuestions] : [...parsed.questions], options.now?.(), { storageKey: options.storageKey })
+      const expectedQuestions = resolveAgentUserQuestions(state, parsed.questions)
+      // The persisted questions are the resolved canonical ones; the host offered the same
+      // choices, so answers stay bound to both the UI and the understanding.
+      const asked = askUserOnce(state, expectedQuestions, options.now?.(), { storageKey: options.storageKey })
       await store.save(asked)
       return summarize(asked)
     },
@@ -135,13 +161,17 @@ export function createAgentQuestionTools(options: AgentQuestionToolHostOptions) 
     name: 'submit_agent_user_answers',
     description: 'Persist explicit user answers and resume the prior phase without reanalyzing products',
     sideEffects: 'local-write',
-    execute: async (input) => {
+    execute: async (input, context) => {
       const parsed = submitAgentUserAnswersInputSchema.parse(input)
       const state = await store.load(parsed.taskId)
       if (state.revision !== parsed.expectedRevision) {
         throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
       }
-      const answered = submitUserAnswers(state, { ...parsed.answers }, options.now?.(), { storageKey: options.storageKey })
+      const trustedHostCustomAnswers = context?.trustedHostCustomAnswers
+      const answered = submitUserAnswers(state, { ...parsed.answers }, options.now?.(), {
+        storageKey: options.storageKey,
+        ...(trustedHostCustomAnswers !== undefined ? { trustedHostCustomAnswers } : {}),
+      })
       await store.save(answered)
       return summarize(answered)
     },

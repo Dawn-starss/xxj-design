@@ -556,10 +556,14 @@ test('ComfyProvider scene branch uploads canvas and mask, keeps the supplied pos
       'asset_scene_1.png',
     ], 'scene preprocessing must keep the cached source mask, the published asset and the fusion references review needs')
     assert.ok((await stat(result.outputPaths[0]!)).size > 0)
-    assert.equal(provider.getCallCount(), 2, 'one RMBG preprocessing prompt plus one scene generation prompt')
+    assert.equal(provider.getCallCount(), 1, 'one generation attempt')
+    assert.equal(provider.getPromptSubmitCount(), 2, 'one RMBG preprocessing prompt plus one scene generation prompt')
+    assert.equal(result.usage.promptSubmitAttempts, 2)
     const second = await provider.generate(request(sourcePath, assetSpec({ id: 'asset_scene_2' })), { now: () => new Date('2026-12-01T00:00:01.000Z') })
     assert.equal(uploadCount, 5, 'the second asset reuses the cached RMBG source mask')
-    assert.equal(provider.getCallCount(), 3)
+    assert.equal(provider.getCallCount(), 2)
+    assert.equal(provider.getPromptSubmitCount(), 3, 'the cached mask adds only one scene prompt submission')
+    assert.equal(second.usage.promptSubmitAttempts, 1)
     assert.ok((await stat(second.outputPaths[0]!)).size > 0)
     assert.deepEqual((await readdir(join(directory, 'assets'))).sort(), [
       'asset_scene_1-composed.png',

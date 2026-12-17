@@ -10,6 +10,7 @@ export function permissiveObjectInfo() {
   const paths = [
     '../../dsh-xxj-design/workflows/comfyui/product-fidelity-v1.json',
     '../../dsh-xxj-design/workflows/comfyui/product-scene-variants-v2.json',
+    '../../dsh-xxj-design/workflows/comfyui/qwen-image-2.1-direct-v1.json',
   ]
   const classes = new Set()
   for (const path of paths) {

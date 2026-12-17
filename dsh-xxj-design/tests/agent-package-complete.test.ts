@@ -454,3 +454,44 @@ test('artifact verification checks only the directory and validates contentsHash
   assert.equal(verifyAgentPackageArtifactsSync(state, artifacts, createdAt), undefined)
   assert.equal(await verifyAgentPackageArtifacts(state, artifacts, createdAt), undefined)
 })
+
+test('complete package routes bind explicit delivery evidence per asset', async (t) => {
+  const { state } = await fixture(t)
+  const explicit = structuredClone(state) as AgentTaskState
+  explicit.delivery = {
+    ...explicit.delivery!,
+    products: explicit.delivery!.products.map((product) => ({
+      ...product,
+      imagePlan: {
+        ...product.imagePlan,
+        items: explicit.assets
+          .filter((asset) => asset.productId === product.productId)
+          .map((asset) => ({
+            id: asset.assetId,
+            role: asset.role,
+            processingRoute: 'source-preserving-layout' as const,
+          })),
+      },
+    })),
+  } as unknown as AgentTaskState['delivery']
+  explicit.productionRun = {
+    ...explicit.productionRun!,
+    execution: {
+      ...explicit.productionRun!.execution!,
+      routes: explicit.productionRun!.execution!.routes.map((route) => ({
+        ...route,
+        providerId: 'sharp' as const,
+        attempts: ['sharp' as const],
+        processingRoute: 'source-preserving-layout' as const,
+      })),
+    },
+  }
+  const entries = await buildCompleteAgentPackageEntries(explicit, createdAt)
+  verifyCompleteAgentPackageEntries(explicit, entries, createdAt)
+
+  const missing = structuredClone(explicit)
+  const firstRoute = missing.productionRun!.execution!.routes[0]! as Record<string, unknown>
+  delete firstRoute.processingRoute
+  delete firstRoute.workflowId
+  await assert.rejects(buildCompleteAgentPackageEntries(missing, createdAt), /must declare processingRoute/)
+})

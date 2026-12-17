@@ -11,6 +11,7 @@ import {
   skuMetadataSchema,
 } from '../core/schemas.ts'
 import { sha256 } from '../core/hash.ts'
+import { assertAssetProcessingRoute } from '../core/processingRoute.ts'
 import type {
   AssetSpec,
   AttributeCandidate,
@@ -26,7 +27,6 @@ import { buildAttributeCandidates, confirmAttributes } from '../publish/attribut
 import { buildSkuClassifications, getSkuClassificationIssues } from '../publish/skuClassification.ts'
 import { skuMatrixSchema, validateSkuPlan, type SkuConflict, type SkuPlan } from '../publish/skuContract.ts'
 import { buildSalesStrategy, type SalesCopyPlan, type SalesStrategy } from '../strategy/salesStrategy.ts'
-import { getSceneVariantForRole } from '../strategy/scenePlan.ts'
 import { planAssetMatrix, type AssetMatrixConfig } from '../strategy/assetMatrix.ts'
 import { resolveDetailModule } from '../strategy/detailModules.ts'
 import type { ModuleOutlineSlot } from '../strategy/modulePlanning.ts'
@@ -74,7 +74,13 @@ const plannedImageSchema = z.object({
   ...assetSpecSchema.shape,
   slotId: nonEmptyString,
   sequence: positiveInt,
-}).strict()
+}).strict().superRefine((item, context) => {
+  try {
+    assertAssetProcessingRoute(item)
+  } catch (error) {
+    context.addIssue({ code: 'custom', path: ['processingRoute'], message: error instanceof Error ? error.message : String(error) })
+  }
+})
 
 export const agentDeliveryProductSchema = z.object({
   productId: nonEmptyString,
@@ -148,6 +154,7 @@ export const agentDeliveryProductSchema = z.object({
 export const agentDeliveryContractSchema = z.object({
   contractVersion: z.literal(AGENT_DELIVERY_CONTRACT_VERSION),
   createdAt: nonEmptyString,
+  platform: z.object({ platform: nonEmptyString, region: nonEmptyString.optional(), language: nonEmptyString.optional() }).strict().optional(),
   products: z.array(agentDeliveryProductSchema),
 }).strict().superRefine((delivery, context) => {
   const productIds = delivery.products.map((product) => product.productId)
@@ -195,18 +202,39 @@ interface PlannedAssetIdentity {
   readonly styleId: string
 }
 
-function rolePlan(productId: string, sourceImageId: string, profile: CategoryProfile, strategy: SalesStrategy, identity: PlannedAssetIdentity): AssetSpec[] {
+function rolePlan(
+  productId: string,
+  sourceImageId: string,
+  profile: CategoryProfile,
+  strategy: SalesStrategy,
+  identity: PlannedAssetIdentity,
+  platform?: PlatformProfile | undefined,
+): AssetSpec[] {
   const confirmedKeys = [...new Set(strategy.factsUsed.map((fact) => fact.key))]
   const requiredFacts = confirmedKeys.length > 0 ? confirmedKeys : ['image.width', 'image.height']
   const requiredRoles = new Set(profile.publishSchema.requiredAssetRoles)
+  const mainSize = platform
+    ? platformSize(platform, platform.mainRatios[0] ?? '1:1', 'high')
+    : { width: 1440, height: 1440 }
+  const portraitRatio = platform?.mainRatios.find((ratio) => ratio !== '1:1')
+  const portraitSize = platform
+    ? portraitRatio === undefined ? mainSize : platformSize(platform, portraitRatio, 'high')
+    : { width: 1440, height: 1920 }
+  const canUsePortrait = platform === undefined || portraitRatio !== undefined
+  const detailWidth = platform ? Math.max(1440, platform.detailMinWidth) : 1440
+  const detailHeight = Math.max(1920, Math.round(detailWidth * 4 / 3))
+  const whiteEdge = platform?.whiteBackgroundSize ?? 800
   const mainRoles: string[] = []
   const addMain = (role: string): void => { if (!mainRoles.includes(role)) mainRoles.push(role) }
   addMain('main-square')
   for (const role of profile.mainImageRoles) {
     if (role.startsWith('detail')) continue
-    if (role === 'main-portrait' && (confirmedKeys.length >= 2 || requiredRoles.has(role))) addMain(role)
+    if (role === 'main-portrait' && (confirmedKeys.length >= 2 || requiredRoles.has(role)) && canUsePortrait) addMain(role)
     if (role === 'selling-point' && strategy.sellingPointCandidates.length > 0) addMain(role)
-    if (role === 'white-background' && (requiredRoles.has(role) || profile.platformConstraints.some((item) => item.includes('白底')))) addMain(role)
+    if (role === 'white-background') {
+      const wantsWhite = requiredRoles.has(role) || profile.platformConstraints.some((item) => item.includes('白底'))
+      if (wantsWhite && (platform === undefined || platform.whiteBackgroundSize !== undefined || requiredRoles.has(role))) addMain(role)
+    }
   }
   for (const role of requiredRoles) if (!role.startsWith('detail')) addMain(role)
   if (mainRoles.length === 0) addMain('main-square')
@@ -222,18 +250,36 @@ function rolePlan(productId: string, sourceImageId: string, profile: CategoryPro
     ...mainRoles.map((role) => ({ role, kind: 'main' as const, salesTask: role === 'white-background' ? '输出平台白底候选图' : role === 'selling-point' ? '展示已确认卖点' : '首屏识别商品主体与核心视觉' })),
     ...detailRoles.map((role, index) => ({ role, kind: 'detail' as const, salesTask: (profile.detailNarratives[index] ?? [role]).join('；') || '组织商品详情叙事' })),
   ]
-  return allRoles.map((item, index) => {
+  const items = allRoles.map((item, index) => {
     const slotId = item.kind + '-' + String(index + 1).padStart(2, '0') + '-' + item.role
-    const sceneVariant: SceneVariant | undefined = item.role === 'white-background' ? undefined : getSceneVariantForRole(item.role) ?? getSceneVariantForRole(item.kind === 'detail' ? 'detail-facts' : 'main-square')
-    const width = item.role === 'white-background' ? 800 : 1440
-    const height = item.role === 'white-background' ? 800 : item.role === 'main-square' || item.role === 'selling-point' ? 1440 : 1920
-    return plannedImageSchema.parse({
+    const sceneVariant: SceneVariant | undefined = undefined
+    const size = item.role === 'white-background'
+      ? { width: whiteEdge, height: whiteEdge }
+      : item.kind === 'detail'
+        ? { width: detailWidth, height: detailHeight }
+        : item.role === 'main-portrait' ? portraitSize : mainSize
+    const itemSpec = plannedImageSchema.parse({
       id: assetId(productId, slotId), slotId, sequence: index + 1,
-      kind: item.kind, role: item.role, salesTask: item.salesTask, width, height, sourceImageId,
+      kind: item.kind, role: item.role, salesTask: item.salesTask, width: size.width, height: size.height, sourceImageId,
       requiredFacts, directionId: identity.directionId, styleDirectionId: identity.styleId, priority: index,
+      processingRoute: item.role === 'white-background' ? 'white-background-composite' : 'direct-reference-image',
+      ...(item.role !== 'white-background' ? { workflowId: 'qwen-image-2.1-direct-v1' } : {}),
       ...(sceneVariant ? { sceneVariant } : {}),
     })
+    if (platform) assertPlatformImageFits(platform, itemSpec)
+    return itemSpec
   })
+  if (platform) {
+    const mainCount = items.filter((item) => item.kind === 'main').length
+    const detailCountAfterRequiredRoles = items.filter((item) => item.kind === 'detail').length
+    if (platform.mainImageMax > 0 && mainCount > platform.mainImageMax) {
+      throw new Error('Planned main image count ' + mainCount + ' exceeds the platform maximum ' + platform.mainImageMax + ' after required roles were added')
+    }
+    if (platform.detailImageMax > 0 && detailCountAfterRequiredRoles > platform.detailImageMax) {
+      throw new Error('Planned detail image count ' + detailCountAfterRequiredRoles + ' exceeds the platform maximum ' + platform.detailImageMax + ' after required roles were added')
+    }
+  }
+  return items
 }
 
 /**
@@ -249,6 +295,7 @@ function matrixPlan(input: {
   sources: ReadonlyArray<{ id: string; width: number; height: number }>
   config: AssetMatrixConfig
   platform: PlatformProfile
+  confirmedFactKeys: readonly string[]
   seed?: number | undefined
   moduleOutline?: readonly ModuleOutlineSlot[] | undefined
 }): AssetSpec[] {
@@ -259,6 +306,7 @@ function matrixPlan(input: {
     config: input.config,
     sources: input.sources,
     platform: input.platform,
+    confirmedFactKeys: [...new Set(input.confirmedFactKeys)],
     ...(input.seed === undefined ? {} : { seed: input.seed }),
     ...(input.moduleOutline ? { moduleOutline: input.moduleOutline } : {}),
   })
@@ -272,7 +320,7 @@ function matrixPlan(input: {
   const extraRoles = input.profile.publishSchema.requiredAssetRoles.filter((role) => !covered.has(role))
   const extraSlots = extraRoles.length === 0 ? [] : extraRoles.map((role, offset) => ({
     index: matrix.slots.length + offset + 1,
-    category: 'other' as const,
+    category: role === 'white-background' ? 'white-background' as const : 'other' as const,
     moduleId: MODULE_FOR_REQUIRED_ROLE[role] ?? 'hero' as const,
     assetRole: role,
     sourceImageId: matrix.slots[0]?.sourceImageId ?? '',
@@ -280,20 +328,34 @@ function matrixPlan(input: {
     rationale: '平台必需素材角色：' + role,
   }))
   const planned = [...matrix.slots, ...extraSlots].map((slot, index) => ({ ...slot, index: index + 1 }))
+  const plannedMainCount = planned.filter((slot) => slot.category === 'white-background'
+    || slot.category === 'selling-point'
+    || slot.assetRole === 'main-square'
+    || slot.assetRole === 'main-portrait'
+    || slot.assetRole === 'selling-point').length
+  const plannedDetailCount = planned.length - plannedMainCount
+  if (input.platform.mainImageMax > 0 && plannedMainCount > input.platform.mainImageMax) {
+    throw new Error('Planned main image count ' + plannedMainCount + ' exceeds the platform maximum ' + input.platform.mainImageMax + ' after required roles were added')
+  }
+  if (input.platform.detailImageMax > 0 && plannedDetailCount > input.platform.detailImageMax) {
+    throw new Error('Planned detail image count ' + plannedDetailCount + ' exceeds the platform maximum ' + input.platform.detailImageMax + ' after required roles were added')
+  }
+  const detailWidth = Math.max(1440, input.platform.detailMinWidth)
+  const detailHeight = Math.max(1920, Math.round(detailWidth * 4 / 3))
   return planned.map((slot, index) => {
     const kind: 'main' | 'detail' = slot.category === 'white-background' || slot.category === 'selling-point' ? 'main' : slot.assetRole === 'main-square' || slot.assetRole === 'main-portrait' || slot.assetRole === 'selling-point' ? 'main' : 'detail'
     const whiteEdge = input.platform.whiteBackgroundSize ?? 800
-    const width = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.width : 1440
-    const height = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.height : 1920
-    const sceneVariant: SceneVariant | undefined = slot.assetRole === 'white-background'
-      ? undefined
-      : getSceneVariantForRole(slot.assetRole) ?? getSceneVariantForRole(kind === 'detail' ? 'detail-facts' : 'main-square')
+    const width = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.width : detailWidth
+    const height = slot.category === 'white-background' ? whiteEdge : kind === 'main' ? mainSize.height : detailHeight
+    const sceneVariant: SceneVariant | undefined = undefined
     const slotId = kind + '-' + String(slot.index).padStart(2, '0') + '-' + slot.assetRole
     const item = plannedImageSchema.parse({
       id: assetId(input.productId, slotId), slotId, sequence: slot.index,
       kind, role: slot.assetRole, salesTask: slot.rationale, width, height, sourceImageId: slot.sourceImageId,
       requiredFacts, directionId: input.identity.directionId, styleDirectionId: input.identity.styleId,
       moduleId: slot.moduleId, layoutId: slot.layoutId, priority: index,
+      processingRoute: slot.assetRole === 'white-background' ? 'white-background-composite' : 'direct-reference-image',
+      ...(slot.assetRole !== 'white-background' ? { workflowId: 'qwen-image-2.1-direct-v1' } : {}),
       ...(sceneVariant ? { sceneVariant } : {}),
     })
     assertPlatformImageFits(input.platform, item)
@@ -446,14 +508,20 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
         if (!image || !image.width || !image.height) throw new Error('Asset matrix requires verified source dimensions: ' + group.productId)
         return { id: image.id, width: image.width, height: image.height }
       })
-      items = matrixPlan({
-        productId: group.productId, profile: input.categoryProfile, strategy, identity,
-        sources: matrixSources, config: input.assetMatrix, platform: input.platform,
-        ...(input.seed === undefined ? {} : { seed: input.seed }),
+    items = matrixPlan({
+      productId: group.productId, profile: input.categoryProfile, strategy, identity,
+      sources: matrixSources, config: input.assetMatrix, platform: input.platform,
+      confirmedFactKeys: [
+        ...strategy.factsUsed.map((fact) => fact.key),
+        ...(skus.length > 0 ? ['sku'] : []),
+        ...skus.flatMap((sku) => Object.keys(sku.specs)),
+      ],
+      ...(input.seed === undefined ? {} : { seed: input.seed }),
+
         ...(input.modulePlans?.[group.productId] ? { moduleOutline: input.modulePlans[group.productId] } : {}),
       })
     } else {
-      items = rolePlan(group.productId, group.primaryImageId, input.categoryProfile, strategy, identity)
+      items = rolePlan(group.productId, group.primaryImageId, input.categoryProfile, strategy, identity, input.platform)
     }
     const checks = baseChecks({
       profile: input.categoryProfile, strategy, selectedTitleCandidateId: productInput.selectedTitleCandidateId,
@@ -469,7 +537,16 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
       skuSourceMap, publishChecklist: checklist, generatedAssetIds: [],
     })
   })
-  return agentDeliveryContractSchema.parse({ contractVersion: AGENT_DELIVERY_CONTRACT_VERSION, createdAt: input.createdAt, products })
+  return agentDeliveryContractSchema.parse({
+    contractVersion: AGENT_DELIVERY_CONTRACT_VERSION,
+    createdAt: input.createdAt,
+    ...(input.platform ? { platform: {
+      platform: input.platform.platform,
+      region: input.platform.region,
+      language: input.platform.language,
+    } } : {}),
+    products,
+  })
 }
 
 export function assertAgentDeliveryMatchesState(delivery: AgentDeliveryContract | undefined, input: {

@@ -27,7 +27,7 @@ const requirements = {
   assumptions: [{ key: 'quantity', value: '单件', confidence: 'high' }],
 }
 
-async function fixture(t, hostConfig = {}) {
+async function fixture(t, hostConfig = {}, behavior = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-native-session-flow-'))
   const stateDirectory = join(root, 'state')
   const outputDirectory = join(root, 'output')
@@ -97,6 +97,11 @@ async function fixture(t, hostConfig = {}) {
     userQuestions: {
       async ask(request) {
         asked.push(request)
+        if (behavior.answer) {
+          return {
+            answers: request.questions.map((question) => behavior.answer(question)),
+          }
+        }
         return {
           answers: request.questions.map((question) => ({
             id: question.id,
@@ -464,6 +469,95 @@ test('native questions and answers require an explicit two-call reanalysis and r
   assert.deepEqual(persisted.understandingHistory.map((entry) => entry.model), ['native-test-provider/native-test-vision', 'native-test-provider/native-test-vision'])
   assert.equal(persisted.reanalysisRequestedForRevision, undefined, 'completed reanalysis consumes the authorization')
   assert.deepEqual(persisted.answers, { [first.blockingQuestions[0].id]: '发夹' })
+  assertNoLegacyImageCalls(f)
+})
+
+test('native custom text answer survives explicit two-call reanalysis with exact answer provenance', async (t) => {
+  const customAnswer = '发夹（手作款）'
+  const f = await fixture(t, {}, {
+    answer: (question) => question.id === 'understanding-product-type-0'
+      ? { id: question.id, selected: [], custom: customAnswer }
+      : { id: question.id, selected: ['发夹'] },
+  })
+  const question = {
+    code: 'product-type',
+    kind: 'product-identity',
+    question: '请确认商品类型',
+    required: true,
+    choices: ['发夹', '其他'],
+  }
+  const { taskId, revision, candidate } = await prepareTask(f, { questions: [question] })
+  const first = await f.call('analyze_agent_products', { taskId, expectedRevision: revision, candidate })
+  assert.equal(first.phase, 'analysis')
+  assert.equal(first.blockingQuestions[0].id, 'understanding-product-type-0')
+  assert.deepEqual(first.blockingQuestions[0].choices, ['发夹', '其他'])
+
+  // Reworded question with a model-only extra option is canonicalized for both UI and state.
+  const asked = await f.call('ask_agent_user_once', {
+    taskId,
+    expectedRevision: first.revision,
+    questions: [{
+      ...first.blockingQuestions[0],
+      question: '请确认是发夹吗？',
+      choices: ['发夹', '其他', '未知'],
+    }],
+  })
+  assert.equal(asked.phase, 'awaiting-user')
+  assert.deepEqual(f.asked[0].questions[0].options.map((option) => option.label), ['发夹', '其他'])
+  assert.deepEqual(asked.answersToSubmit, { 'understanding-product-type-0': customAnswer })
+  assert.equal(asked.userAnswers[0].custom, customAnswer)
+  assert.deepEqual(asked.blockingQuestions[0].choices, ['发夹', '其他'])
+
+  await assert.rejects(f.call('submit_agent_user_answers', {
+    taskId,
+    expectedRevision: asked.revision,
+    answers: { 'understanding-product-type-0': '发夹' },
+  }), /must be exactly the value the user provided/)
+  const answered = await f.call('submit_agent_user_answers', {
+    taskId,
+    expectedRevision: asked.revision,
+    answers: asked.answersToSubmit,
+  })
+  assert.equal(answered.phase, 'analysis')
+  assert.equal(answered.nextAction, 'reanalyze-product-groups')
+  assert.deepEqual(answered.answers, { 'understanding-product-type-0': customAnswer })
+  assert.equal((await f.taskStore.load(taskId)).understandingRevision, 1, 'answers must not auto-reanalyze')
+
+  const requested = await f.call('analyze_agent_products', { taskId, expectedRevision: answered.revision })
+  assert.equal(requested.phase, 'analysis')
+  assert.equal(requested.nextAction, 'analyze-product-groups')
+  assert.equal((await f.taskStore.load(taskId)).understandingRevision, 1)
+  const resolvedCandidate = {
+    ...candidate,
+    questions: [],
+    facts: [
+      ...candidate.facts,
+      {
+        key: 'product_identity',
+        value: customAnswer,
+        source: 'user',
+        confidence: 'high',
+        evidenceRefs: ['answer:' + first.blockingQuestions[0].id],
+        requiresUserConfirmation: false,
+      },
+    ],
+  }
+  const completed = await f.call('analyze_agent_products', {
+    taskId,
+    expectedRevision: requested.revision,
+    candidate: resolvedCandidate,
+  })
+  assert.equal(completed.phase, 'sku-confirmation')
+  assert.equal(completed.understandingRevision, 2)
+  assert.equal(completed.understanding.answersRevision, 1)
+  assert.equal(completed.understanding.source, 'native-session')
+  assert.equal(completed.understanding.model, 'native-test-provider/native-test-vision')
+  assert.equal(completed.productAnalyses[0].facts.some((fact) => fact.key === 'product_identity'
+    && fact.value === customAnswer && fact.source === 'user'
+    && fact.evidenceRefs.includes('answer:' + first.blockingQuestions[0].id)), true)
+  const persisted = await f.taskStore.load(taskId)
+  assert.deepEqual(persisted.understandingHistory.map((entry) => entry.answersRevision), [0, 1])
+  assert.deepEqual(persisted.answers, { 'understanding-product-type-0': customAnswer })
   assertNoLegacyImageCalls(f)
 })
 

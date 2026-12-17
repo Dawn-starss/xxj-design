@@ -2,7 +2,15 @@ import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from
 import { lstat, readdir, readFile } from 'node:fs/promises'
 import { join, relative, resolve, sep } from 'node:path'
 import { sha256 } from '../core/hash.ts'
+import { assertProcessingRouteEvidenceBinding, assertProcessingRouteExecutionSemantics } from '../core/processingRoute.ts'
 import type { AgentAssetReference, AgentTaskState } from './interaction.ts'
+import {
+  agentDetailPageEvidenceSchema,
+  agentDetailPageReviewReportSchema,
+  assertAgentDetailPageEvidence,
+  assertUniqueDetailPageFileNames,
+  type AgentDetailPageEvidence,
+} from './detailPageComposer.ts'
 import { agentDeliveryContractSchema, agentDeliveryHash } from './delivery.ts'
 import {
   assertAgentPackageContactSheetMetadata,
@@ -354,7 +362,7 @@ export function verifyAgentPackageEntries(
 }
 
 export interface AgentPackageArtifactDescriptor {
-  readonly kind: 'contact-sheet' | 'html' | 'copy' | 'review' | 'sources' | 'provider-usage'
+  readonly kind: 'contact-sheet' | 'html' | 'copy' | 'review' | 'sources' | 'provider-usage' | 'detail-pages'
   readonly path: string
   readonly size: number
   readonly hash: string
@@ -413,20 +421,34 @@ function requireCompletePackageState(state: AgentTaskState) {
   if (!Array.isArray(execution.routes) || execution.routes.length !== state.assets.length) {
     throw new Error('Complete package production execution must cover every frozen asset')
   }
+  const deliveryItems = state.delivery.products.flatMap((product) => product.imagePlan.items)
+  const plannedItems = deliveryItems.length > 0 && deliveryItems.every((item) => typeof item.id === 'string' && item.id.length > 0)
+    ? new Map(deliveryItems.map((item) => [item.id, item]))
+    : undefined
+  if (plannedItems && plannedItems.size !== execution.routes.length) {
+    throw new Error('Complete package production execution routes must cover every planned delivery asset')
+  }
   const routedIds = new Set<string>()
   for (const route of execution.routes) {
     const asset = state.assets.find((candidate) => candidate.assetId === route.assetId)
     if (!asset || asset.hash !== route.assetHash || routedIds.has(route.assetId)) {
       throw new Error('Complete package production execution route does not match the frozen assets')
     }
-    const sharpWhiteBackground = route.providerId === 'sharp' && asset.role === 'white-background'
+    const planned = plannedItems?.get(route.assetId)
+    if (plannedItems && !planned) throw new Error('Complete package production execution route does not match a planned delivery asset')
+    const sharpLocal = route.providerId === 'sharp' && (asset.role === 'white-background' || route.processingRoute === 'source-preserving-layout' || planned?.processingRoute === 'source-preserving-layout')
     if (!Array.isArray(route.attempts) || route.attempts.length < 1
       || !route.attempts.every((provider) => provider === 'comfyui' || provider === 'openai-compat'
-        || (sharpWhiteBackground && provider === 'sharp'))
+        || (sharpLocal && provider === 'sharp'))
       || !Number.isSafeInteger(route.cloudCalls) || route.cloudCalls < 0
       || typeof route.fallbackUsed !== 'boolean'
-      || (route.providerId !== 'comfyui' && route.providerId !== 'openai-compat' && !sharpWhiteBackground)) {
+      || (route.providerId !== 'comfyui' && route.providerId !== 'openai-compat' && !sharpLocal)) {
       throw new Error('Complete package production execution route is invalid')
+    }
+    assertProcessingRouteExecutionSemantics(route)
+    if (planned) assertProcessingRouteEvidenceBinding(planned, route)
+    if (route.providerId === 'sharp' && route.cloudCalls !== 0) {
+      throw new Error('Complete package deterministic local route must not declare cloud calls')
     }
     routedIds.add(route.assetId)
   }
@@ -441,12 +463,139 @@ function requireCompletePackageState(state: AgentTaskState) {
       throw new Error('Complete package asset does not belong to a frozen delivery product')
     }
   }
+  requireFrozenDetailPages(state)
   return {
     delivery: state.delivery,
     review: state.review,
     productionRun: state.productionRun,
     execution,
     sourceImages: [...state.sourceImages].sort((left, right) => compareIds(left.id, right.id)),
+  }
+}
+
+const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
+const JPEG_SIGNATURE = Buffer.from([0xff, 0xd8])
+
+function detailPageEntryName(productId: string, format: 'png' | 'jpeg' = 'png'): string {
+  return 'detail-pages/' + safeComponent(productId) + '-detail-page.' + (format === 'jpeg' ? 'jpg' : 'png')
+}
+
+function jpegDimensions(bytes: Buffer): { width: number; height: number } | undefined {
+  if (bytes.length < 4 || !bytes.subarray(0, 2).equals(JPEG_SIGNATURE)) return undefined
+  let offset = 2
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset] !== 0xff) { offset += 1; continue }
+    let marker = bytes[offset + 1]!
+    while (marker === 0xff && offset + 2 < bytes.length) {
+      offset += 1
+      marker = bytes[offset + 1]!
+    }
+    if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      offset += 2
+      continue
+    }
+    if (offset + 4 > bytes.length) return undefined
+    const length = bytes.readUInt16BE(offset + 2)
+    if (length < 2) return undefined
+    const isSof = [0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker)
+    if (isSof) {
+      if (offset + 9 > bytes.length) return undefined
+      return { height: bytes.readUInt16BE(offset + 5), width: bytes.readUInt16BE(offset + 7) }
+    }
+    offset += 2 + length
+  }
+  return undefined
+}
+
+/** Returns frozen page evidence in delivery order; platform-less legacy states have none. */
+function requireFrozenDetailPages(state: AgentTaskState): AgentDetailPageEvidence[] | undefined {
+  const delivery = state.delivery
+  if (!delivery?.platform) {
+    if (delivery?.products.some((product) => product.imagePlan.items.some((item) => item.workflowId !== undefined))) {
+      throw new Error('Complete package requires an explicit delivery platform for workflow-selected products')
+    }
+    if (state.detailPages !== undefined) throw new Error('Complete package detail page evidence requires a bound delivery platform')
+    if (state.review?.pageReports !== undefined) throw new Error('Complete package detail page review reports require a bound delivery platform')
+    return undefined
+  }
+  if (!Array.isArray(state.detailPages) || state.detailPages.length === 0) {
+    throw new Error('Complete package requires frozen detail page evidence for every delivery product')
+  }
+  const parsed = state.detailPages.map((page) => agentDetailPageEvidenceSchema.parse(page))
+  const deliveryProductIds = delivery.products.map((product) => product.productId)
+  if (new Set(parsed.map((page) => page.productId)).size !== parsed.length
+    || parsed.length !== deliveryProductIds.length
+    || deliveryProductIds.some((productId) => !parsed.some((page) => page.productId === productId))) {
+    throw new Error('Complete package detail page evidence must cover every delivery product exactly once')
+  }
+  assertUniqueDetailPageFileNames(deliveryProductIds, 'Complete package detail page')
+  if (new Set(parsed.map((page) => page.outputPath)).size !== parsed.length) {
+    throw new Error('Complete package detail page output paths must be unique per product')
+  }
+  for (const page of parsed) assertAgentDetailPageEvidence(state, page, state.assets)
+  const pageReports = state.review?.pageReports
+  if (!Array.isArray(pageReports) || pageReports.length !== parsed.length
+    || new Set(pageReports.map((report) => report.productId)).size !== pageReports.length) {
+    throw new Error('Complete package requires one passed review report for every detail page')
+  }
+  for (const reportRaw of pageReports) {
+    const report = agentDetailPageReviewReportSchema.parse(reportRaw)
+    const page = parsed.find((item) => item.productId === report.productId)
+    if (!page) throw new Error('Complete package detail page report references an unknown product: ' + report.productId)
+    if (report.pageHash !== page.outputHash) throw new Error('Complete package detail page report does not bind the exact page hash: ' + report.productId)
+    if (report.status !== 'passed') throw new Error('Complete package requires passed detail page review reports: ' + report.productId)
+  }
+  return delivery.products.map((product) => parsed.find((page) => page.productId === product.productId)!)
+}
+
+function completeDetailPagesEntry(state: AgentTaskState, pages: readonly AgentDetailPageEvidence[]): StoredZipEntry {
+  const delivery = state.delivery!
+  return {
+    name: 'detail-pages.json',
+    data: frozenBytes({
+      contractVersion: 1,
+      taskId: state.taskId,
+      productionAttempt: state.productionAttempt,
+      deliveryHash: agentDeliveryHash(delivery),
+      platform: delivery.platform,
+      products: pages.map((page) => ({
+        productId: page.productId,
+        path: detailPageEntryName(page.productId, page.format),
+        taskId: page.taskId,
+        productionAttempt: page.productionAttempt,
+        sourceRevision: page.sourceRevision,
+        sourceStateHash: page.sourceStateHash,
+        deliveryHash: page.deliveryHash,
+        platform: page.platform,
+        region: page.region,
+        language: page.language,
+        styleId: page.styleId,
+        styleSource: page.styleSource,
+        format: page.format,
+        fileBytes: page.fileBytes,
+        width: page.width,
+        height: page.height,
+        outputHash: page.outputHash,
+        contentHash: page.contentHash,
+        layout: page.layout,
+        sections: page.sections,
+        createdAt: page.createdAt,
+      })),
+    }),
+  }
+}
+
+function assertDetailPageBytes(bytes: Buffer, page: AgentDetailPageEvidence, label: string): void {
+  if (page.format === 'jpeg') {
+    const dimensions = jpegDimensions(bytes)
+    if (!dimensions || dimensions.width !== page.width || dimensions.height !== page.height) {
+      throw new Error(label + ' detail page bytes do not match frozen dimensions: ' + page.productId)
+    }
+    return
+  }
+  if (bytes.length < 24 || !bytes.subarray(0, 8).equals(PNG_SIGNATURE)
+    || bytes.readUInt32BE(16) !== page.width || bytes.readUInt32BE(20) !== page.height) {
+    throw new Error(label + ' detail page bytes do not match frozen dimensions: ' + page.productId)
   }
 }
 
@@ -458,6 +607,7 @@ function completeSkuMatrixEntries(state: AgentTaskState): StoredZipEntry[] {
 
 function completeEvidenceEntries(state: AgentTaskState): Array<{ descriptor: Omit<AgentPackageArtifactDescriptor, 'size' | 'hash'>; entry: StoredZipEntry }> {
   const frozen = requireCompletePackageState(state)
+  const detailPages = requireFrozenDetailPages(state)
   const copy = frozenBytes({
     contractVersion: 1,
     products: frozen.delivery.products.map((product) => ({ productId: product.productId, copy: product.copy })),
@@ -475,6 +625,10 @@ function completeEvidenceEntries(state: AgentTaskState): Array<{ descriptor: Omi
     { descriptor: { kind: 'review', path: 'review.json' }, entry: { name: 'review.json', data: review } },
     { descriptor: { kind: 'sources', path: 'source-manifest.json' }, entry: { name: 'source-manifest.json', data: sources } },
     { descriptor: { kind: 'provider-usage', path: 'provider-usage.json' }, entry: { name: 'provider-usage.json', data: providerUsage } },
+    ...(detailPages === undefined ? [] : [{
+      descriptor: { kind: 'detail-pages' as const, path: 'detail-pages.json' },
+      entry: completeDetailPagesEntry(state, detailPages),
+    }]),
   ]
 }
 
@@ -486,7 +640,20 @@ function artifactDescriptor(
 }
 
 function completeEvidenceDescriptors(state: AgentTaskState): AgentPackageArtifactDescriptor[] {
-  return completeEvidenceEntries(state).map(({ descriptor, entry }) => artifactDescriptor(descriptor, entry))
+  const descriptors = completeEvidenceEntries(state).map(({ descriptor, entry }) => artifactDescriptor(descriptor, entry))
+  const pages = requireFrozenDetailPages(state)
+  for (const page of pages ?? []) {
+    const bytes = readFileSync(page.outputPath)
+    if (sha256(bytes) !== page.outputHash) {
+      throw new Error('Frozen detail page bytes do not match verified evidence: ' + page.productId)
+    }
+    assertDetailPageBytes(bytes, page, 'Complete package evidence')
+    descriptors.push(artifactDescriptor(
+      { kind: 'detail-pages', path: detailPageEntryName(page.productId, page.format) },
+      { name: detailPageEntryName(page.productId, page.format), data: bytes },
+    ))
+  }
+  return descriptors
 }
 
 function buildCompleteAgentPackageContents(
@@ -507,20 +674,46 @@ function buildCompleteAgentPackageContents(
   return {
     ...buildAgentPackageContents(state, createdAt, binding, contentsSchemaVersion),
     packageFormat: COMPLETE_PACKAGE_FORMAT,
+    ...(state.delivery?.platform ? { deliveryPlatform: state.delivery.platform.platform } : {}),
     entries,
     evidence,
     previews,
   }
 }
 
+function hasBoundDetailPlatform(state: AgentTaskState): boolean {
+  return Boolean(state.delivery?.platform)
+}
+
+/** Copies the frozen, reviewed page bytes; complete-v1 packaging never recomposes pages. */
+async function completeDetailPageEntries(state: AgentTaskState): Promise<StoredZipEntry[]> {
+  const pages = requireFrozenDetailPages(state)
+  if (pages === undefined) return []
+  const entries: StoredZipEntry[] = []
+  for (const page of pages) {
+    const bytes = await readFile(page.outputPath)
+    if (sha256(bytes) !== page.outputHash) {
+      throw new Error('Frozen detail page bytes do not match verified evidence: ' + page.productId)
+    }
+    assertDetailPageBytes(bytes, page, 'Complete package')
+    entries.push({ name: detailPageEntryName(page.productId, page.format), data: bytes })
+  }
+  return entries
+}
+
 function completeMemberNames(state: AgentTaskState): string[] {
   const frozen = requireCompletePackageState(state)
+  const pageFormatByProduct = new Map((state.detailPages ?? []).map((page) => [page.productId, page.format]))
+  const detailPageNames = hasBoundDetailPlatform(state)
+    ? state.delivery!.products.map((product) => detailPageEntryName(product.productId, pageFormatByProduct.get(product.productId) ?? 'png'))
+    : []
   return [
     ...state.assets.map((asset, index) => packageAssetEntryName(index, asset)),
     ...frozen.sourceImages.map((source, index) => packageSourceEntryName(index, source.id, source.path)),
     ...(state.delivery ? ['delivery.json'] : []),
     ...completeSkuMatrixEntries(state).map((entry) => entry.name),
     ...completeEvidenceEntries(state).map(({ entry }) => entry.name),
+    ...detailPageNames,
     COMPLETE_PREVIEW_NAME,
     COMPLETE_CONTENTS_NAME,
   ]
@@ -566,6 +759,7 @@ export async function buildCompleteAgentPackageEntries(
   entries.push({ name: 'delivery.json', data: frozenBytes(frozen.delivery) })
   entries.push(...completeSkuMatrixEntries(state))
   entries.push(...completeEvidenceEntries(state).map(({ entry }) => entry))
+  entries.push(...await completeDetailPageEntries(state))
   const contactSheet = await buildAgentPackageContactSheet(previewAssets)
   entries.push({ name: COMPLETE_PREVIEW_NAME, data: contactSheet })
   const members = entries.filter((entry) => entry.name !== COMPLETE_CONTENTS_NAME)
@@ -583,6 +777,35 @@ function requireExactEntryNames(actual: readonly StoredZipEntry[], expected: rea
   if (actual.length !== expected.length || new Set(actual.map((entry) => entry.name)).size !== actual.length
     || expected.some((name) => !actual.some((entry) => entry.name === name))) {
     throw new Error(label + ' entries do not match the complete-v1 package member set')
+  }
+}
+
+function assertDetailPagePackageEntries(state: AgentTaskState, entries: readonly StoredZipEntry[], label: string): void {
+  const delivery = state.delivery
+  if (!delivery?.platform) {
+    if (entries.some((entry) => entry.name === 'detail-pages.json' || entry.name.startsWith('detail-pages/'))) {
+      throw new Error(label + ' detail page entries require a bound delivery platform')
+    }
+    return
+  }
+  const pages = requireFrozenDetailPages(state)!
+  const expectedNames = ['detail-pages.json', ...pages.map((page) => detailPageEntryName(page.productId, page.format))]
+  const actual = entries.filter((entry) => entry.name === 'detail-pages.json' || entry.name.startsWith('detail-pages/'))
+  if (actual.length !== expectedNames.length || expectedNames.some((name) => !actual.some((entry) => entry.name === name))) {
+    throw new Error(label + ' detail page member set does not match frozen evidence')
+  }
+  const expectedJson = completeDetailPagesEntry(state, pages)
+  const jsonEntry = entries.find((entry) => entry.name === 'detail-pages.json')
+  if (!jsonEntry || !jsonEntry.data.equals(expectedJson.data)) {
+    throw new Error(label + ' detail-pages.json does not match frozen state evidence')
+  }
+  for (const page of pages) {
+    const entry = entries.find((candidate) => candidate.name === detailPageEntryName(page.productId, page.format))
+    if (!entry) throw new Error(label + ' detail page is missing: ' + page.productId)
+    if (sha256(entry.data) !== page.outputHash) {
+      throw new Error(label + ' detail page bytes do not match frozen evidence: ' + page.productId)
+    }
+    assertDetailPageBytes(entry.data, page, label)
   }
 }
 
@@ -619,6 +842,7 @@ export function verifyCompleteAgentPackageEntries(
     const entry = entries.find((candidate) => candidate.name === packageSourceEntryName(index, source.id, source.path))
     if (!entry || sha256(entry.data) !== source.hash) throw new Error(label + ' source image bytes do not match the uploaded source: ' + source.id)
   }
+  assertDetailPagePackageEntries(state, entries, label)
   const preview = entries.find((entry) => entry.name === COMPLETE_PREVIEW_NAME)
   if (!preview) throw new Error(label + ' contact sheet is missing')
   try {
@@ -860,7 +1084,7 @@ function assertArtifactDescriptor(value: AgentPackageArtifactDescriptor): void {
     throw new Error('Agent package artifact descriptor has unexpected fields')
   }
   assertSafeEntryName(value.path)
-  if (!['contact-sheet', 'html', 'copy', 'review', 'sources', 'provider-usage'].includes(value.kind)) {
+  if (!['contact-sheet', 'html', 'copy', 'review', 'sources', 'provider-usage', 'detail-pages'].includes(value.kind)) {
     throw new Error('Agent package artifact descriptor kind is invalid')
   }
 }
@@ -895,7 +1119,7 @@ function assertArtifactsShape(artifacts: AgentPackageArtifacts): void {
 }
 
 export function buildAgentPackageArtifactsFromSnapshot(
-  _state: AgentTaskState,
+  state: AgentTaskState,
   snapshot: AgentPackageDirectorySnapshot,
 ): AgentPackageArtifacts {
   const kindForPath = (path: string): AgentPackageArtifactDescriptor['kind'] | undefined => {
@@ -904,6 +1128,7 @@ export function buildAgentPackageArtifactsFromSnapshot(
     if (path === 'review.json') return 'review'
     if (path === 'source-manifest.json') return 'sources'
     if (path === 'provider-usage.json') return 'provider-usage'
+    if (path === 'detail-pages.json' || path.startsWith('detail-pages/')) return 'detail-pages'
     return undefined
   }
   const previews: AgentPackageArtifactDescriptor[] = []
@@ -919,6 +1144,7 @@ export function buildAgentPackageArtifactsFromSnapshot(
     throw new Error('Complete packages require exactly one contact-sheet preview')
   }
   const requiredEvidence = new Set<AgentPackageArtifactDescriptor['kind']>(['copy', 'review', 'sources', 'provider-usage'])
+  if (hasBoundDetailPlatform(state)) requiredEvidence.add('detail-pages')
   for (const item of evidence) requiredEvidence.delete(item.kind)
   if (requiredEvidence.size > 0) throw new Error('Complete package evidence is incomplete')
   return Object.freeze({

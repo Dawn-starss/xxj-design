@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto'
 import { assetSpecSchema, categoryProfileSchema, productFactsSchema } from '../core/schemas.ts'
 import type { StructuredPrompt } from '../core/types.ts'
 import { isConfirmedFact } from '../core/facts.ts'
-import { aiStructuredPromptPatchSchema, promptBuildInputSchema } from './schemas.ts'
+import { aiStructuredPromptPatchSchema, promptBuildInputSchema, qwenAiStructuredPromptPatchSchema } from './schemas.ts'
+import { assertQwenNaturalPrompt, isQwenImageDirectWorkflow } from '../providers/modelProfiles.ts'
 import { buildLocalPrompt, unique } from './local.ts'
 import { classifyPromptLocks } from './locks.ts'
 import { validatePromptFacts, validatePromptField } from './validation.ts'
@@ -110,6 +111,7 @@ export async function buildPrompt(
   const now = options.now ?? (() => new Date())
   const warnings: string[] = []
   const local = buildLocalPrompt(input)
+  const qwenDirect = isQwenImageDirectWorkflow(input.assetSpec.workflowId) || isQwenImageDirectWorkflow(input.workflowVersion)
   warnings.push(...local.warnings)
   let prompt: StructuredPrompt = local.prompt
   let mode: 'local-rules' | 'ai' = 'local-rules'
@@ -118,6 +120,9 @@ export async function buildPrompt(
   let rejectedFields: Array<{ field: string; reason: string }> = []
   const adapter = options.adapter
   if (!adapter) {
+    if (qwenDirect) {
+      throw new Error('Qwen direct workflow requires an AI prompt adapter; local prompt fallback is not allowed')
+    }
     fallbackReason = 'AI 适配器未配置'
     prompt = { ...prompt, uncertaintyFlags: unique([...prompt.uncertaintyFlags, ADAPTER_FALLBACK_FLAG]) }
   } else {
@@ -126,6 +131,30 @@ export async function buildPrompt(
       throwIfAborted(options.signal)
       const response = await adapter.build(adapterSafeInput(input), { now, signal: options.signal })
       throwIfAborted(options.signal)
+      if (qwenDirect) {
+        const parsedPatch = qwenAiStructuredPromptPatchSchema.safeParse(response)
+        if (!parsedPatch.success) throw validationError(parsedPatch.error.issues.map((issue) => issue.path.join('.') + ': ' + issue.message))
+        const patch = parsedPatch.data as AIStructuredPromptPatch
+        assertQwenNaturalPrompt(patch.positivePrompt, 'Qwen positive prompt')
+        assertQwenNaturalPrompt(patch.negativePrompt, 'Qwen negative prompt')
+        // Qwen consumes the authored sentences verbatim: never merge local negatives,
+        // rewrite punctuation or substitute local prompt text.
+        const candidate: StructuredPrompt = {
+          ...local.prompt,
+          positivePrompt: patch.positivePrompt,
+          negativePrompt: patch.negativePrompt,
+          sceneBrief: patch.sceneBrief,
+          lightingBrief: patch.lightingBrief,
+          compositionBrief: patch.compositionBrief,
+          colorBrief: patch.colorBrief,
+          controlHints: unique([...local.prompt.controlHints, ...patch.controlHints]),
+          reasoningSummary: patch.reasoningSummary,
+        }
+        const candidateValidation = validatePromptFacts(input, candidate, now())
+        if (!candidateValidation.valid) throw validationError(candidateValidation.issues.map((issue) => issue.message))
+        prompt = candidate
+        mode = 'ai'
+      } else {
       const parsedPatch = aiStructuredPromptPatchSchema.safeParse(response)
       if (!parsedPatch.success) throw validationError(parsedPatch.error.issues.map((issue) => issue.path.join('.') + ': ' + issue.message))
       const patch = parsedPatch.data as AIStructuredPromptPatch
@@ -160,8 +189,10 @@ export async function buildPrompt(
         prompt = { ...prompt, uncertaintyFlags: unique([...prompt.uncertaintyFlags, AI_PARTIAL_FALLBACK_FLAG]) }
         warnings.push(fallbackReason + '；' + rejectedFields.map((item) => item.field + '：' + item.reason).join(' | '))
       }
+      }
     } catch (error) {
       if (options.signal?.aborted || isNonFallbackControlError(error)) throw error
+      if (qwenDirect) throw error instanceof Error ? error : new Error(String(error))
       const detail = error instanceof Error ? error.message : String(error)
       fallbackReason = rejectedFields.length > 0
         ? 'AI 输出字段未通过校验，已回退本地规则：' + detail
@@ -170,6 +201,9 @@ export async function buildPrompt(
       warnings.push(fallbackReason)
       if (rejectedFields.length === 0) rejectedFields = [{ field: 'patch', reason: detail }]
     }
+  }
+  if (qwenDirect && mode !== 'ai') {
+    throw new Error('Qwen direct workflow requires accepted AI-authored Chinese prompts; local fallback is not allowed')
   }
   const validation = validatePromptFacts(input, prompt, now())
   const createdAt = now().toISOString()

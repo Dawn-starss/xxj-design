@@ -1,5 +1,6 @@
 export * from './core/types.ts'
 export * from './core/schemas.ts'
+export * from './core/processingRoute.ts'
 export * from './core/ids.ts'
 export * from './core/hash.ts'
 export * from './core/result.ts'

@@ -443,9 +443,175 @@ test('direction sampling rejects forged request and input hash provenance', asyn
 
 test('multi-source groups fail closed instead of silently selecting the primary image', async () => {
   const state = await samplingState([image('multi-a'), image('multi-b', alternateSourcePng)])
+  {
+    const { provider, calls } = fakeProvider()
+    await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+      outputDirectory: join(fixtureDir, 'multi-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer,
+    }), /explicit sourceImageId|multi-source/i)
+    assert.equal(calls.length, 0, 'missing selection must not generate')
+  }
+  {
+    const { provider, calls } = fakeProvider()
+    await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+      outputDirectory: join(fixtureDir, 'multi-foreign-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer,
+      sourceImageId: 'foreign-source',
+    }), /sourceImageId does not belong to the product group/)
+    assert.equal(calls.length, 0, 'foreign selection must not generate')
+  }
+})
+
+test('multi-source sampling binds generation and evidence to the explicitly selected member', async (t) => {
+  const sources = [image('selectable-a'), image('selectable-b', alternateSourcePng)]
+  const state = await samplingState(sources)
+  const selected = state.sourceImages.find((item) => item.id === 'selectable-b')!
+  const unselected = state.sourceImages.find((item) => item.id === 'selectable-a')!
+  const snapshots: string[] = []
+  const reviewInputs: AgentDirectionSampleReviewInput[] = []
+  const { provider, calls } = fakeProvider({
+    onGenerate: (request) => {
+      assert.equal(request.sourceImages.length, 1)
+      snapshots.push(sha256(readFileSync(request.sourceImages[0]!)))
+    },
+  })
+  const capturingReviewer = async (input: AgentDirectionSampleReviewInput) => {
+    reviewInputs.push(input)
+    return reviewer(input)
+  }
+  const outputDirectory = join(fixtureDir, 'selected-source-output')
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory, providerOutputRoot: fixtureDir, workflowPath, reviewer: capturingReviewer,
+    sourceImageId: 'selectable-b', now: () => now,
+  })
+  assert.equal(calls.length, 3)
+  assert.ok(calls.every((call) => call.assetSpec.sourceImageId === 'selectable-b'))
+  assert.deepEqual(snapshots, [selected.hash, selected.hash, selected.hash])
+  assert.equal(reviewInputs.length, 3)
+  assert.ok(reviewInputs.every((input) => input.sourceImage.id === 'selectable-b' && input.sourceImage.hash === selected.hash))
+  assert.deepEqual(produced.evidence.sourceImageIds, ['selectable-a', 'selectable-b'])
+  assert.deepEqual(produced.evidence.sourceImageHashes, {
+    'selectable-a': unselected.hash,
+    'selectable-b': selected.hash,
+  })
+  assert.equal(produced.evidence.sourceImageId, 'selectable-b')
+  assert.ok(produced.reviews.every((review) => review.scorer?.sourceImageHash === selected.hash))
+  const verified = await verifyAgentDirectionSampleEvidence(produced.evidence, {
+    taskId: state.taskId, productId: 'product-1',
+    sourceImages: sources.map((source) => ({ id: source.id, hash: source.hash })),
+    analysis: state.productAnalyses[0]!, categoryProfile: state.categoryProfile!, candidates: produced.candidates, reviews: produced.reviews,
+  })
+  assert.equal(verified.sourceImageId, 'selectable-b')
+  t.after(() => rmSync(outputDirectory, { recursive: true, force: true }))
+})
+
+test('multi-source selection fails closed on stale input and tampered evidence', async (t) => {
+  const sources = [image('fail-a'), image('fail-b', alternateSourcePng)]
+  const state = await samplingState(sources)
+  const selected = state.sourceImages.find((item) => item.id === 'fail-b')!
+
+  const corruptedState = await samplingState([image('corrupt-a'), image('corrupt-b', alternateSourcePng)])
+  const corruptedSelected = corruptedState.sourceImages.find((item) => item.id === 'corrupt-b')!
+  writeFileSync(corruptedSelected.path, 'corrupted-before-sampling')
+  const corrupted = fakeProvider()
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(corruptedState, 'product-1', corrupted.provider, {
+    outputDirectory: join(fixtureDir, 'corrupt-before-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer,
+    sourceImageId: 'corrupt-b',
+  }), /source or output hash|source image hash/i)
+  assert.equal(corrupted.calls.length, 0, 'hash mismatch must fail before generation')
+
+  {
+    const { provider, calls } = fakeProvider({ onGenerate: () => writeFileSync(selected.path, 'changed-during-sampling') })
+    await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+      outputDirectory: join(fixtureDir, 'stale-selected-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer,
+      sourceImageId: 'fail-b',
+    }), /source or output hash|source image hash/i)
+    assert.equal(calls.length, 1)
+  }
+  {
+    const staleSources = [image('stale-unselected-a'), image('stale-unselected-b', alternateSourcePng)]
+    const staleState = await samplingState(staleSources)
+    const staleUnselected = staleState.sourceImages.find((item) => item.id === 'stale-unselected-a')!
+    const { provider, calls } = fakeProvider({ onGenerate: () => writeFileSync(staleUnselected.path, 'changed-unselected-during-sampling') })
+    await assert.rejects(produceVerifiedAgentDirectionSampleSet(staleState, 'product-1', provider, {
+      outputDirectory: join(fixtureDir, 'stale-unselected-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer,
+      sourceImageId: 'stale-unselected-b',
+    }), /source or output hash|source image hash/i)
+    assert.equal(calls.length, 3, 'a stale verified group member must block evidence commitment')
+  }
+
+  const freshSources = [image('tamper-a'), image('tamper-b', alternateSourcePng)]
+  const freshState = await samplingState(freshSources)
+  const { provider } = fakeProvider()
+  const outputDirectory = join(fixtureDir, 'tamper-multi-output')
+  const produced = await produceVerifiedAgentDirectionSampleSet(freshState, 'product-1', provider, {
+    outputDirectory, providerOutputRoot: fixtureDir, workflowPath, reviewer, sourceImageId: 'tamper-b', now: () => now,
+  })
+  const verifyOptions = {
+    taskId: freshState.taskId, productId: 'product-1',
+    sourceImages: freshSources.map((source) => ({ id: source.id, hash: source.hash })),
+    analysis: freshState.productAnalyses[0]!, categoryProfile: freshState.categoryProfile!,
+    candidates: produced.candidates, reviews: produced.reviews,
+  }
+  const foreign = structuredClone(produced.evidence) as typeof produced.evidence
+  ;(foreign as { sourceImageId?: string }).sourceImageId = 'foreign-source'
+  await assert.rejects(verifyAgentDirectionSampleEvidence(foreign, verifyOptions), /selected source image must belong/i)
+  const switched = structuredClone(produced.evidence) as typeof produced.evidence
+  ;(switched as { sourceImageId?: string }).sourceImageId = 'tamper-a'
+  await assert.rejects(verifyAgentDirectionSampleEvidence(switched, verifyOptions), /selected source image does not match the review scorer source/i)
+  const { sourceImageId: _removed, ...missingSelection } = structuredClone(produced.evidence) as typeof produced.evidence
+  await assert.rejects(verifyAgentDirectionSampleEvidence(missingSelection, verifyOptions), /requires a selected source image for multi-source groups/i)
+  const hashTampered = structuredClone(produced.evidence) as { sourceImageHashes: Record<string, string> }
+  hashTampered.sourceImageHashes['tamper-b'] = '0'.repeat(64)
+  await assert.rejects(verifyAgentDirectionSampleEvidence(hashTampered, verifyOptions), /source hash does not match: tamper-b/i)
+  t.after(() => rmSync(outputDirectory, { recursive: true, force: true }))
+})
+
+test('single-source groups keep the legacy default and reject a foreign selection', async (t) => {
+  const source = image('legacy-default-source')
+  const state = await samplingState([source])
   const { provider, calls } = fakeProvider()
-  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, { outputDirectory: join(fixtureDir, 'multi-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer }), /exactly one source image/)
-  assert.equal(calls.length, 0)
+  const outputDirectory = join(fixtureDir, 'legacy-default-output')
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory, providerOutputRoot: fixtureDir, workflowPath, reviewer, now: () => now,
+  })
+  assert.equal(calls.length, 3)
+  assert.ok(calls.every((call) => call.assetSpec.sourceImageId === source.id))
+  assert.equal(produced.evidence.sourceImageId, source.id)
+  const foreign = fakeProvider()
+  await assert.rejects(produceVerifiedAgentDirectionSampleSet(state, 'product-1', foreign.provider, {
+    outputDirectory: join(fixtureDir, 'legacy-foreign-output'), providerOutputRoot: fixtureDir, workflowPath, reviewer,
+    sourceImageId: 'foreign-source',
+  }), /sourceImageId does not belong to the product group/)
+  assert.equal(foreign.calls.length, 0)
+  t.after(() => rmSync(outputDirectory, { recursive: true, force: true }))
+})
+
+test('single-source legacy evidence without sourceImageId still verifies and restores', async (t) => {
+  const source = image('legacy-evidence-source')
+  const state = await samplingState([source])
+  const { provider } = fakeProvider()
+  const outputDirectory = join(fixtureDir, 'legacy-evidence-output')
+  const produced = await produceVerifiedAgentDirectionSampleSet(state, 'product-1', provider, {
+    outputDirectory, providerOutputRoot: fixtureDir, workflowPath, reviewer, now: () => now,
+  })
+  assert.equal(produced.evidence.sourceImageId, source.id)
+  const { sourceImageId: _omitted, ...legacyInput } = structuredClone(produced.evidence) as typeof produced.evidence
+  const legacyVerified = await verifyAgentDirectionSampleEvidence(legacyInput, {
+    taskId: state.taskId, productId: 'product-1',
+    sourceImages: [{ id: source.id, hash: source.hash }],
+    analysis: state.productAnalyses[0]!, categoryProfile: state.categoryProfile!, candidates: produced.candidates, reviews: produced.reviews,
+  })
+  assert.equal(Object.hasOwn(legacyVerified, 'sourceImageId'), false, 'legacy evidence must restore without being rewritten')
+  const committed = transitionAgentTask(state, {
+    type: 'direction-samples-reviewed', productId: 'product-1', candidates: produced.candidates, reviews: produced.reviews, evidence: legacyVerified,
+  }, now, { storageKey })
+  assert.equal(committed.phase, 'direction-selection')
+  const restored = await restoreAgentTaskState(JSON.parse(JSON.stringify(committed)), { storageKey, minimumRevision: committed.revision })
+  assert.equal(restored.phase, 'direction-selection')
+  const restoredEvidence = restored.directionSampleEvidence['product-1']!
+  assert.equal(Object.hasOwn(restoredEvidence, 'sourceImageId'), false)
+  assert.deepEqual(restoredEvidence.sourceImageIds, [source.id])
+  assert.equal(restoredEvidence.sourceImageHashes[source.id], source.hash)
+  t.after(() => rmSync(outputDirectory, { recursive: true, force: true }))
 })
 
 test('provider cloud usage, non-loopback provenance and tampered evidence are rejected', async (t) => {

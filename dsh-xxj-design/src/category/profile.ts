@@ -150,18 +150,69 @@ export const GENERAL_ACCESSORY_PROFILE = categoryProfileSchema.parse({
   version: '2026-12-01-qianniu-readonly-v2',
 }) satisfies CategoryProfile
 
+export const GENERIC_CATEGORY_PROFILE = categoryProfileSchema.parse({
+  categoryId: 'general/unclassified',
+  attributeDictionary: ['品类', '品牌', '型号', '材质', '成分', '颜色', '尺寸', '长', '宽', '高', '直径', '容量', '重量', '功率', '适用范围', '兼容性', '使用方法', '包装清单', '产地'],
+  materialTerms: [
+    '金属', '合金', '银', '黄金', '纯金', '钢', '不锈钢', '铜', '铁', '铝', '钛',
+    '皮革', '真皮', '牛皮', 'PU', '帆布', '织物', '尼龙', '丝绸', '羊毛', '棉',
+    '塑料', '硅胶', '树脂', '陶瓷', '玻璃', '水晶', '实木', '纸', '天然', '有机',
+    'metal', 'alloy', 'silver', 'gold', 'stainless steel', 'leather', 'cotton', 'silk', 'nylon', 'plastic', 'silicone', 'ceramic', 'glass', 'wood', 'organic',
+  ],
+  craftTerms: [
+    '手工', '缝制', '编织', '刺绣', '抛光', '电镀', '压纹', '注塑', '精制', '无添加', '低敏',
+    'handmade', 'handcrafted', 'stitched', 'woven', 'polished', 'plated', 'organic', 'hypoallergenic',
+  ],
+  sceneTerms: ['日常使用', '产品展示', '使用场景', '收纳与维护', '尺寸对照'],
+  audienceTerms: [],
+  priceBands: [{ min: 0, max: 100000, currency: 'CNY' }],
+  mainImageRoles: ['main-square', 'main-portrait', 'white-background', 'selling-point'],
+  detailNarratives: [
+    ['商品整体与已确认用途'],
+    ['结构、材质或成分细节（仅使用已确认信息）'],
+    ['规格、兼容、使用或包装信息（仅展示已确认内容）'],
+  ],
+  platformConstraints: [
+    '使用明确的平台规格与发布限制，不从其他平台推断尺寸、张数或文件限制。',
+    ...sharedConstraints,
+  ],
+  prohibitedClaims: ['认证', '治疗', '疗效', '杀菌', '销量第一', '绝对安全', '永久有效', '百分百有效', '未经证实的性能承诺'],
+  publishSchema: {
+    version: '2026-12-01-generic-product-v1',
+    importantAttributes: [
+      { key: 'brand', label: '品牌', scope: 'product', required: false, important: true },
+      { key: 'material', label: '材质/成分', scope: 'product', required: false, important: true },
+      { key: 'model', label: '型号', scope: 'product', required: false, important: true },
+      { key: 'size', label: '尺寸', scope: 'product', required: false, important: true },
+      { key: 'capacity', label: '容量', scope: 'product', required: false, important: true },
+      { key: 'compatibility', label: '适用/兼容范围', scope: 'product', required: false, important: true },
+    ],
+    deprecatedAttributes: [],
+    requiredProductFields: ['title'],
+    requiredAssetRoles: ['main-square', 'detail-story'],
+    requiredLogisticsFields: ['dispatchTime', 'dispatchLocation', 'deliveryMethod'],
+    skuClassification: {
+      required: false,
+      categories: [{ id: 'standard', label: '标准规格', requiredAttributes: [] }],
+    },
+  },
+  version: '2026-12-01-generic-product-v1',
+}) satisfies CategoryProfile
+
 const profiles = [NECKLACE_CATEGORY_PROFILE, BAG_CATEGORY_PROFILE, GENERAL_ACCESSORY_PROFILE]
 
 export function getCategoryProfile(categoryId?: string): CategoryProfile {
-  if (!categoryId) return GENERAL_ACCESSORY_PROFILE
+  if (!categoryId || categoryId.trim().length === 0) return GENERIC_CATEGORY_PROFILE
   const exact = profiles.find((profile) => profile.categoryId === categoryId)
   if (exact) return exact
   const normalized = categoryId.trim().toLowerCase()
-  if (normalized === 'necklace' || categoryId.includes('项链') || categoryId.includes('首饰')) return NECKLACE_CATEGORY_PROFILE
-  if (normalized === 'bag' || categoryId.includes('包') || categoryId.includes('箱包')) return BAG_CATEGORY_PROFILE
-  return GENERAL_ACCESSORY_PROFILE
+  const categorySegments = categoryId.split(/[\\/／>＞|｜]+/).map((segment) => segment.trim()).filter(Boolean)
+  if (normalized === 'necklace' || categorySegments.includes('项链') || categorySegments.includes('首饰')) return NECKLACE_CATEGORY_PROFILE
+  if (normalized === 'bag' || categorySegments.some((segment) => ['箱包', '女士包袋', '男士包袋', '通勤包', '双肩包', '背包'].includes(segment))) return BAG_CATEGORY_PROFILE
+  if (normalized === 'accessory' || normalized === 'general/accessory') return GENERAL_ACCESSORY_PROFILE
+  return categoryProfileSchema.parse({ ...GENERIC_CATEGORY_PROFILE, categoryId: categoryId.trim() })
 }
 
 export function listCategoryProfiles(): CategoryProfile[] {
-  return profiles
+  return [...profiles, GENERIC_CATEGORY_PROFILE]
 }

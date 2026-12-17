@@ -42,6 +42,48 @@ test("binds runtime image, prompts, seed and denoise without mutating definition
   assert.equal(JSON.stringify(workflow), before);
 });
 
+test("loads and binds the versioned Qwen-Image-2.1 direct workflow", async () => {
+  const workflow = await loadComfyWorkflow(fileURLToPath(new URL("../workflows/comfyui/qwen-image-2.1-direct-v1.json", import.meta.url)));
+  assert.equal(workflow.meta.family, "qwen-image-2.1");
+  assert.equal(workflow.meta.bindings.positiveInput, "prompt");
+  assert.equal(workflow.meta.bindings.negativeInput, "negative_prompt");
+  assert.equal(workflow.meta.outputNodeId, "10");
+  assert.equal(Object.values(workflow.prompt).some((node) => node.class_type === "RemoveBackground"), false);
+  const before = JSON.stringify(workflow);
+  const prompt = buildComfyPrompt(workflow, {
+    image: "verified-source.png",
+    positive: "以原图为唯一商品参考，保持商品细节不变，在柔和自然光下构图。",
+    negative: "不要改变商品，不要添加文字、水印或额外商品。",
+    seed: 42,
+  }) as ComfyWorkflowDefinition["prompt"];
+  assert.equal(prompt["4"]?.inputs.image, "verified-source.png");
+  assert.equal(prompt["24"]?.inputs.prompt, "以原图为唯一商品参考，保持商品细节不变，在柔和自然光下构图。");
+  assert.equal(prompt["24"]?.inputs.negative_prompt, "不要改变商品，不要添加文字、水印或额外商品。");
+  assert.equal(prompt["8"]?.inputs.seed, 42);
+  assert.equal(JSON.stringify(workflow), before);
+});
+
+ test("Qwen direct workflow rejects broken source/output bindings", async () => {
+  const workflow = await loadComfyWorkflow(fileURLToPath(new URL("../workflows/comfyui/qwen-image-2.1-direct-v1.json", import.meta.url)));
+  const broken = structuredClone(workflow);
+  broken.prompt["24"]!.inputs["images.image_1"] = ["31:16", 0];
+  assert.throws(() => buildComfyPrompt(broken, { image: "source.png", positive: "中文提示词" }), /Qwen text encoder/);
+});
+
+test("Qwen direct workflow preserves spaced punctuation verbatim and rejects invalid prompts", async () => {
+  const workflow = await loadComfyWorkflow(fileURLToPath(new URL("../workflows/comfyui/qwen-image-2.1-direct-v1.json", import.meta.url)));
+  const positive = "  以原图为唯一参考，保留商品  细节不变，在 柔和 自然光 下构图。 ";
+  const negative = "  不要改变商品；不要添加文字、水印  或额外商品！ ";
+  const prompt = buildComfyPrompt(workflow, { image: "source.png", positive, negative }) as ComfyWorkflowDefinition["prompt"];
+  assert.equal(prompt["24"]?.inputs.prompt, positive);
+  assert.equal(prompt["24"]?.inputs.negative_prompt, negative);
+  assert.throws(() => buildComfyPrompt(workflow, { image: "source.png", positive: "clean studio, soft light", negative: "no text, watermark" }), /Qwen positive prompt.*Chinese natural language/);
+  assert.throws(() => buildComfyPrompt(workflow, { image: "source.png", positive: "", negative: "不要改变商品。" }), /positive prompt is required/);
+  assert.throws(() => buildComfyPrompt(workflow, { image: "source.png", positive: "保持商品不变。", negative: "" }), /Qwen negative prompt.*non-empty/);
+  assert.throws(() => buildComfyPrompt(workflow, { image: "source.png", positive: "保持商品不变。", negative: "文字，水印，模糊" }), /Qwen negative prompt.*keyword list/);
+  assert.throws(() => buildComfyPrompt(workflow, { image: "source.png", positive: "保持商品不变。" }), /Qwen negative prompt is required/);
+});
+
 test("builds deterministic prompts", async () => {
   const workflow = await load();
   const input = {image:"input.png",positive:"scene",seed:7,width:800,height:600};
@@ -68,4 +110,17 @@ test("rejects invalid dimensions and excessive denoise", async () => {
   const workflow = await load();
   assert.throws(() => buildComfyPrompt(workflow, {image:"x",positive:"y",denoise:0.36}), /denoise/);
   assert.throws(() => buildComfyPrompt(workflow, {image:"",positive:"y"}), /image/);
+});
+
+test("Qwen direct workflow rejects RMBG and alpha cutout node classes", async () => {
+  const workflow = await loadComfyWorkflow(fileURLToPath(new URL("../workflows/comfyui/qwen-image-2.1-direct-v1.json", import.meta.url)));
+  for (const classType of ["RMBG", "RemoveBackground", "JoinImageWithAlpha", "ImageRemoveBackground"]) {
+    const mutated = structuredClone(workflow);
+    mutated.prompt["99"] = { class_type: classType, inputs: {} };
+    assert.throws(
+      () => buildComfyPrompt(mutated, { image: "source.png", positive: "以原图为唯一参考，保留商品细节。", negative: "不要改变商品，不要添加水印。" }),
+      /RMBG|background-removal|cutout/,
+      classType,
+    );
+  }
 });

@@ -90,6 +90,70 @@ test('the asset matrix plans delivery slots when counts and platform are supplie
   }
 })
 
+test('required asset roles are counted against platform caps after matrix expansion', () => {
+  const base = resolvePlatformProfile({ platform: 'taobao' })
+  assert.throws(() => buildAgentDeliveryContract(deliveryInput({
+    assetMatrix: { whiteBackground: 1, sellingPoint: 1, scene: 0, other: 0, generateListingCopy: true },
+    platform: { ...base, mainImageMax: 2 },
+  })), /after required roles were added/)
+  assert.throws(() => buildAgentDeliveryContract(deliveryInput({
+    assetMatrix: { whiteBackground: 0, sellingPoint: 0, scene: 0, other: 1, generateListingCopy: true },
+    platform: { ...base, detailImageMax: 1 },
+  })), /Planned detail image count 2 exceeds the platform maximum 1 after required roles were added/)
+})
+
+test('role-plan fallback honours platform sizes and caps when no asset matrix is supplied', () => {
+  const amazon = resolvePlatformProfile({ platform: 'amazon', region: 'US' })
+  const delivery = buildAgentDeliveryContract(deliveryInput({ platform: amazon }))
+  const items = delivery.products[0]!.imagePlan.items
+  const white = items.find((item) => item.role === 'white-background')
+  assert.equal(white?.width, amazon.whiteBackgroundSize)
+  assert.equal(white?.height, amazon.whiteBackgroundSize)
+  const main = items.find((item) => item.role === 'main-square')
+  assert.equal(main?.width, 1600)
+  assert.equal(main?.height, 1600)
+  assert.ok(items.filter((item) => item.kind === 'detail').every((item) => item.width >= amazon.detailMinWidth))
+
+  const base = resolvePlatformProfile({ platform: 'taobao' })
+  assert.throws(() => buildAgentDeliveryContract(deliveryInput({
+    platform: { ...base, mainImageMax: 2 },
+  })), /Planned main image count 3 exceeds the platform maximum 2 after required roles were added/)
+  assert.throws(() => buildAgentDeliveryContract(deliveryInput({
+    platform: { ...base, detailImageMax: 1 },
+    productAnalyses: [{
+      ...facts,
+      facts: [
+        ...facts.facts,
+        { key: 'size', value: '约 6 cm', source: 'user', confidence: 'high', evidenceRefs: ['answer:q2'], requiresUserConfirmation: false },
+        { key: 'craft', value: '手工', source: 'user', confidence: 'high', evidenceRefs: ['answer:q3'], requiresUserConfirmation: false },
+        { key: 'included', value: '收纳袋', source: 'user', confidence: 'high', evidenceRefs: ['answer:q4'], requiresUserConfirmation: false },
+        { key: 'weight', value: '20 g', source: 'user', confidence: 'high', evidenceRefs: ['answer:q5'], requiresUserConfirmation: false },
+      ],
+    }],
+  })), /Planned detail image count 2 exceeds the platform maximum 1 after required roles were added/)
+})
+
+test('a required white-background role added by the matrix stays a main white-background asset', () => {
+  const platform = resolvePlatformProfile({ platform: 'taobao' })
+  const profileWithRequiredWhite = {
+    ...profile,
+    publishSchema: { ...profile.publishSchema, requiredAssetRoles: [...profile.publishSchema.requiredAssetRoles, 'white-background'] },
+  }
+  const delivery = buildAgentDeliveryContract(deliveryInput({
+    categoryProfile: profileWithRequiredWhite,
+    assetMatrix: { whiteBackground: 0, sellingPoint: 0, scene: 0, other: 1, generateListingCopy: false },
+    platform,
+  }))
+  const items = delivery.products[0]!.imagePlan.items
+  const white = items.find((item) => item.role === 'white-background')
+  assert.ok(white, 'required white-background role must be planned')
+  assert.equal(white.kind, 'main')
+  assert.equal(white.width, 800)
+  assert.equal(white.height, 800)
+  assert.equal(white.processingRoute, 'white-background-composite')
+  assert.equal(white.workflowId, undefined)
+})
+
 test('the asset matrix refuses to plan without an explicit platform', () => {
   assert.throws(
     () => buildAgentDeliveryContract(deliveryInput({
@@ -144,6 +208,12 @@ test('an AI module outline controls slot order, modules and layouts in the matri
     assetMatrix: { whiteBackground: 1, sellingPoint: 0, scene: 1, other: 2, generateListingCopy: true },
     platform,
     modulePlans: { 'product-1': outline },
+    productAnalyses: [{
+      ...facts,
+      facts: [...facts.facts, {
+        key: 'size', value: '约 8 cm', source: 'user', confidence: 'high', evidenceRefs: ['answer:q2'], requiresUserConfirmation: false,
+      }],
+    }],
   }))
   const items = delivery.products[0]!.imagePlan.items
   // The AI may only pick the module; a white-background slot stays a white-background

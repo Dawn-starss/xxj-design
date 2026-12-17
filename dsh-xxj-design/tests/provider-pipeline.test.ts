@@ -52,9 +52,9 @@ test('default pipeline stays on Sharp and writes manifest v5', async () => {
   })
 })
 
-test('ComfyUI health failure falls back to Sharp with zero cloud calls', async () => {
+test('ComfyUI explicit route fails closed instead of silently falling back to Sharp', async () => {
   await withFixture(async (directory, imagePath, directionChoice) => {
-    const result = await runSharpPipeline({
+    await assert.rejects(runSharpPipeline({
       imagePath,
       outputDir: join(directory, 'fallback-out'),
       categoryId: 'bag',
@@ -67,14 +67,7 @@ test('ComfyUI health failure falls back to Sharp with zero cloud calls', async (
       comfyuiUrl: 'http://127.0.0.1:1',
       providerRequestTimeoutMs: 500,
       fallbackToSharp: true,
-    })
-    assert.equal(result.providerMode, 'comfyui')
-    assert.ok(result.generations.length > 0)
-    assert.ok(result.generations.every((generation) => generation.providerId === 'sharp'))
-    assert.ok(result.generations.every((generation) => generation.warnings.some((warning) => warning.includes('healthcheck failed'))))
-    assert.equal(result.usage.cloudCalls, 0)
-    assert.equal(result.usage.attempts, result.generations.length)
-    assert.equal(result.usage.providerCalls, result.generations.length)
+    }), /healthcheck failed/)
   })
 })
 
@@ -181,12 +174,14 @@ test('provider failure persists a usage-bearing failed attempt', async () => {
       maxBatch: 1, supportedRatios: ['1:1'], localOnly: false, costPerImage: 0.1,
     }
     let calls = 0
+    let seenRequest: GenerationRequest | undefined
     const provider: ImageProvider & { getCallCount(): number } = {
       id: 'failing-provider',
       capabilities,
       healthcheck: async (): Promise<ProviderHealth> => ({ ok: true }),
-      generate: async (): Promise<GenerationResult> => {
+      generate: async (request: GenerationRequest): Promise<GenerationResult> => {
         calls += 1
+        seenRequest = request
         throw new ProviderGenerationError('simulated provider failure', { attempts: 1, cloudCalls: 1 })
       },
       getCallCount: () => calls,
@@ -200,11 +195,14 @@ test('provider failure persists a usage-bearing failed attempt', async () => {
       detailCount: 0,
       includeWhiteBackground: false,
       databasePath,
+      providerMode: 'seedream',
       provider,
       allowCloud: true,
       maxCloudCalls: 1,
       allowUpload: true,
     }), /simulated provider failure/)
+    assert.equal(seenRequest?.assetSpec.processingRoute, undefined)
+    assert.equal(seenRequest?.assetSpec.workflowId, undefined)
     const database = new DatabaseSync(databasePath)
     try {
       const attempt = database.prepare('SELECT status, usage_json, error_json FROM generation_attempts').get() as { status: string; usage_json: string; error_json: string }
@@ -235,5 +233,37 @@ test('ComfyUI no-fallback mode rejects an unavailable service', async () => {
       providerRequestTimeoutMs: 500,
       fallbackToSharp: false,
     }), /healthcheck failed/)
+  })
+})
+
+test('cloud provider refuses explicit local image-processing routes before prompting or calling the transport', async () => {
+  await withFixture(async (directory, imagePath, directionChoice) => {
+    let calls = 0
+    const provider: ImageProvider = {
+      id: 'cloud-provider',
+      capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: false },
+      healthcheck: async (): Promise<ProviderHealth> => ({ ok: true }),
+      generate: async (): Promise<GenerationResult> => {
+        calls += 1
+        throw new Error('cloud provider must not be called for a local explicit route')
+      },
+    }
+    await assert.rejects(runSharpPipeline({
+      imagePath,
+      outputDir: join(directory, 'cloud-local-route-out'),
+      categoryId: 'bag',
+      directionChoice,
+      mainCount: 1,
+      detailCount: 0,
+      includeWhiteBackground: false,
+      learningEnabled: false,
+      providerMode: 'seedream',
+      provider,
+      processingRoute: 'direct-reference-image',
+      allowCloud: true,
+      maxCloudCalls: 1,
+      allowUpload: true,
+    }), /Cloud provider cannot execute explicit local image-processing route/)
+    assert.equal(calls, 0)
   })
 })

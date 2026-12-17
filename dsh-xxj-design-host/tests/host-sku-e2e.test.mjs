@@ -5,12 +5,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import { buildSalesStrategy, getCategoryProfile } from 'dsh-xxj-design'
+import { getCategoryProfile, sha256 } from 'dsh-xxj-design'
 import { createAgentHostTools } from '../host.js'
 import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
+import { createSkillContext } from './test-skill-context.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
 const workflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfyui/product-fidelity-v1.json', import.meta.url))
+const qwenWorkflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url))
+
+const QWEN_POSITIVE = '  以原图为唯一参考，保留商品  细节不变，在 柔和 自然光 下构图。 '
+const QWEN_NEGATIVE = '  不要改变商品；不要添加文字、水印  或额外商品！ '
 
 const expectedNames = [
   'intake_agent_images',
@@ -42,6 +47,105 @@ async function productPng(width, height, background) {
     .toBuffer()
 }
 
+function createModelContext({ understanding, detailReview = '{"verdict":"clear","findings":[]}' }) {
+  const calls = {
+    resolved: 0,
+    prepared: 0,
+    purposes: [],
+    promptStreams: 0,
+    promptRequests: [],
+    polishStreams: 0,
+    detailReviewStreams: 0,
+    detailReviewRequests: [],
+    copyPlanStreams: 0,
+    directionPlanFallbacks: 0,
+    saved: [],
+  }
+  const copyPlan = {
+    titles: [
+      { kind: 'search', text: '发夹 日常发饰' },
+      { kind: 'conversion', text: '发夹 百搭发饰' },
+      { kind: 'differentiation', text: '发夹 细节清晰' },
+      { kind: 'conservative', text: '发夹 商品' },
+    ],
+    sellingPoints: [{ kind: 'fact', headline: '商品类型', body: '发夹', factKeys: ['product_type'] }],
+  }
+  const qwenPromptPatch = {
+    positivePrompt: QWEN_POSITIVE,
+    negativePrompt: QWEN_NEGATIVE,
+    sceneBrief: '干净柔和的浅色摄影台与自然光氛围',
+    lightingBrief: '左上方柔和自然光与轻阴影',
+    compositionBrief: '商品完整居中并保留安全留白',
+    colorBrief: '中性浅色干净背景',
+    controlHints: [],
+    reasoningSummary: '中文自然语言视觉提示词',
+  }
+  const textStream = (text) => (async function * () {
+    yield { type: 'text-delta', text }
+    yield { type: 'finish', reason: { kind: 'stop' } }
+  })()
+  const agent = {
+    sessionId: 'host-sku-e2e-session',
+    model: { current: async () => ({ provider: 'test', model: 'vision' }) },
+  }
+  const ctx = {
+    ...createSkillContext(),
+    agent,
+    llm: {
+      resolveModelInfo: async () => {
+        calls.resolved += 1
+        return { inputModalities: ['text', 'image'] }
+      },
+      prepareCall: async () => {
+        calls.prepared += 1
+        return {
+          inputModalities: ['text', 'image'],
+          async stream(request) {
+            calls.purposes.push(request.purpose)
+            if (request.purpose === 'product-understanding') {
+              return textStream(JSON.stringify(understanding))
+            }
+            if (request.purpose === 'product-page-direction-plan') {
+              // This fixture keeps the deterministic direction pool for stable sample geometry.
+              calls.directionPlanFallbacks += 1
+              throw new Error('fixture uses the deterministic direction pool')
+            }
+            if (request.purpose === 'product-page-copy-plan') {
+              calls.copyPlanStreams += 1
+              return textStream(JSON.stringify(copyPlan))
+            }
+            if (request.purpose === 'qwen-image-2.1-visual-prompt') {
+              calls.promptStreams += 1
+              calls.promptRequests.push(request)
+              return textStream(JSON.stringify(qwenPromptPatch))
+            }
+            if (request.purpose === 'product-page-polish-review') {
+              calls.polishStreams += 1
+              return textStream(JSON.stringify({ findings: [] }))
+            }
+            if (request.purpose === 'detail-page-visual-review') {
+              calls.detailReviewStreams += 1
+              calls.detailReviewRequests.push(request)
+              return textStream(detailReview)
+            }
+            throw new Error('Unexpected model purpose: ' + request.purpose)
+          },
+        }
+      },
+    },
+    attachments: {
+      saveImage: async (image) => {
+        calls.saved.push(image)
+        return { attachmentId: 'host-sku-e2e-attachment-' + calls.saved.length }
+      },
+    },
+    tools: { register: () => () => {} },
+    userQuestions: { ask: async () => ({ answers: [] }) },
+    get: () => undefined,
+  }
+  return { ctx, calls, agent }
+}
+
 test('host review-revision E2E archives failed assets, restarts a new attempt, and packages the confirmed matrix', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-xxj-host-sku-e2e-'))
   const value = {
@@ -52,13 +156,14 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
     allowedSourceRoots: [join(root, 'fixtures')],
     productUnderstandingMode: 'dsh-llm',
     workflowPath,
+    qwenWorkflowPath,
   }
   const nativeFetch = globalThis.fetch
   let definitions
   t.after(async () => {
     globalThis.fetch = nativeFetch
     definitions?.close()
-    rmSync(root, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
   })
 
   mkdirSync(value.allowedSourceRoots[0], { recursive: true })
@@ -67,98 +172,86 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   const sourceBytes = await Promise.all([productPng(32, 32, '#ffffff')])
   sourcePaths.forEach((path, index) => writeFileSync(path, sourceBytes[index]))
 
+  const requirements = {
+    platform: 'taobao', audience: 'buyers', brandTone: 'clear', scenes: ['product page'],
+    priceBand: 'mid', intendedUse: 'listing', restrictions: [],
+    authorization: { cloudProcessing: false, budgetCny: 0, privacyAcknowledged: true }, assumptions: [],
+  }
+  const understanding = {
+    requirements,
+    observations: [{
+      productId: 'product-1',
+      productType: '发夹',
+      quantity: 1,
+      colors: [],
+      materialClues: [],
+      structuralFeatures: [],
+      accessories: [],
+      packaging: [],
+      skuRelations: [],
+      observations: [{ text: '正面可见发夹主体与夹扣', evidenceRefs: ['source:source-a'] }],
+      uncertainties: [],
+    }],
+    facts: [{
+      key: 'product_type', value: '发夹', source: 'image', confidence: 'high',
+      evidenceRefs: ['source:source-a'], requiresUserConfirmation: false,
+    }],
+    grouping: [{ productId: 'product-1', sourceImageIds: ['source-a'], primaryImageId: 'source-a' }],
+    conflicts: [],
+    questions: [],
+    model: 'test/vision',
+    source: 'ai',
+    analyzedSourceHashes: { 'source-a': sha256(sourceBytes[0]) },
+    answersRevision: 0,
+  }
+  const model = createModelContext({ understanding })
+  const exec = { agent: model.agent }
+
   const executionSettings = {
-    mode: 'mixed',
-    selectedProvider: 'openai-compat',
+    mode: 'local',
     comfyBaseUrl: 'http://127.0.0.1:8188',
     workflowPath,
     workflowId: 'product-fidelity-v1',
-    cloudBaseUrl: 'https://cloud.invalid/v1',
-    cloudModel: 'image-test-model',
-    cloudSecretRef: 'dsh-xxj-design/cloud-api-key',
-    cloudGrant: true,
-    fallbackPolicy: 'pause',
-    features: { cloudEnhancement: true },
   }
-  const productionIdempotencyKeys = []
-  let cloudGenerationCount = 0
   const guiService = {
     getExecutionSettings: async () => executionSettings,
-    createCloudProvider: async (outputDirectory) => ({
-      id: 'openai-compat',
-      capabilities: { referenceImages: true, imageToImage: true, maskInpaint: false, textRendering: false, maxBatch: 1, supportedRatios: ['1:1'], localOnly: false, costPerImage: 1, costPerImageCny: 1 },
-      healthcheck: async () => ({ ok: true }),
-      generate: async (request) => {
-        const spec = request.assetSpec
-        const width = spec.width || 1024
-        const height = spec.height || 1024
-        const outputPath = join(outputDirectory, 'cloud-' + spec.id + '.png')
-        mkdirSync(outputDirectory, { recursive: true })
-        cloudGenerationCount += 1
-        productionIdempotencyKeys.push(request.idempotencyKey)
-        if (cloudGenerationCount === 1) {
-          writeFileSync(outputPath, await sharp({ create: { width, height, channels: 3, background: '#ffffff' } }).png().toBuffer())
-          return { assetId: spec.id, providerId: 'openai-compat', outputPaths: [outputPath], editableLayers: [], usage: { attempts: 1, successes: 1, cloudCalls: 1 }, warnings: [], model: 'image-test-model' }
-        }
-        const productWidth = Math.round(width * 0.65)
-        const productHeight = Math.round(height * 0.65)
-        const left = Math.round((width - productWidth) / 2)
-        const top = Math.round(height * 0.08)
-        const productPixels = await sharp({ create: { width: productWidth, height: productHeight, channels: 4, background: { r: 34, g: 42, b: 53, alpha: 255 } } }).png().toBuffer()
-        const product = await sharp({ create: { width, height, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
-          .composite([{ input: productPixels, left, top }])
-          .png().toBuffer()
-        const background = spec.role === 'white-background' ? '#ffffff' : '#eef1f6'
-        const layers = []
-        if (spec.role !== 'white-background') {
-          layers.push({ input: await sharp({ create: { width: Math.round(productWidth * 1.4), height: Math.round(productHeight * 0.18), channels: 4, background: '#9aa4b2' } }).png().toBuffer(), left: Math.max(0, left - Math.round(productWidth * 0.2)), top: top + productHeight })
-        }
-        layers.push({ input: product, left: 0, top: 0 })
-        writeFileSync(join(outputDirectory, spec.id + '-product-layer.png'), product)
-        writeFileSync(outputPath, await sharp({ create: { width, height, channels: 3, background } }).composite(layers).png().toBuffer())
-        return { assetId: spec.id, providerId: 'openai-compat', outputPaths: [outputPath], editableLayers: [], usage: { attempts: 1, successes: 1, cloudCalls: 1 }, warnings: [], model: 'image-test-model' }
-      },
-    }),
   }
-  definitions = createAgentHostTools({ userQuestions: { ask: async () => ({ answers: [] }) } }, { ...value, getGuiService: () => guiService })
+  definitions = createAgentHostTools(model.ctx, { ...value, getGuiService: () => guiService })
   assert.deepEqual(definitions.map((definition) => definition.name), expectedNames)
   assert.equal(definitions.length, 16)
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
 
   const intake = await byName.get('intake_agent_images').execute({
     images: [{ id: 'source-a', path: sourcePaths[0] }],
-  }, {})
+  }, exec)
   assert.equal(intake.phase, 'intake')
   const grouped = await byName.get('group_agent_images').execute({
     taskId: intake.taskId,
     expectedRevision: intake.revision,
     groups: [{ productId: 'product-1', sourceImageIds: ['source-a'], primaryImageId: 'source-a' }],
-  }, {})
+  }, exec)
   assert.equal(grouped.phase, 'analysis')
-  // The user authorizes cloud generation with a budget; without it the host stays local.
   const withRequirements = await byName.get('update_agent_requirements').execute({
     taskId: grouped.taskId,
     expectedRevision: grouped.revision,
-    requirements: {
-      platform: 'taobao', audience: 'buyers', brandTone: 'clear', scenes: ['product page'],
-      priceBand: 'mid', intendedUse: 'listing', restrictions: [],
-      authorization: { cloudProcessing: true, budgetCny: 10, privacyAcknowledged: true }, assumptions: [],
-    },
-  }, {})
+    requirements,
+  }, exec)
   assert.equal(withRequirements.phase, 'analysis')
   const analyzed = await byName.get('analyze_agent_products').execute({
     taskId: withRequirements.taskId,
     expectedRevision: withRequirements.revision,
-  }, {})
+  }, exec)
   assert.equal(analyzed.phase, 'sku-confirmation')
   assert.equal(analyzed.nextAction, 'confirm-product-skus')
   assert.equal(analyzed.productAnalyses.length, 1)
+  assert.equal(model.calls.purposes.includes('product-understanding'), true)
+  assert.equal(model.calls.saved.some((image) => image.name === 'source-a' && image.mediaType === 'image/png'), true)
 
   const proposed = await byName.get('propose_agent_skus').execute({
     taskId: analyzed.taskId,
     expectedRevision: analyzed.revision,
     productId: 'product-1',
-  }, {})
+  }, exec)
   assert.equal(proposed.phase, 'sku-confirmation')
   assert.equal(proposed.plan.status, 'pending')
   assert.equal(proposed.plan.candidates.length, 1)
@@ -181,7 +274,7 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
     productId: 'product-1',
     confirmationRevision: 1,
     decisions,
-  }, {})
+  }, exec)
   assert.equal(confirmed.phase, 'direction-sampling')
   assert.equal(confirmed.plan.status, 'confirmed')
   assert.equal(confirmed.plan.confirmationRevision, 1)
@@ -191,22 +284,65 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   // Keep the source geometry while varying only the near-white background so
   // the production scorer sees three distinct, high-fidelity real samples.
   const directionOutputs = await Promise.all(['#ffffff', '#fefefe', '#fdfdfd'].map((background) => productPng(32, 32, background)))
-  let directionViewIndex = 0
+  const qwenSceneOutput = await productPng(64, 64, '#eef1f6')
+  const qwenBlankOutput = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#ffffff' } }).png().toBuffer()
+  const fetchCalls = {
+    requests: [],
+    qwenPrompts: [],
+    qwenViews: 0,
+    directionViews: 0,
+    uploads: 0,
+    objectInfo: 0,
+    histories: 0,
+  }
+  const promptInfo = new Map()
   let promptIndex = 0
-  globalThis.fetch = async (input) => {
+  globalThis.fetch = async (input, init) => {
     const url = new URL(String(input))
+    assert.equal(url.origin, 'http://127.0.0.1:8188', 'tests must never contact a non-loopback service')
+    fetchCalls.requests.push({ method: init?.method ?? 'GET', path: url.pathname })
     if (url.pathname === '/system_stats') return Response.json({ system: { comfyui_version: 'test' }, devices: [] })
-    if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
-      if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
-    if (url.pathname === '/prompt') {
-      promptIndex += 1
-      return Response.json({ prompt_id: 'host-sku-e2e-' + promptIndex })
+    if (url.pathname === '/upload/image') {
+      fetchCalls.uploads += 1
+      return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
     }
-    if (url.pathname.startsWith('/history/host-sku-e2e-')) {
-      return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'direction.png', subfolder: '', type: 'output' }] } } } })
+    if (url.pathname === '/object_info') {
+      fetchCalls.objectInfo += 1
+      return Response.json(permissiveObjectInfo())
+    }
+    if (url.pathname === '/prompt') {
+      const body = JSON.parse(String(init?.body))
+      promptIndex += 1
+      const promptId = 'host-sku-e2e-' + promptIndex
+      const isQwen = Object.values(body.prompt).some((node) => node?.class_type === 'TextEncodeQwenImage21')
+      promptInfo.set(promptId, { isQwen })
+      if (isQwen) fetchCalls.qwenPrompts.push(body)
+      return Response.json({ prompt_id: promptId })
+    }
+    if (url.pathname.startsWith('/history/')) {
+      fetchCalls.histories += 1
+      const promptId = decodeURIComponent(url.pathname.slice('/history/'.length))
+      const info = promptInfo.get(promptId) ?? { isQwen: false }
+      const outputNodeId = info.isQwen ? '10' : '7'
+      return Response.json({
+        [promptId]: {
+          status: { status_str: 'success' },
+          outputs: { [outputNodeId]: { images: [{ filename: promptId + '.png', subfolder: '', type: 'output' }] } },
+        },
+      })
     }
     if (url.pathname === '/view') {
-      const output = directionOutputs[Math.min(directionViewIndex++, directionOutputs.length - 1)]
+      const filename = url.searchParams.get('filename') ?? ''
+      const promptId = filename.replace(/\.png$/, '')
+      const info = promptInfo.get(promptId) ?? { isQwen: false }
+      if (info.isQwen) {
+        fetchCalls.qwenViews += 1
+        // The first real production asset is intentionally blank so the local
+        // review fails attempt 1 and the restart path is exercised end-to-end.
+        const output = fetchCalls.qwenViews === 1 ? qwenBlankOutput : qwenSceneOutput
+        return new Response(new Uint8Array(output), { headers: { 'content-type': 'image/png' } })
+      }
+      const output = directionOutputs[Math.min(fetchCalls.directionViews++, directionOutputs.length - 1)]
       return new Response(new Uint8Array(output), { headers: { 'content-type': 'image/png' } })
     }
     throw new Error('Unexpected route: ' + url.pathname)
@@ -216,16 +352,32 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
     taskId: confirmed.taskId,
     expectedRevision: confirmed.revision,
     productId: 'product-1',
-  }, {})
+  }, exec)
   assert.equal(sampled.phase, 'direction-selection')
   assert.equal(sampled.selectedDirection.status, 'selected')
   assert.equal(sampled.nextAction, 'start-production')
 
   const deliveryUserFact = { key: 'product_type', value: '发夹', source: 'user', confidence: 'high', evidenceRefs: ['user:e2e'], requiresUserConfirmation: false }
-  const selectedTitleCandidateId = buildSalesStrategy({
-    ...analyzed.productAnalyses[0],
-    facts: [...analyzed.productAnalyses[0].facts, deliveryUserFact],
-  }, categoryProfile).titleCandidates[0].id
+  const preview = await byName.get('plan_agent_delivery').execute({
+    taskId: sampled.taskId,
+    expectedRevision: sampled.revision,
+    preview: true,
+    products: [{
+      productId: 'product-1',
+      userFacts: [deliveryUserFact],
+    }],
+  }, exec)
+  assert.equal(preview.preview, true)
+  assert.equal(preview.revision, sampled.revision)
+  assert.equal(preview.copySources['product-1'].source, 'ai')
+  const selectedTitleCandidateId = preview.products[0].titleCandidates[0].id
+  const deliveryAttributes = [
+    { key: 'brand', status: 'confirmed', value: '示例品牌' },
+    { key: 'material', status: 'confirmed', value: '合金' },
+    { key: 'color', status: 'confirmed', value: '黑色' },
+    { key: 'size', status: 'confirmed', value: '均码' },
+    { key: 'audience', status: 'confirmed', value: '通用' },
+  ]
   const planned = await byName.get('plan_agent_delivery').execute({
     taskId: sampled.taskId,
     expectedRevision: sampled.revision,
@@ -233,35 +385,48 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
       productId: 'product-1',
       selectedTitleCandidateId,
       userFacts: [deliveryUserFact],
-      attributeDecisions: [
-        { key: 'brand', status: 'confirmed', value: '示例品牌' },
-        { key: 'material', status: 'confirmed', value: '合金' },
-        { key: 'color', status: 'confirmed', value: '黑色' },
-        { key: 'size', status: 'confirmed', value: '均码' },
-        { key: 'audience', status: 'confirmed', value: '通用' },
-      ],
+      attributeDecisions: deliveryAttributes,
       logistics: { dispatchTime: '48小时内', dispatchLocation: '杭州', deliveryMethod: '快递', returnService: '七天无理由' },
     }],
-  }, {})
+  }, exec)
   assert.equal(planned.phase, 'direction-selection')
   assert.equal(planned.nextAction, 'start-production')
   assert.equal(planned.deliverySummary.skuCount, 1)
+  assert.equal(planned.copySources['product-1'].source, 'ai')
+  assert.equal(model.calls.copyPlanStreams, 1, 'preview pins the AI copy plan for signing')
   assert.deepEqual(planned.delivery.products[0].specifications.skuMatrix, confirmed.plan.matrix)
+  const plannedItems = planned.delivery.products[0].imagePlan.items
+  assert.ok(plannedItems.some((item) => item.role === 'white-background' && !item.workflowId))
+  assert.ok(plannedItems.every((item) => item.role === 'white-background' || item.workflowId === 'qwen-image-2.1-direct-v1'))
+  const generatedItems = plannedItems.filter((item) => item.role !== 'white-background')
+  assert.ok(generatedItems.length >= 1)
 
   const started = await byName.get('start_agent_production').execute({
     taskId: planned.taskId,
     expectedRevision: planned.revision,
-  }, {})
+  }, exec)
   assert.equal(started.phase, 'production')
   assert.equal(started.productionAttempt, 1)
   assert.equal(started.deliverySummary.skuCount, 1)
   const completed = await byName.get('complete_agent_production').execute({
     taskId: started.taskId,
     expectedRevision: started.revision,
-  }, {})
+  }, exec)
   assert.equal(completed.phase, 'review')
   assert.equal(completed.productionAttempt, 1)
   assert.equal(completed.deliverySummary.skuCount, 1)
+  assert.equal(model.calls.promptStreams, generatedItems.length)
+  assert.equal(fetchCalls.qwenPrompts.length, generatedItems.length, 'one loopback POST /prompt per Qwen item')
+  for (const queued of fetchCalls.qwenPrompts) {
+    assert.equal(queued.prompt['24'].class_type, 'TextEncodeQwenImage21')
+    assert.equal(queued.prompt['24'].inputs.prompt, QWEN_POSITIVE)
+    assert.equal(queued.prompt['24'].inputs.negative_prompt, QWEN_NEGATIVE)
+    assert.equal(queued.prompt['10'].class_type, 'SaveImage')
+    assert.equal(queued.prompt['9'].class_type, 'VAEDecode')
+    assert.equal(Object.values(queued.prompt).some((node) => node.class_type === 'CheckpointLoaderSimple'), false)
+  }
+  assert.equal(model.calls.promptRequests.every((request) => request.messages[1]?.content?.some((part) => part.type === 'image')), true)
+  assert.equal(model.calls.saved.filter((image) => image.name === 'source-a').every((image) => image.mediaType === 'image/png' && Buffer.compare(image.data, sourceBytes[0]) === 0), true)
   // D5: delivered assets are appended to the local appearance ledger.
   const ledgerPath = join(value.outputDirectory, 'appearance-ledger.jsonl')
   assert.equal(existsSync(ledgerPath), true, 'completed production must write the appearance ledger')
@@ -272,20 +437,27 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   const reviewed = await byName.get('review_agent_assets').execute({
     taskId: completed.taskId,
     expectedRevision: completed.revision,
-  }, {})
+  }, exec)
   assert.equal(reviewed.phase, 'failed')
   assert.equal(reviewed.reviewStatus, 'failed')
   const reviewedState = await definitions.taskStore.load(reviewed.taskId)
   assert.equal(reviewedState.failure?.code, 'review-failed')
   assert.equal(reviewed.productionAttempt, 1)
   assert.equal(reviewed.attempts.length, 0)
+  const failedAssetReport = reviewedState.review.assetReports?.find((report) => report.status === 'failed')
+  assert.ok(failedAssetReport)
+  assert.ok(failedAssetReport.issues.some((issue) => issue.code === 'blank-image'))
+  assert.equal(reviewedState.review.pageReports?.length, 1)
+  assert.equal(reviewedState.review.pageReports[0].status, 'passed')
+  assert.equal(reviewedState.review.pageReports[0].reviewer, 'vision-ai')
+  assert.equal(model.calls.detailReviewStreams, 1)
   const firstAttemptDirectory = join(value.outputDirectory, 'production', planned.taskId, 'assets')
   assert.ok(readdirSync(firstAttemptDirectory).length > 0)
 
   const restarted = await byName.get('start_agent_production').execute({
     taskId: reviewed.taskId,
     expectedRevision: reviewed.revision,
-  }, {})
+  }, exec)
   assert.equal(restarted.phase, 'production')
   assert.equal(restarted.productionAttempt, 2)
   assert.equal(restarted.attempts.length, 1)
@@ -294,40 +466,45 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   const recompleted = await byName.get('complete_agent_production').execute({
     taskId: restarted.taskId,
     expectedRevision: restarted.revision,
-  }, {})
+  }, exec)
   assert.equal(recompleted.phase, 'review')
   assert.equal(recompleted.productionAttempt, 2)
+  assert.equal(model.calls.promptStreams, generatedItems.length * 2)
+  assert.equal(fetchCalls.qwenPrompts.length, generatedItems.length * 2)
+  assert.equal(model.calls.promptRequests.every((request) => request.messages[1]?.content?.some((part) => part.type === 'image')), true)
   const rereviewed = await byName.get('review_agent_assets').execute({
     taskId: recompleted.taskId,
     expectedRevision: recompleted.revision,
-  }, {})
+  }, exec)
   assert.equal(rereviewed.phase, 'packaging')
   assert.equal(rereviewed.productionAttempt, 2)
   assert.equal(rereviewed.attempts.length, 1)
+  assert.equal(model.calls.detailReviewStreams, 2)
+  const rereviewedState = await definitions.taskStore.load(rereviewed.taskId)
+  assert.equal(rereviewedState.review.pageReports?.length, 1)
+  assert.equal(rereviewedState.review.pageReports[0].status, 'passed')
+  assert.equal(rereviewedState.review.pageReports[0].reviewer, 'vision-ai')
+  assert.equal(rereviewedState.detailPages[0].productionAttempt, 2)
+  const qwenRoutes = rereviewedState.productionRun.execution.routes.filter((route) => route.workflowId === 'qwen-image-2.1-direct-v1')
+  assert.equal(qwenRoutes.length, generatedItems.length)
+  assert.equal(qwenRoutes.every((route) => route.promptSource === 'ai' && route.providerId === 'comfyui'), true)
+  assert.equal(rereviewedState.productionRun.execution.mode, 'local')
   const secondAttemptDirectory = join(value.outputDirectory, 'production', planned.taskId, 'attempts', '2', 'assets')
   assert.ok(readdirSync(secondAttemptDirectory).length > 0)
   assert.ok(readdirSync(firstAttemptDirectory).length > 0, 'restart must preserve the failed attempt assets')
-  const plannedItems = planned.delivery.products[0].imagePlan.items
-  // White-background assets are rendered locally by Sharp and never reach the
-  // ComfyUI provider, so only the generated roles carry production idempotency keys.
-  const generatedItems = plannedItems.filter((item) => item.role !== 'white-background')
-  const firstAttemptKeys = productionIdempotencyKeys.slice(0, generatedItems.length)
-  const secondAttemptKeys = productionIdempotencyKeys.slice(generatedItems.length)
-  assert.deepEqual(firstAttemptKeys, generatedItems.map((item) => `agent-production:${planned.taskId}:1:${item.id}`))
-  assert.deepEqual(secondAttemptKeys, generatedItems.map((item) => `agent-production:${planned.taskId}:2:${item.id}`))
-  assert.equal(new Set(firstAttemptKeys).size, generatedItems.length)
-  assert.equal(new Set(secondAttemptKeys).size, generatedItems.length)
 
   const readiness = await byName.get('evaluate_agent_publish_readiness').execute({
     taskId: rereviewed.taskId,
     expectedRevision: rereviewed.revision,
-  }, {})
+  }, exec)
   assert.equal(readiness.readiness.status, 'publish-ready')
-  assert.equal(readiness.productionAttempt, 2)
+  assert.equal(readiness.readiness.productionAttempt, 2)
+  assert.deepEqual(readiness.readiness.blockers, [])
+  assert.ok(readiness.readiness.detailPageHashes?.['product-1'])
   const packaged = await byName.get('package_agent_assets').execute({
     taskId: readiness.taskId,
     expectedRevision: readiness.revision,
-  }, {})
+  }, exec)
   assert.equal(packaged.phase, 'completed')
   assert.equal(packaged.nextAction, 'none')
   assert.equal(packaged.packageFormat, 'complete-v1')
@@ -336,7 +513,9 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   assert.ok(existsSync(packaged.packageArtifacts.directory.path))
   assert.equal(existsSync(packaged.packagePath + '.zip'), false)
   assert.equal(packaged.packageArtifacts.previews[0].kind, 'contact-sheet')
-  assert.deepEqual(packaged.packageArtifacts.evidence.map((entry) => entry.kind).sort(), ['copy', 'provider-usage', 'review', 'sources'])
+  assert.deepEqual(packaged.packageArtifacts.evidence.map((entry) => entry.kind).sort(), ['copy', 'detail-pages', 'detail-pages', 'provider-usage', 'review', 'sources'])
+  assert.ok(existsSync(join(packaged.packagePath, 'detail-pages.json')))
+  assert.ok(existsSync(join(packaged.packagePath, 'detail-pages', 'product-1-detail-page.png')))
   assert.match(packaged.packageContentsHash, /^[a-f0-9]{64}$/)
   assert.equal(packaged.deliverySummary.skuCount, 1)
   assert.deepEqual(packaged.delivery.products[0].specifications.skuMatrix, confirmed.plan.matrix)

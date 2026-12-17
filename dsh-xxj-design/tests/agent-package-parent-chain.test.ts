@@ -120,7 +120,7 @@ async function createPackagingFixture(root: string, learningStore?: LearningStor
         writeFileSync(outputPath, bytes)
         return { assetId: item.id, productId: 'product-1', role: item.role, path: outputPath, hash: sha256(bytes), width: item.width, height: item.height }
       }))
-      return localProductionOutputForTest(assets)
+      return localProductionOutputForTest(assets, context.delivery)
     },
     reviewer: async (state) => ({ status: 'passed', assetReports: passedAssetReportsForTest(state, now) }),
     packageDirectory: join(root, 'unused-packages'),

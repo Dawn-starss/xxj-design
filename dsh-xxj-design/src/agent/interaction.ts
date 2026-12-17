@@ -7,7 +7,8 @@ import { z } from 'zod'
 import { sha256 } from '../core/hash.ts'
 import { stableJson } from '../core/ids.ts'
 import { inspectImageBytes } from '../image-runtime/index.ts'
-import { categoryProfileSchema, productFactsSchema } from '../core/schemas.ts'
+import { categoryProfileSchema, productFactsSchema, processingRouteSchema } from '../core/schemas.ts'
+import { assertProcessingRouteEvidenceBinding, assertProcessingRouteExecutionSemantics } from '../core/processingRoute.ts'
 import type { CategoryProfile, ProductFacts } from '../core/types.ts'
 import {
   buildDirectionCandidates,
@@ -44,11 +45,21 @@ import {
 } from './packageArchive.ts'
 import {
   agentDeliveryContractSchema,
+  agentDeliveryHash,
   assertAgentAssetsMatchDelivery,
   assertAgentDeliveryMatchesState,
   bindAgentDeliveryAssets,
   type AgentDeliveryContract,
 } from './delivery.ts'
+import {
+  agentDetailPageEvidenceSchema,
+  agentDetailPageReviewReportSchema,
+  assertAgentDetailPageEvidence,
+  detailPageOutputFileName,
+  verifyAgentDetailPageEvidence,
+  type AgentDetailPageEvidence,
+  type AgentDetailPageReviewReport,
+} from './detailPageComposer.ts'
 import { computeAgentDirectionSamplePixelHash, directionSampleScorerMetadataSchema, verifyAgentDirectionSampleScorerMetadata } from './directionSampleScorer.ts'
 import { skuPlanSchema, validateSkuPlan, type SkuPlan } from '../publish/skuContract.ts'
 import {
@@ -203,7 +214,7 @@ export const agentAssetReferenceSchema = z.object({
 }).strict()
 
 const agentPackageArtifactDescriptorSchema = z.object({
-  kind: z.enum(['contact-sheet', 'html', 'copy', 'review', 'sources', 'provider-usage']),
+  kind: z.enum(['contact-sheet', 'html', 'copy', 'review', 'sources', 'provider-usage', 'detail-pages']),
   path: nonEmptyString,
   size: z.number().int().nonnegative(),
   hash: sha256Hex,
@@ -235,11 +246,12 @@ export const agentPackageManifestSchema = z.object({
   productionAttempt: positiveInt.optional(),
   warnings: z.array(nonEmptyString).optional(),
   packageFormat: z.literal('complete-v1').optional(),
+  deliveryPlatform: nonEmptyString.optional(),
   artifacts: agentPackageArtifactsSchema.optional(),
   contentsHash: sha256Hex.optional(),
 }).strict().superRefine((manifest, context) => {
   if (manifest.packageFormat !== 'complete-v1') {
-    if (manifest.artifacts !== undefined || manifest.contentsHash !== undefined) {
+    if (manifest.artifacts !== undefined || manifest.contentsHash !== undefined || manifest.deliveryPlatform !== undefined) {
       context.addIssue({ code: 'custom', path: ['packageFormat'], message: 'Complete package artifacts require packageFormat complete-v1' })
     }
     return
@@ -267,6 +279,10 @@ export const agentPackageManifestSchema = z.object({
       if (!manifest.artifacts.evidence.some((artifact) => artifact.kind === kind)) {
         context.addIssue({ code: 'custom', path: ['artifacts', 'evidence'], message: 'Complete package manifests require evidence: ' + kind })
       }
+    }
+    if (manifest.deliveryPlatform !== undefined
+      && !manifest.artifacts.evidence.some((artifact) => artifact.kind === 'detail-pages')) {
+      context.addIssue({ code: 'custom', path: ['artifacts', 'evidence'], message: 'Platform-bound complete packages require detail page evidence' })
     }
   }
   if (manifest.contentsHash === undefined) {
@@ -359,6 +375,7 @@ export const agentProductionExecutionSchema = z.object({
     fallbackUsed: z.boolean(),
     cloudCalls: z.number().int().nonnegative(),
     fallbackReason: nonEmptyString.optional(),
+    processingRoute: processingRouteSchema.optional(),
     model: nonEmptyString.optional(),
     // Optional provenance for the write-only recipe observation layer. Old states
     // and providers that cannot report it remain valid; the observation layer skips
@@ -375,7 +392,11 @@ export const agentProductionExecutionSchema = z.object({
 export type AgentProductionExecution = z.infer<typeof agentProductionExecutionSchema>
 
 /** Binds every verified production asset to the provider attempts that produced its exact bytes. */
-export function verifyAgentProductionExecution(execution: AgentProductionExecution, assets: readonly AgentAssetReference[]): AgentProductionExecution {
+export function verifyAgentProductionExecution(
+  execution: AgentProductionExecution,
+  assets: readonly AgentAssetReference[],
+  delivery?: AgentDeliveryContract | undefined,
+): AgentProductionExecution {
   const parsed = agentProductionExecutionSchema.parse(execution)
   if (parsed.mode === 'local' && parsed.primaryProvider !== 'comfyui') throw new Error('Local production must use ComfyUI as its primary provider')
   if (parsed.mode === 'mixed' && parsed.primaryProvider !== 'openai-compat') throw new Error('Mixed production must use the authorized cloud provider as its primary provider')
@@ -386,6 +407,12 @@ export function verifyAgentProductionExecution(execution: AgentProductionExecuti
   if (routeIds.size !== parsed.routes.length || [...routeIds].some((assetId) => !byId.has(assetId))) {
     throw new Error('Production execution routes must cover every asset exactly once')
   }
+  const plannedById = delivery
+    ? new Map(delivery.products.flatMap((product) => product.imagePlan.items).map((item) => [item.id, item]))
+    : undefined
+  if (plannedById && (plannedById.size !== parsed.routes.length || [...plannedById.keys()].some((assetId) => !routeIds.has(assetId)))) {
+    throw new Error('Production execution routes must cover every planned delivery asset exactly once')
+  }
   const hasCloudGeneration = parsed.routes.some((route) => route.attempts.includes('openai-compat'))
   if ((parsed.mode === 'mixed') !== hasCloudGeneration) {
     throw new Error('Production execution mode must match actual provider attempts')
@@ -393,11 +420,16 @@ export function verifyAgentProductionExecution(execution: AgentProductionExecuti
   for (const route of parsed.routes) {
     const asset = byId.get(route.assetId)
     if (!asset || asset.hash !== route.assetHash) throw new Error('Production execution route does not match the verified asset: ' + route.assetId)
+    const planned = plannedById?.get(route.assetId)
+    if (plannedById && !planned) throw new Error('Production execution route does not match a planned delivery asset: ' + route.assetId)
     if (new Set(route.attempts).size !== route.attempts.length) throw new Error('Production execution attempts must be unique')
+    assertProcessingRouteExecutionSemantics(route)
+    if (planned) assertProcessingRouteEvidenceBinding(planned, route)
     if (route.providerId === 'sharp') {
-      // Deterministic local composite: no generation attempt, no cloud call, and only
-      // the white-background role may claim it.
-      if (asset.role !== 'white-background') throw new Error('Only white-background assets may be produced by Sharp: ' + route.assetId)
+      // Deterministic local renderer: no generation attempt, no cloud call, and only a
+      // white-background asset or an explicitly planned local layout route may claim it.
+      const layoutRoute = route.processingRoute === 'source-preserving-layout' || planned?.processingRoute === 'source-preserving-layout'
+      if (asset.role !== 'white-background' && !layoutRoute) throw new Error('Only white-background assets may be produced by Sharp: ' + route.assetId)
       if (route.attempts.length !== 1 || route.attempts[0] !== 'sharp' || route.fallbackUsed || route.cloudCalls !== 0 || route.fallbackReason) {
         throw new Error('Sharp production evidence must be a single zero-cloud attempt')
       }
@@ -455,6 +487,7 @@ export const agentReviewStateSchema = z.object({
   reason: nonEmptyString.optional(),
   attempt: nonNegativeInt.optional(),
   assetReports: z.array(agentAssetReviewReportSchema).optional(),
+  pageReports: z.array(agentDetailPageReviewReportSchema).optional(),
   checkedAt: nonEmptyString.optional(),
   reviewer: z.enum(['local-rules', 'vision-ai', 'human']).optional(),
 }).strict()
@@ -598,6 +631,11 @@ export function verifyAgentProductionAttempt(attempt: AgentProductionAttempt): A
     throw new Error('Agent production attempt review must cover every archived asset')
   }
   assertAgentAssetsMatchDelivery(parsed.delivery, parsed.assets)
+  if (parsed.productionRun.execution) {
+    verifyAgentProductionExecution(parsed.productionRun.execution, parsed.assets, parsed.delivery)
+  } else if (deliveryHasExplicitProcessingRoute(parsed.delivery)) {
+    throw new Error('Explicit delivery processing routes require production execution evidence')
+  }
   return parsed
 }
 
@@ -617,6 +655,20 @@ function requiresLegacySkuVerification(phase: unknown, resumePhase: unknown): bo
 }
 
 const LEGACY_SKU_VERIFICATION_PHASES = new Set(['direction-sampling', 'direction-selection', 'production', 'review', 'packaging'])
+
+function deliveryHasWorkflowSelection(delivery: AgentDeliveryContract | undefined): boolean {
+  return Boolean(delivery?.products.some((product) => product.imagePlan.items.some((item) => item.workflowId !== undefined)))
+}
+
+function deliveryHasExplicitProcessingRoute(delivery: AgentDeliveryContract | undefined): boolean {
+  return Boolean(delivery?.products.some((product) => product.imagePlan.items.some((item) => item.processingRoute !== undefined || item.workflowId !== undefined)))
+}
+
+function assertPlatformBoundForWorkflowDelivery(delivery: AgentDeliveryContract | undefined): void {
+  if (delivery && !delivery.platform && deliveryHasWorkflowSelection(delivery)) {
+    throw new Error('Delivery with an explicit generation workflow requires an explicit platform before signing')
+  }
+}
 
 function allowedTransition(from: string, to: string, event: string, resumePhase?: string): boolean {
   if (event === 'schema-migrated-v6-to-v8') return from === to && (['intake', 'analysis'].includes(from) || (from === 'awaiting-user' && resumePhase === 'analysis'))
@@ -682,6 +734,7 @@ export const agentTaskStateSchema = z.object({
   attempts: z.array(agentProductionAttemptSchema),
   delivery: agentDeliveryContractSchema.optional(),
   productionRun: agentProductionRunEvidenceSchema.optional(),
+  detailPages: z.array(agentDetailPageEvidenceSchema).optional(),
   polish: agentPolishRecordSchema.optional(),
   stateSignature: sha256Hex.optional(),
   review: agentReviewStateSchema,
@@ -914,6 +967,15 @@ export const agentTaskStateSchema = z.object({
       continue
     }
     const sourceImages = group.sourceImageIds.map((id) => state.sourceImages.find((image) => image.id === id))
+    const selectedSourceImageId = evidence.sourceImageId
+      ?? (group.sourceImageIds.length === 1 ? group.sourceImageIds[0] : undefined)
+    const selectedSource = sourceImages.find((image) => image?.id === selectedSourceImageId)
+    if (!selectedSource || !selectedSourceImageId || !group.sourceImageIds.includes(selectedSourceImageId)) {
+      context.addIssue({ code: 'custom', path: ['directionSampleEvidence', productId], message: 'Direction sample evidence requires a selected source image from the product group' })
+    }
+    if (reviews.some((review) => review.scorer.sourceImageHash !== selectedSource?.hash)) {
+      context.addIssue({ code: 'custom', path: ['directionSampleEvidence', productId], message: 'Direction sample reviews must be scored against the selected source image' })
+    }
     if (evidence.taskId !== state.taskId || evidence.productId !== productId
       || evidence.sampleSetId !== reviews[0]?.sampleSetId
       || stableJson(evidence.sourceImageIds) !== stableJson(group.sourceImageIds)
@@ -1017,6 +1079,71 @@ export const agentTaskStateSchema = z.object({
   }
   if ((state.assets.length > 0 || state.review.status !== 'not-started') && !sameStringSet(state.review.assetIds, assetIds)) {
     context.addIssue({ code: 'custom', path: ['review', 'assetIds'], message: 'Review must cover every produced asset exactly once' })
+  }
+  const detailPlatformBound = Boolean(state.delivery?.platform)
+  if (detailPlatformBound) {
+    const requiresDetailPages = state.productionRun !== undefined || ['review', 'packaging', 'completed'].includes(effectivePhase)
+    if (requiresDetailPages && (!state.detailPages || state.detailPages.length === 0)) {
+      context.addIssue({ code: 'custom', path: ['detailPages'], message: 'Platform-bound production requires detail page evidence for every delivery product' })
+    }
+    if (state.detailPages && state.detailPages.length > 0) {
+      const deliveryProductIds = state.delivery!.products.map((product) => product.productId)
+      const pageProductIds = state.detailPages.map((page) => page.productId)
+      if (new Set(pageProductIds).size !== pageProductIds.length || !sameStringSet(pageProductIds, deliveryProductIds)) {
+        context.addIssue({ code: 'custom', path: ['detailPages'], message: 'Detail page evidence must cover every delivery product exactly once' })
+      }
+      if (new Set(state.detailPages.map((page) => detailPageOutputFileName(page.productId))).size !== state.detailPages.length) {
+        context.addIssue({ code: 'custom', path: ['detailPages'], message: 'Detail page file names must be unique after sanitization' })
+      }
+      if (new Set(state.detailPages.map((page) => page.outputPath)).size !== state.detailPages.length) {
+        context.addIssue({ code: 'custom', path: ['detailPages'], message: 'Detail page output paths must be unique per product' })
+      }
+      const lastProductionCompletedIndex = state.transitions.reduce((found, transition, index) => transition.event === 'production-completed' ? index : found, -1)
+      for (const [index, page] of state.detailPages.entries()) {
+        try {
+          assertAgentDetailPageEvidence(state as unknown as AgentTaskState, page, state.assets)
+        } catch (error) {
+          context.addIssue({ code: 'custom', path: ['detailPages', index], message: error instanceof Error ? error.message : String(error) })
+        }
+        if (state.productionRun && lastProductionCompletedIndex >= 0 && page.sourceRevision !== lastProductionCompletedIndex) {
+          context.addIssue({ code: 'custom', path: ['detailPages', index, 'sourceRevision'], message: 'Detail page evidence source revision must match the production completion transition' })
+        }
+        if (state.transitions.at(-1)?.event === 'production-completed' && page.sourceStateHash !== state.previousStateHash) {
+          context.addIssue({ code: 'custom', path: ['detailPages', index, 'sourceStateHash'], message: 'Detail page evidence state hash must match the production completion predecessor' })
+        }
+      }
+      if (state.review.status !== 'not-started') {
+        const pageReports = state.review.pageReports
+        if (!pageReports || pageReports.length !== state.detailPages.length || new Set(pageReports.map((report) => report.productId)).size !== pageReports.length) {
+          context.addIssue({ code: 'custom', path: ['review', 'pageReports'], message: 'Review must cover every detail page exactly once' })
+        } else {
+          for (const report of pageReports) {
+            const page = state.detailPages.find((item) => item.productId === report.productId)
+            if (!page || report.pageHash !== page.outputHash) {
+              context.addIssue({ code: 'custom', path: ['review', 'pageReports'], message: 'Detail page review report must bind the exact page hash: ' + report.productId })
+            }
+          }
+          if (!state.review.assetReports) {
+            context.addIssue({ code: 'custom', path: ['review', 'assetReports'], message: 'Review requires one report for every produced asset' })
+          } else {
+            const statuses = [...state.review.assetReports.map((report) => report.status), ...pageReports.map((report) => report.status)]
+            const aggregate = statuses.includes('failed') ? 'failed' : statuses.includes('needs-human') ? 'needs-human' : 'passed'
+            if (aggregate !== state.review.status) {
+              context.addIssue({ code: 'custom', path: ['review', 'status'], message: 'Aggregate review status must match all asset reports and detail page reports' })
+            }
+          }
+        }
+      } else if (state.review.pageReports && state.review.pageReports.length > 0) {
+        context.addIssue({ code: 'custom', path: ['review', 'pageReports'], message: 'Detail page review reports are only allowed after review completes' })
+      }
+    }
+  } else {
+    if (state.detailPages !== undefined) {
+      context.addIssue({ code: 'custom', path: ['detailPages'], message: 'Detail page evidence requires a bound delivery platform' })
+    }
+    if (state.review.pageReports !== undefined) {
+      context.addIssue({ code: 'custom', path: ['review', 'pageReports'], message: 'Detail page review reports require a bound delivery platform' })
+    }
   }
   if (['review', 'packaging', 'completed'].includes(effectivePhase)) {
     for (const productId of productIds) {
@@ -1168,6 +1295,8 @@ export interface IntakeVerifiedSourceImagesOptions {
 
 export interface TransitionAgentTaskOptions {
   readonly storageKey?: Uint8Array | string | undefined
+  /** Exact custom answers the native host UI returned for the currently asked questions; never sourced from model tool arguments. */
+  readonly trustedHostCustomAnswers?: Readonly<Record<string, string>> | undefined
 }
 
 export interface RestoreAgentTaskStateOptions {
@@ -1457,7 +1586,10 @@ export async function runAgentProduction(
       ? undefined
       : agentPolishRecordSchema.parse(produced.polish)
     const productionExecution = Array.isArray(produced) ? execution : produced.execution ?? execution
-    const verifiedExecution = productionExecution ? verifyAgentProductionExecution(productionExecution, assets) : undefined
+    if (!productionExecution && deliveryHasExplicitProcessingRoute(current.delivery)) {
+      throw new Error('Explicit delivery processing routes require production execution evidence')
+    }
+    const verifiedExecution = productionExecution ? verifyAgentProductionExecution(productionExecution, assets, current.delivery) : undefined
     assertAgentAssetsMatchDelivery(current.delivery, assets)
     for (const group of current.groups) {
       if (!assets.some((asset) => asset.productId === group.productId)) throw new Error('Production did not produce an asset for product group: ' + group.productId)
@@ -1551,8 +1683,8 @@ export type AgentTaskEvent =
   | { type: 'answers-submitted'; answers: Record<string, string> }
   | { type: 'production-started' }
   | { type: 'production-restarted' }
-  | { type: 'production-completed'; productionRun: VerifiedAgentProductionRun }
-  | { type: 'review-completed'; status: 'passed' | 'failed' | 'needs-human'; reason?: string; assetReports?: z.infer<typeof agentAssetReviewReportSchema>[]; checkedAt?: string; reviewer?: 'local-rules' | 'vision-ai' | 'human' }
+  | { type: 'production-completed'; productionRun: VerifiedAgentProductionRun; detailPages?: AgentDetailPageEvidence[] }
+  | { type: 'review-completed'; status: 'passed' | 'failed' | 'needs-human'; reason?: string; assetReports?: z.infer<typeof agentAssetReviewReportSchema>[]; pageReports?: AgentDetailPageReviewReport[]; checkedAt?: string; reviewer?: 'local-rules' | 'vision-ai' | 'human' }
   | { type: 'readiness-evaluated'; readiness: AgentPublishReadiness }
   | { type: 'package-created'; manifest: VerifiedAgentPackageManifest; learningReceipt: AgentLearningReceipt }
   | { type: 'failed'; code: string; message: string }
@@ -1567,9 +1699,11 @@ function agentPublishReadinessInput(state: AgentTaskState, now: string): Paramet
     review: {
       status: state.review.status,
       ...(state.review.assetReports ? { assetReports: state.review.assetReports } : {}),
+      ...(state.review.pageReports ? { pageReports: state.review.pageReports } : {}),
     },
     productionAttempt: state.productionAttempt,
     assetHashes: Object.fromEntries(state.assets.map((asset) => [asset.assetId, asset.hash])),
+    ...(state.detailPages ? { detailPages: state.detailPages } : {}),
     now,
   }
 }
@@ -1654,6 +1788,7 @@ function assertTransitionAllowed(state: AgentTaskState, event: AgentTaskEvent): 
       break
     case 'production-started':
       if (state.phase !== 'direction-selection') throw new Error('Production can only start after direction selection')
+      assertPlatformBoundForWorkflowDelivery(state.delivery)
       assertConfirmedSkuPlans(state)
       break
     case 'production-restarted':
@@ -1666,9 +1801,18 @@ function assertTransitionAllowed(state: AgentTaskState, event: AgentTaskEvent): 
       break
     case 'production-completed':
       if (state.phase !== 'production') throw new Error('Assets can only complete during production')
+      assertPlatformBoundForWorkflowDelivery(state.delivery)
+      if (state.delivery?.platform) {
+        if (!Array.isArray(event.detailPages) || event.detailPages.length === 0) {
+          throw new Error('Production completion requires detail page evidence for every delivery product')
+        }
+      } else if (event.detailPages !== undefined && event.detailPages.length > 0) {
+        throw new Error('Detail page evidence requires a delivery plan with a bound platform')
+      }
       break
     case 'review-completed': {
       if (state.phase !== 'review') throw new Error('Review can only complete after production')
+      assertPlatformBoundForWorkflowDelivery(state.delivery)
       if (event.assetReports === undefined) throw new Error('Review requires one report for every produced asset')
       const reportIds = event.assetReports.map((report) => report.assetId)
       const assetIds = state.assets.map((asset) => asset.assetId)
@@ -1676,10 +1820,32 @@ function assertTransitionAllowed(state: AgentTaskState, event: AgentTaskEvent): 
         || assetIds.some((assetId) => !reportIds.includes(assetId))) {
         throw new Error('Review reports must cover every produced asset exactly once')
       }
-      const aggregateStatus = event.assetReports.some((report) => report.status === 'failed')
+      if (state.delivery?.platform) {
+        if (!state.detailPages || state.detailPages.length === 0) throw new Error('Review requires frozen detail page evidence for every product')
+        if (!Array.isArray(event.pageReports)) throw new Error('Review requires one report for every detail page')
+        const pageIds = event.pageReports.map((report) => report.productId)
+        const detailProductIds = state.delivery.products.map((product) => product.productId)
+        if (new Set(pageIds).size !== pageIds.length || pageIds.length !== detailProductIds.length
+          || detailProductIds.some((productId) => !pageIds.includes(productId))) {
+          throw new Error('Review page reports must cover every detail page exactly once')
+        }
+        for (const report of event.pageReports) {
+          const page = state.detailPages.find((item) => item.productId === report.productId)
+          if (!page || report.pageHash !== page.outputHash) {
+            throw new Error('Review page report must bind the exact detail page hash: ' + report.productId)
+          }
+        }
+      } else if (event.pageReports !== undefined && event.pageReports.length > 0) {
+        throw new Error('Detail page review reports require a delivery plan with a bound platform')
+      }
+      const statuses = [
+        ...event.assetReports.map((report) => report.status),
+        ...(state.delivery?.platform ? (event.pageReports ?? []).map((report) => report.status) : []),
+      ]
+      const aggregateStatus = statuses.includes('failed')
         ? 'failed'
-        : event.assetReports.some((report) => report.status === 'needs-human') ? 'needs-human' : 'passed'
-      if (event.status !== aggregateStatus) throw new Error('Aggregate review status must match all asset reports')
+        : statuses.includes('needs-human') ? 'needs-human' : 'passed'
+      if (event.status !== aggregateStatus) throw new Error('Aggregate review status must match all asset reports and detail page reports')
       break
     }
     case 'readiness-evaluated':
@@ -1864,8 +2030,15 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       assertVerifiedDirectionSampleReviews(event.reviews)
       {
         const group = next.groups.find((item) => item.productId === event.productId)!
-        if (group.sourceImageIds.length !== 1) throw new Error('Deterministic direction sample scoring requires exactly one source image')
-        const source = next.sourceImages.find((item) => item.id === group.primaryImageId)
+        const selectedSourceImageId = event.evidence.sourceImageId
+          ?? (group.sourceImageIds.length === 1 ? group.sourceImageIds[0] : undefined)
+        if (!selectedSourceImageId) {
+          throw new Error('Direction sample evidence requires a selected source image for multi-source product groups')
+        }
+        if (!group.sourceImageIds.includes(selectedSourceImageId)) {
+          throw new Error('Direction sample selected source image does not belong to the product group: ' + selectedSourceImageId)
+        }
+        const source = next.sourceImages.find((item) => item.id === selectedSourceImageId)
         const binding = verifiedSampleReviewBindings.get(event.reviews)
         if (!source || !binding || binding.sourceImageHash !== source.hash
           || binding.candidateIds.length !== candidates.length
@@ -1932,6 +2105,9 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       // Zod preserves explicitly present optional keys whose value is undefined; JSON state does not.
       // Normalize through JSON before signing so canonical HMAC input and restored bytes agree.
       const delivery = agentDeliveryContractSchema.parse(JSON.parse(JSON.stringify(agentDeliveryContractSchema.parse(event.delivery))) as unknown)
+      if (!delivery.platform && delivery.products.some((product) => product.imagePlan.items.some((item) => item.workflowId !== undefined))) {
+        throw new Error('Delivery with an explicit generation workflow requires an explicit platform before signing')
+      }
       assertAgentDeliveryMatchesState(delivery, {
         groups: next.groups,
         sourceImages: next.sourceImages,
@@ -1964,16 +2140,22 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
         if (!questionIds.has(answerId)) throw new Error('Answer references an unknown blocking question: ' + answerId)
       }
       for (const question of next.blockingQuestions) {
-        const answer = event.answers[question.id]?.trim()
+        const rawAnswer = Object.hasOwn(event.answers, question.id) ? event.answers[question.id] : undefined
+        const answer = typeof rawAnswer === 'string' ? rawAnswer.trim() : undefined
         if (question.required && !answer) throw new Error('A required blocking question was not answered: ' + question.id)
-        if (question.choices && answer && !question.choices.includes(answer)) throw new Error('Answer is not an allowed choice: ' + question.id)
+        if (question.choices && answer && !question.choices.includes(answer)) {
+          const trusted = options.trustedHostCustomAnswers && Object.hasOwn(options.trustedHostCustomAnswers, question.id)
+            ? options.trustedHostCustomAnswers[question.id]
+            : undefined
+          if (typeof trusted !== 'string' || trusted.trim() !== answer) throw new Error('Answer is not an allowed choice: ' + question.id)
+        }
       }
       for (const [answerId, answer] of Object.entries(event.answers)) {
-        if (next.answers[answerId] !== undefined && next.answers[answerId] !== answer) {
+        if (Object.hasOwn(next.answers, answerId) && next.answers[answerId] !== answer) {
           throw new Error('A submitted answer cannot overwrite prior explicit evidence: ' + answerId)
         }
       }
-      if (next.understanding?.answersRevision !== undefined && next.understanding.answersRevision >= Object.keys(next.answers).length + Object.keys(event.answers).filter((id) => next.answers[id] === undefined).length) {
+      if (next.understanding?.answersRevision !== undefined && next.understanding.answersRevision >= Object.keys(next.answers).length + Object.keys(event.answers).filter((id) => !Object.hasOwn(next.answers, id)).length) {
         throw new Error('Repeated answers cannot trigger another reanalysis')
       }
       next.answers = { ...next.answers, ...event.answers }
@@ -2002,6 +2184,7 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       next.review = { status: 'not-started', assetIds: [] }
       delete next.publishReadiness
       delete next.failure
+      delete next.detailPages
       if (next.delivery) next.delivery = bindAgentDeliveryAssets(next.delivery, [], 'not-started')
       break
     case 'production-restarted': {
@@ -2029,6 +2212,7 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       next.review = { status: 'not-started', assetIds: [] }
       delete next.publishReadiness
       delete next.failure
+      delete next.detailPages
       if (next.delivery) next.delivery = bindAgentDeliveryAssets(next.delivery, [], 'not-started')
       break
     }
@@ -2071,6 +2255,35 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       if (run.polish) next.polish = run.polish
       next.review = { status: 'not-started', assetIds: assets.map((asset) => asset.assetId) }
       if (next.delivery) next.delivery = bindAgentDeliveryAssets(next.delivery, assets, 'not-started')
+      if (next.delivery?.platform) {
+        const rawDetailPages = (event.detailPages ?? []).map((page) => agentDetailPageEvidenceSchema.parse(page))
+        const deliveryProductIds = next.delivery.products.map((product) => product.productId)
+        if (new Set(rawDetailPages.map((page) => page.productId)).size !== rawDetailPages.length
+          || !sameStringSet(rawDetailPages.map((page) => page.productId), deliveryProductIds)) {
+          throw new Error('Detail page evidence must cover every delivery product exactly once')
+        }
+        const sourceStateHash = agentTaskStateHash(current)
+        const productionDeliveryHash = agentDeliveryHash(current.delivery as AgentDeliveryContract)
+        const boundDeliveryHash = agentDeliveryHash(next.delivery)
+        const detailPages = rawDetailPages.map((page) => {
+          if (page.taskId !== next.taskId) throw new Error('Detail page evidence belongs to a different agent task')
+          if (page.productionAttempt !== next.productionAttempt) throw new Error('Detail page evidence production attempt does not match the current task')
+          if (page.sourceRevision !== current.revision) throw new Error('Detail page evidence source revision must match the production completion revision')
+          if (page.sourceStateHash !== sourceStateHash) throw new Error('Detail page evidence state hash does not match the production completion predecessor')
+          const normalized = page.deliveryHash === boundDeliveryHash
+            ? page
+            : page.deliveryHash === productionDeliveryHash ? { ...page, deliveryHash: boundDeliveryHash } : undefined
+          if (!normalized) throw new Error('Detail page evidence delivery hash does not match the production delivery')
+          assertAgentDetailPageEvidence(next as unknown as AgentTaskState, normalized, assets)
+          return normalized
+        })
+        next.detailPages = detailPages
+      } else {
+        if (event.detailPages !== undefined && event.detailPages.length > 0) {
+          throw new Error('Detail page evidence requires a delivery plan with a bound platform')
+        }
+        delete next.detailPages
+      }
       break
     }
     case 'review-completed':
@@ -2078,30 +2291,58 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       if (event.status === 'passed' && requiresHumanAfterPolish(next.polish)) {
         throw new Error('Review cannot pass while visual polish findings remain; mark the task needs-human')
       }
-      if (event.status === 'passed') {
-        next.phase = 'packaging'
-        next.review = {
-          status: 'passed',
-          assetIds: next.assets.map((asset) => asset.assetId),
-          attempt: next.productionAttempt,
-          ...(event.assetReports ? { assetReports: event.assetReports } : {}),
-          ...(event.checkedAt ? { checkedAt: event.checkedAt } : {}),
-          ...(event.reviewer ? { reviewer: event.reviewer } : {}),
+      {
+        const pageReports = event.pageReports === undefined ? undefined : event.pageReports.map((report) => agentDetailPageReviewReportSchema.parse(report))
+        if (next.delivery?.platform) {
+          if (!pageReports || !next.detailPages) throw new Error('Review requires detail page evidence and reports')
+          const pageIds = pageReports.map((report) => report.productId)
+          const detailIds = next.delivery.products.map((product) => product.productId)
+          if (new Set(pageIds).size !== pageIds.length || pageIds.length !== detailIds.length || detailIds.some((id) => !pageIds.includes(id))) {
+            throw new Error('Review page reports must cover every detail page exactly once')
+          }
+          for (const report of pageReports) {
+            const page = next.detailPages.find((item) => item.productId === report.productId)
+            if (!page || report.pageHash !== page.outputHash) throw new Error('Review page report must bind the exact detail page hash: ' + report.productId)
+          }
+          if (event.status === 'passed' && pageReports.some((report) => report.status !== 'passed')) {
+            throw new Error('Aggregate review status must match all asset reports and detail page reports')
+          }
+        } else if (pageReports !== undefined && pageReports.length > 0) {
+          throw new Error('Detail page review reports require a delivery plan with a bound platform')
         }
-      } else {
-        next.phase = 'failed'
-        next.review = {
-          status: event.status,
-          assetIds: next.assets.map((asset) => asset.assetId),
-          reason: event.reason ?? 'Asset review failed; packaging is blocked',
-          attempt: next.productionAttempt,
-          ...(event.assetReports ? { assetReports: event.assetReports } : {}),
-          ...(event.checkedAt ? { checkedAt: event.checkedAt } : {}),
-          ...(event.reviewer ? { reviewer: event.reviewer } : {}),
+        if (event.status === 'passed') {
+          next.phase = 'packaging'
+          next.review = {
+            status: 'passed',
+            assetIds: next.assets.map((asset) => asset.assetId),
+            attempt: next.productionAttempt,
+            ...(event.assetReports ? { assetReports: event.assetReports } : {}),
+            ...(pageReports ? { pageReports } : {}),
+            ...(event.checkedAt ? { checkedAt: event.checkedAt } : {}),
+            ...(event.reviewer ? { reviewer: event.reviewer } : {}),
+          }
+        } else {
+          next.phase = 'failed'
+          next.review = {
+            status: event.status,
+            assetIds: next.assets.map((asset) => asset.assetId),
+            reason: event.reason ?? 'Asset review failed; packaging is blocked',
+            attempt: next.productionAttempt,
+            ...(event.assetReports ? { assetReports: event.assetReports } : {}),
+            ...(pageReports ? { pageReports } : {}),
+            ...(event.checkedAt ? { checkedAt: event.checkedAt } : {}),
+            ...(event.reviewer ? { reviewer: event.reviewer } : {}),
+          }
+          next.failure = { code: event.status === 'needs-human' ? 'review-needs-human' : 'review-failed', message: event.reason ?? 'Asset review failed; packaging is blocked' }
         }
-        next.failure = { code: event.status === 'needs-human' ? 'review-needs-human' : 'review-failed', message: event.reason ?? 'Asset review failed; packaging is blocked' }
       }
-      if (next.delivery) next.delivery = bindAgentDeliveryAssets(next.delivery, next.assets, event.status)
+      if (next.delivery) {
+        next.delivery = bindAgentDeliveryAssets(next.delivery, next.assets, event.status)
+        if (next.delivery?.platform && next.detailPages) {
+          const deliveryHash = agentDeliveryHash(next.delivery)
+          next.detailPages = next.detailPages.map((page) => ({ ...page, deliveryHash }))
+        }
+      }
       break
     case 'readiness-evaluated': {
       const readiness = AgentPublishReadinessSchema.parse(event.readiness)
@@ -2311,6 +2552,7 @@ export async function buildAgentCompletePackageManifest(
     productionAttempt: current.productionAttempt,
     ...(warnings.length > 0 ? { warnings: [...warnings] } : {}),
     packageFormat: 'complete-v1',
+    ...(current.delivery?.platform ? { deliveryPlatform: current.delivery.platform.platform } : {}),
     artifacts: parsedArtifacts,
     contentsHash: verifiedContentsHash,
   })) as VerifiedAgentPackageManifest & { packageFormat: 'complete-v1' }
@@ -2742,11 +2984,17 @@ export async function restoreAgentTaskState(input: unknown, options: RestoreAgen
         if (!image) throw new Error('Direction sample reviews reference an unknown source image')
         return image
       })
-      if (sourceImages.length !== 1) {
-        throw new Error('Deterministic direction sample scoring requires exactly one source image')
+      const evidence = state.directionSampleEvidence[productId]
+      const selectedSourceImageId = evidence?.sourceImageId
+        ?? (sourceImages.length === 1 ? sourceImages[0]!.id : undefined)
+      const selectedSource = selectedSourceImageId
+        ? sourceImages.find((image) => image.id === selectedSourceImageId)
+        : undefined
+      if (!selectedSource) {
+        throw new Error('Direction sample reviews require a selected source image for multi-source product groups')
       }
       return [productId, await verifyDirectionSampleReviews(reviews, {
-        ...(sourceImages.length === 1 ? { sourceImage: sourceImages[0] } : {}),
+        sourceImage: selectedSource,
         candidates: state.directionCandidates[productId] ?? [],
       })]
     }),
@@ -2773,6 +3021,11 @@ export async function restoreAgentTaskState(input: unknown, options: RestoreAgen
   if (state.assets.length > 0) state.assets = await verifyAgentAssetReferences(state.assets) as unknown as AgentAssetReference[]
   for (const attempt of state.attempts) {
     await verifyAgentAssetReferences(attempt.assets)
+  }
+  if (state.detailPages && state.detailPages.length > 0) {
+    for (const page of state.detailPages) {
+      await verifyAgentDetailPageEvidence(state, page, state.assets)
+    }
   }
   }
   const trusted = deepFreeze(state) as AgentTaskState

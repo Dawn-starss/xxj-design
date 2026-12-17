@@ -153,6 +153,13 @@ function deliveryFor(state: AgentTaskState, status: 'passed' | 'needs-human') {
     ...delivery,
     products: delivery.products.map((product) => ({
       ...product,
+      imagePlan: {
+        ...product.imagePlan,
+        items: product.imagePlan.items.map((item) => {
+          const { workflowId: _workflowId, processingRoute: _processingRoute, ...legacyItem } = item
+          return legacyItem
+        }),
+      },
       publishChecklist: status === 'passed' ? { status, checks: [] } : { status, checks: [{ code: 'manual-check', status, message: '需要人工确认' }] },
     })),
   })

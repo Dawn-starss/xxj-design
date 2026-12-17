@@ -59,6 +59,11 @@ export interface ProduceAgentDirectionSamplesOptions {
   readonly learningContext?: ReturnType<LearningStore['getAgentLearningContext']> | undefined
   /** AI-planned candidates; the deterministic pool is used when absent. */
   readonly candidates?: readonly DirectionCandidate[] | undefined
+  /**
+   * Explicit group member whose image is sampled. Required when a product group
+   * has more than one source image; single-source groups keep the legacy default.
+   */
+  readonly sourceImageId?: string | undefined
   readonly healthcheckTimeoutMs?: number | undefined
   readonly signal?: AbortSignal | undefined
   readonly now?: (() => string) | undefined
@@ -157,9 +162,35 @@ export async function produceVerifiedAgentDirectionSampleSet(
   if (state.phase !== 'direction-sampling' && !blockedRetry) throw new Error('Direction samples can only be produced during direction sampling')
   const group = state.groups.find((item) => item.productId === productId)
   if (!group) throw new Error('Unknown product group: ' + productId)
-  if (group.sourceImageIds.length !== 1 || group.primaryImageId !== group.sourceImageIds[0]) {
+  if (group.sourceImageIds.length === 0 || !group.sourceImageIds.includes(group.primaryImageId)) {
+    throw new Error('Direction sampling product group has invalid source images')
+  }
+  if (group.sourceImageIds.length === 1 && group.primaryImageId !== group.sourceImageIds[0]) {
     throw new Error('Direction sampling requires exactly one source image per product group; multi-source groups are not silently reduced')
   }
+  if (group.sourceImageIds.length === 1
+    && options.sourceImageId !== undefined
+    && options.sourceImageId !== group.sourceImageIds[0]) {
+    throw new Error('Direction sampling sourceImageId does not belong to the product group source image set: ' + options.sourceImageId)
+  }
+  if (group.sourceImageIds.length > 1) {
+    if (options.sourceImageId === undefined || options.sourceImageId.trim().length === 0) {
+      throw new Error('Direction sampling requires an explicit sourceImageId source image selection for multi-source product groups')
+    }
+    if (!group.sourceImageIds.includes(options.sourceImageId)) {
+      throw new Error('Direction sampling sourceImageId does not belong to the product group source image set: ' + options.sourceImageId)
+    }
+  }
+  const selectedSourceImageId = group.sourceImageIds.length === 1
+    ? group.sourceImageIds[0]!
+    : options.sourceImageId!
+  const groupSources = group.sourceImageIds.map((id) => {
+    const image = state.sourceImages.find((item) => item.id === id)
+    if (!image) throw new Error('Direction sampling source image is missing: ' + id)
+    return image
+  })
+  const source = groupSources.find((image) => image.id === selectedSourceImageId)
+  if (!source) throw new Error('Direction sampling source image is missing: ' + selectedSourceImageId)
   const analysis = state.productAnalyses.find((item) => item.productId === productId)
   const profile = state.categoryProfile
   if (!analysis || !profile) throw new Error('Direction sampling requires bound product analysis and category profile')
@@ -181,6 +212,9 @@ export async function produceVerifiedAgentDirectionSampleSet(
   const workflowPath = execution?.workflowPath ?? (typeof options.workflowPath === 'function' ? await options.workflowPath() : options.workflowPath)
   const workflow = execution?.workflow ?? await loadComfyWorkflow(workflowPath)
   const usesSceneWorkflow = workflow.meta.id === 'product-scene-variants-v1' || workflow.meta.id === 'product-scene-variants-v2'
+  const processingRoute: NonNullable<AssetSpec['processingRoute']> = usesSceneWorkflow
+    ? 'mask-composite'
+    : workflow.meta.family === 'qwen-image-2.1' ? 'direct-reference-image' : 'source-preserving-img2img'
   const workflowHash = sha256(stableJson(workflow))
   const healthcheckTimeoutMs = options.healthcheckTimeoutMs ?? 10_000
   if (!Number.isSafeInteger(healthcheckTimeoutMs) || healthcheckTimeoutMs <= 0) {
@@ -215,8 +249,6 @@ export async function produceVerifiedAgentDirectionSampleSet(
     options.signal?.removeEventListener('abort', abortHealthcheck)
   }
   if (!health.ok) throw new Error('Direction sample provider healthcheck failed: ' + (health.detail ?? provider.id))
-  const source = state.sourceImages.find((image) => image.id === group.primaryImageId)
-  if (!source) throw new Error('Direction sampling source image is missing')
   const outputDirectory = resolve(options.outputDirectory)
   await mkdir(outputDirectory, { recursive: true })
   const providerOutputRoot = resolve(options.providerOutputRoot)
@@ -224,6 +256,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
   const sampleSetId = 'direction_samples_' + sha256(stableJson({
     taskId: state.taskId,
     productId,
+    sourceImageId: selectedSourceImageId,
     candidatesHash: sampleCandidatesHash(candidates),
     nonce: randomUUID(),
   })).slice(0, 24)
@@ -239,6 +272,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
   const createdAt = options.now?.() ?? new Date().toISOString()
 
   try {
+    for (const groupSource of groupSources) await verifyFileHash(groupSource.path, groupSource.hash)
     const sourceBytes = await verifyFileHash(source.path, source.hash)
     const sourceMetadata = await inspectImageBytes({ dataBase64: sourceBytes.toString('base64') })
     if (sourceMetadata.width !== source.width || sourceMetadata.height !== source.height) {
@@ -261,6 +295,8 @@ export async function produceVerifiedAgentDirectionSampleSet(
         requiredFacts: analysis.facts.filter(isConfirmedFact).map((fact) => fact.key),
         directionId: candidate.directionId,
         styleDirectionId: candidate.styleId ?? candidate.directionId,
+        workflowId: workflow.meta.id,
+        processingRoute,
         ...(usesSceneWorkflow ? { sceneVariant: sceneVariantForCandidate(candidate) } : {}),
         priority: index + 1,
       }
@@ -361,7 +397,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
       executions.push({ candidateId: candidate.id, executionId, requestHash, outputHash: imageHash })
     }
 
-    await verifyFileHash(source.path, source.hash)
+    for (const groupSource of groupSources) await verifyFileHash(groupSource.path, groupSource.hash)
     const verifiedReviews = await verifyDirectionSampleReviews(reviews, { expectedSampleSetId: sampleSetId, sourceImage: source, candidates })
     const evidence = await verifyAgentDirectionSampleEvidence({
       schemaVersion: 1,
@@ -369,7 +405,8 @@ export async function produceVerifiedAgentDirectionSampleSet(
       productId,
       sampleSetId,
       sourceImageIds: [...group.sourceImageIds],
-      sourceImageHashes: { [source.id]: source.hash },
+      sourceImageId: source.id,
+      sourceImageHashes: Object.fromEntries(groupSources.map((groupSource) => [groupSource.id, groupSource.hash])),
       analysisHash: sha256(stableJson(analysis)),
       categoryProfileHash: sha256(stableJson(profile)),
       candidatesHash: sampleCandidatesHash(candidates),
@@ -384,7 +421,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
     }, {
       taskId: state.taskId,
       productId,
-      sourceImages: [{ id: source.id, hash: source.hash }],
+      sourceImages: groupSources.map((groupSource) => ({ id: groupSource.id, hash: groupSource.hash })),
       analysis,
       categoryProfile: profile,
       candidates,

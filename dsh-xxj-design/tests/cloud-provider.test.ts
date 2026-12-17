@@ -131,3 +131,29 @@ test('CloudProvider counts cloud usage and caches by idempotency key', async () 
   assert.equal(calls, 1)
   assert.equal(provider.getCallCount(), 1)
 })
+
+test('CloudProvider rejects explicit local processing routes and local workflow pins before transport', async () => {
+  let calls = 0
+  const provider = new CloudProvider({ id: 'seedream', model: 'seedream-test', transport: { generate: async () => { calls += 1; return generated } } })
+  const explicit = request()
+  explicit.assetSpec = { ...explicit.assetSpec, processingRoute: 'direct-reference-image', workflowId: 'qwen-image-2.1-direct-v1' }
+  await assert.rejects(provider.generate(explicit, {}), /explicit local image-processing route/)
+  const qwen = request()
+  qwen.workflowId = 'qwen-image-2.1-direct-v1'
+  await assert.rejects(provider.generate(qwen, {}), /local processing workflow/)
+  const scene = request()
+  scene.assetSpec = {
+    ...scene.assetSpec,
+    sceneVariant: {
+      key: 'studio', sceneId: 'neutral-studio', sceneDirection: 'studio', lightingDirection: 'soft',
+      compositionId: 'center', compositionDirection: 'centered', productScale: 0.6, denoise: 0.5,
+    },
+  }
+  await assert.rejects(provider.generate(scene, {}), /local scene\/mask variant/)
+  assert.equal(calls, 0)
+  const legacy = request()
+  legacy.workflowId = 'product-fidelity-v1'
+  legacy.assetSpec = { ...legacy.assetSpec, workflowId: 'product-fidelity-v1' }
+  await provider.generate(legacy, {})
+  assert.equal(calls, 1)
+})

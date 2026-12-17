@@ -100,4 +100,107 @@ test('the AI module plan schema is strict and requires at least one slot', () =>
   const plan = validPlan()
   plan.slots[0]!.category = 'banner'
   assert.equal(aiModulePlanSchema.safeParse(plan).success, false)
+  const withSource = validPlan()
+  withSource.slots[0]!.sourceImageId = 'source-1'
+  assert.equal(aiModulePlanSchema.safeParse(withSource).success, true)
+  withSource.slots[0]!.sourceImageId = '   '
+  assert.equal(aiModulePlanSchema.safeParse(withSource).success, false)
+})
+
+const verifiedSources = [
+  { id: 'source-1', path: '/tmp/source-1.png', hash: 'a'.repeat(64), width: 800, height: 800 },
+  { id: 'source-2', path: '/tmp/source-2.png', hash: 'b'.repeat(64), width: 1200, height: 1600 },
+  { id: 'source-3', path: '/tmp/source-3.png', hash: 'c'.repeat(64), width: 900, height: 900 },
+]
+const factsWithSources: ProductFacts = { ...facts, sourceImages: verifiedSources }
+const matrixSources = verifiedSources.map(({ id, width, height }) => ({ id, width, height }))
+
+test('a source-less AI module plan keeps legacy outline shape and deterministic round-robin parity', () => {
+  const result = planModuleOutline({ config, facts: factsWithSources, profile, plan: validPlan() })
+  assert.equal(result.source, 'ai')
+  assert.ok(result.outline!.every((slot) => !Object.hasOwn(slot, 'sourceImageId')))
+
+  const withOutline = planAssetMatrix({
+    config,
+    sources: matrixSources,
+    platform,
+    moduleOutline: result.outline,
+  })
+  const withoutOutline = planAssetMatrix({ config, sources: matrixSources, platform })
+  assert.deepEqual(withOutline.slots.map((slot) => slot.sourceImageId), ['source-1', 'source-2', 'source-3', 'source-1', 'source-2'])
+  assert.deepEqual(withOutline.slots.map((slot) => slot.sourceImageId), withoutOutline.slots.map((slot) => slot.sourceImageId))
+})
+
+test('a valid AI sourceImageId is preserved and used only for its corresponding slot', () => {
+  const plan = validPlan()
+  plan.slots[0]!.sourceImageId = 'source-3'
+  plan.slots[3]!.sourceImageId = 'source-2'
+  const result = planModuleOutline({ config, facts: factsWithSources, profile, plan })
+  assert.equal(result.source, 'ai')
+  assert.deepEqual(result.outline!.map((slot) => slot.sourceImageId), ['source-3', undefined, undefined, 'source-2', undefined])
+
+  const matrix = planAssetMatrix({
+    config,
+    sources: matrixSources,
+    platform,
+    moduleOutline: result.outline,
+  })
+  // Absent slots keep the existing round-robin order; explicit slots use their own verified source.
+  assert.deepEqual(matrix.slots.map((slot) => slot.sourceImageId), ['source-3', 'source-1', 'source-2', 'source-2', 'source-3'])
+})
+
+test('explicit source descriptors may be supplied without facts.sourceImages', () => {
+  const plan = validPlan()
+  plan.slots[1]!.sourceImageId = 'source-9'
+  const result = planModuleOutline({
+    config,
+    facts: { ...facts, sourceImages: [] },
+    profile,
+    plan,
+    sourceImages: [{ id: 'source-9', width: 640, height: 640 }],
+  })
+  assert.equal(result.source, 'ai')
+  assert.equal(result.outline![1]!.sourceImageId, 'source-9')
+})
+
+test('foreign, unknown or malformed sources fail the AI plan closed to the safe fallback', () => {
+  const cases: Array<[(plan: ReturnType<typeof validPlan>) => void, ProductFacts, RegExp]> = [
+    [(plan) => { plan.slots[0]!.sourceImageId = 'foreign-source' }, factsWithSources, /unknown or foreign source image/i],
+    [(plan) => { plan.slots[0]!.sourceImageId = 'source-2' }, { ...facts, sourceImages: [verifiedSources[0]!] }, /unknown or foreign source image/i],
+    [(plan) => { plan.slots[0]!.sourceImageId = 'source-1' }, { ...facts, sourceImages: [] }, /unknown or foreign source image/i],
+    [(plan) => { plan.slots[0]!.sourceImageId = 'source-1' }, { ...facts, sourceImages: [verifiedSources[0]!, verifiedSources[0]!] }, /duplicate source image id/i],
+    [(plan) => { plan.slots[0]!.sourceImageId = 'source-1' }, { ...facts, sourceImages: [{ ...verifiedSources[0]!, width: 0 }] }, /invalid width/i],
+  ]
+  for (const [mutate, sourceFacts, expected] of cases) {
+    const plan = validPlan()
+    mutate(plan)
+    const result = planModuleOutline({ config, facts: sourceFacts, profile, plan })
+    assert.equal(result.source, 'fallback')
+    assert.equal(result.outline, undefined)
+    assert.match(result.fallbackReason ?? '', expected)
+  }
+})
+
+test('the asset matrix rejects a tampered or foreign outline sourceImageId', () => {
+  const plan = validPlan()
+  plan.slots[0]!.sourceImageId = 'source-1'
+  const outline = planModuleOutline({ config, facts: factsWithSources, profile, plan }).outline!
+  const tampered = (sourceImageId: unknown) => outline.map((slot, index) => index === 0 ? { ...slot, sourceImageId } : slot) as unknown as typeof outline
+
+  assert.throws(() => planAssetMatrix({
+    config,
+    sources: [{ id: 'source-2', width: 800, height: 800 }],
+    platform,
+    moduleOutline: outline,
+  }), /unknown or foreign source image/i)
+  for (const bad of ['', '   ', ' source-1 ', null, 42]) {
+    assert.throws(() => planAssetMatrix({
+      config,
+      sources: matrixSources,
+      platform,
+      moduleOutline: tampered(bad),
+    }), /sourceImageId|verified source image/i)
+  }
+  const valid = planAssetMatrix({ config, sources: matrixSources, platform, moduleOutline: outline })
+  assert.equal(valid.slots[0]!.sourceImageId, 'source-1')
 })

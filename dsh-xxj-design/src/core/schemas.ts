@@ -195,6 +195,14 @@ export const sceneVariantSchema = z.object({
   denoise: z.number().min(0).max(1),
 }).strict()
 
+export const processingRouteSchema = z.enum([
+  'direct-reference-image',
+  'source-preserving-img2img',
+  'source-preserving-layout',
+  'mask-composite',
+  'white-background-composite',
+])
+
 export const assetSpecSchema = z.object({
   id: nonEmptyString,
   kind: assetKindSchema,
@@ -210,6 +218,8 @@ export const assetSpecSchema = z.object({
   directionId: nonEmptyString.optional(),
   moduleId: nonEmptyString.optional(),
   layoutId: nonEmptyString.optional(),
+  workflowId: nonEmptyString.optional(),
+  processingRoute: processingRouteSchema.optional(),
   sceneVariant: sceneVariantSchema.optional(),
   priority: nonNegativeInt,
 }).strict()

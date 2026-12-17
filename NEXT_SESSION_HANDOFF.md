@@ -1,6 +1,16 @@
 # 交接文档：从这里继续
 
-更新：2026-12-12
+更新：2026-12-17
+
+## 0. 当前指令与状态（优先于下方历史快照）
+
+- 当前产品目标以 `IMPLEMENTATION_PLAN.md` §2.1 为准：从一张或多张普通商品照出发，经多模态理解、主图/详情规划、AI 提示词、ComfyUI 或获授权 Provider 生成、排版审核，交付一套可直接用于商品页的资产；不是只生成单张图。
+- 用户已在外部 DeepSeek App + ComfyUI + Qwen-Image-2.1 验证过原图直出效果，并表示 ComfyUI 中存在更精细的可选抠图工具。该成功工作流尚未集成进仓库；插件目前没有 Qwen 专用工作流契约，不能据此宣称已支持。
+- 默认先验证用户已调通的人工工作流接入，原图直出优先、ComfyUI 现成抠图按需执行；不以 `workflowMode=adaptive` 为前置，也不让 AI 自由构图节点图作为首个切片。适配与正式电商套图纵向样板是后续执行重点。
+- 2026-12-17 用户报告：插件加载无报错、同图同要求任务隔离与常规删除成功、本地生成通过；完整主图+详情交付和 Host 中断后的 staging 收据恢复未做 Desktop 验收。
+- 最近一次全量离线验证（2026-12-17，本分支）：核心 749 项中 748 pass、0 fail、1 skip，耗时 516,897 ms（约 8 分 37 秒）；与此前同一核心全量约 46 分 39 秒相比，约减少 81.5%。该 skip 是构建后私有 Sharp 子进程运行用例；因此仍不能声称满足 WORK_PLAN 的 0 skip 基线。Host 325/325、preset 4/4；核心 typecheck/build、Host 语法检查与 `git diff --check` 通过。staging 恢复专项离线测试覆盖有效/损坏/错任务/身份替换等场景。
+- 测试开发提速分支 `perf/test-feedback-mvp-scope`：核心测试 preload 在每个 test worker 结束时调用 `disposeImageRuntime()`；`npm test` 仍是完整串行测试，定向测试用法为 `npm run test:targeted -- tests/<name>.test.ts`。该 preload 定向测试已通过；全量 runner 已验证，避免逐文件累积 60 秒 idle 尾巴。
+- 以下章节保留历史开发记录和决策，不得覆盖其历史证据；若与本节或 `IMPLEMENTATION_PLAN.md` §2.1 的当前目标冲突，以当前指令为准。
 
 ## 1. 先读这段
 

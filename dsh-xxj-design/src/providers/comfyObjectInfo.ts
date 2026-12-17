@@ -32,14 +32,28 @@ export function verifyWorkflowAgainstObjectInfo(workflow: ComfyWorkflowDefinitio
     throw new Error('ComfyUI is missing workflow node classes: ' + missingClasses.join(', '))
   }
   for (const node of Object.values(workflow.prompt)) {
-    if (node.class_type !== 'CheckpointLoaderSimple') continue
-    const checkpoint = node.inputs.ckpt_name
-    if (typeof checkpoint !== 'string' || checkpoint.length === 0) {
-      throw new Error('ComfyUI workflow checkpoint binding is empty')
+    const modelInput = node.class_type === 'UnetLoaderGGUF' ? 'unet_name'
+      : node.class_type === 'CLIPLoaderGGUF' ? 'clip_name'
+        : node.class_type === 'VAELoader' ? 'vae_name'
+          : node.class_type === 'LoadBackgroundRemovalModel' ? 'bg_removal_name' : undefined
+    if (modelInput) {
+      const modelName = node.inputs[modelInput]
+      if (typeof modelName !== 'string' || modelName.length === 0) {
+        throw new Error('ComfyUI workflow ' + node.class_type + ' model binding is empty')
+      }
+      const installed = requiredChoices(objectInfo[node.class_type], modelInput, 0)
+      if (installed && !installed.includes(modelName)) {
+        throw new Error('ComfyUI model is not installed for ' + node.class_type + ': ' + modelName)
+      }
     }
-    const installed = requiredChoices(objectInfo[node.class_type], 'ckpt_name', 0)
+    if (node.class_type !== 'CheckpointLoaderSimple') continue;
+    const checkpoint = node.inputs.ckpt_name;
+    if (typeof checkpoint !== 'string' || checkpoint.length === 0) {
+      throw new Error('ComfyUI workflow checkpoint binding is empty');
+    }
+    const installed = requiredChoices(objectInfo[node.class_type], 'ckpt_name', 0);
     if (installed && !installed.includes(checkpoint)) {
-      throw new Error('ComfyUI checkpoint is not installed: ' + checkpoint)
+      throw new Error('ComfyUI checkpoint is not installed: ' + checkpoint);
     }
   }
 }

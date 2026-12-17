@@ -55,6 +55,8 @@ export interface SampleAgentDirectionsToolInput {
   readonly taskId: string
   readonly expectedRevision: number
   readonly productId: string
+  /** Explicit source for multi-image product groups; single-source groups default to their sole image. */
+  readonly sourceImageId?: string | undefined
   /** AI direction plan injected by the host session-model adapter; validated by the planner. */
   readonly directionPlan?: unknown
 }
@@ -82,6 +84,8 @@ export const sampleAgentDirectionsInputSchema = z.object({
   taskId: z.string().regex(/^agent_task_[a-f0-9]{24}$/),
   expectedRevision: z.number().int().nonnegative(),
   productId: z.string().min(1),
+  /** Required for multi-source groups; verified by the sample producer against the group. */
+  sourceImageId: z.string().min(1).optional(),
   /** Optional AI direction plan injected by the host session-model adapter; validated by the planner. */
   directionPlan: z.unknown().optional(),
 }).strict()
@@ -550,6 +554,7 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
             candidates: planned.candidates,
             healthcheckTimeoutMs: options.healthcheckTimeoutMs,
             signal: context?.signal,
+            sourceImageId: parsed.sourceImageId,
             now: () => at,
           })
           producedSampleSetId = produced.sampleSetId
@@ -622,7 +627,11 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
               imagePath: join(finalDirectory, basename(review.imagePath)),
             }))
             const group = latest.groups.find((item) => item.productId === parsed.productId)!
-            const sourceImage = latest.sourceImages.find((image) => image.id === group.primaryImageId)!
+            const selectedSourceImageId = produced.evidence.sourceImageId ?? group.primaryImageId
+            const sourceImage = latest.sourceImages.find((image) => image.id === selectedSourceImageId)
+            if (!sourceImage || !group.sourceImageIds.includes(selectedSourceImageId)) {
+              throw new Error('Direction sample evidence selected a source outside the verified product group: ' + parsed.productId)
+            }
             const verifiedPublishedReviews = await verifyDirectionSampleReviews(publishedReviews, {
               expectedSampleSetId: produced.sampleSetId,
               sourceImage,

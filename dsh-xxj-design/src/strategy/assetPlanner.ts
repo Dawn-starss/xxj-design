@@ -1,6 +1,7 @@
 import { sha256 } from '../core/hash.ts'
+import { assertAssetProcessingRoute } from '../core/processingRoute.ts'
 import { assetSpecSchema } from '../core/schemas.ts'
-import type { AssetSpec, CategoryProfile, ProductFacts, SceneVariant } from '../core/types.ts'
+import type { AssetSpec, CategoryProfile, ImageProcessingRoute, ProductFacts, SceneVariant } from '../core/types.ts'
 import { getSceneVariantForRole } from './scenePlan.ts'
 
 export interface PlanAssetsOptions {
@@ -11,6 +12,8 @@ export interface PlanAssetsOptions {
   subline?: string
   preferredStyleDirectionId?: string
   sceneVariants?: boolean
+  /** Omitted/`null` leaves non-white assets unpinned for legacy/stateless callers; orchestrator passes the explicit route. */
+  processingRoute?: Exclude<ImageProcessingRoute, 'white-background-composite'> | null
 }
 
 function createAssetId(productId: string, role: string, sceneVariant?: SceneVariant): string {
@@ -43,10 +46,24 @@ export function planAssets(facts: ProductFacts, profile: CategoryProfile, option
   let priority = 0
 
   const add = (role: string, kind: AssetSpec['kind'], width: number, height: number, salesTask: string): void => {
-    const sceneVariant = options.sceneVariants && role !== 'white-background'
-      ? getSceneVariantForRole(role)
+    const requestedRoute = options.processingRoute ?? undefined
+    const wantsMaskRoute = options.sceneVariants || requestedRoute === 'mask-composite'
+    const sceneVariant = wantsMaskRoute && role !== 'white-background'
+      ? getSceneVariantForRole(role) ?? getSceneVariantForRole(kind === 'detail' ? 'detail-facts' : 'main-square')
       : undefined
-    assets.push(assetSpecSchema.parse({
+    const processingRoute: ImageProcessingRoute | undefined = role === 'white-background'
+      ? 'white-background-composite'
+      : wantsMaskRoute ? 'mask-composite'
+        : requestedRoute
+    if (wantsMaskRoute && requestedRoute && requestedRoute !== 'mask-composite') {
+      throw new Error('sceneVariants requires the explicit mask-composite processing route')
+    }
+    const workflowId = processingRoute === 'direct-reference-image'
+      ? 'qwen-image-2.1-direct-v1'
+      : processingRoute === 'source-preserving-img2img'
+        ? 'product-fidelity-v1'
+        : processingRoute === 'mask-composite' ? 'product-scene-variants-v2' : undefined
+    const asset = assetSpecSchema.parse({
       id: createAssetId(facts.productId, role, sceneVariant),
       kind,
       role,
@@ -57,9 +74,13 @@ export function planAssets(facts: ProductFacts, profile: CategoryProfile, option
       requiredFacts: stableFacts,
       styleDirectionId: options.preferredStyleDirectionId ?? 'sharp-clean-editorial',
       priority,
+      ...(processingRoute ? { processingRoute } : {}),
+      ...(workflowId ? { workflowId } : {}),
       ...(role === 'white-background' ? {} : copy),
       ...(sceneVariant ? { sceneVariant } : {}),
-    }))
+    })
+    assertAssetProcessingRoute(asset)
+    assets.push(asset)
     priority += 1
   }
 

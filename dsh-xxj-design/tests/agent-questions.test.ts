@@ -8,7 +8,7 @@ import { getCategoryProfile } from '../src/category/profile.ts'
 import { sha256 } from '../src/core/hash.ts'
 import { createAgentTaskState, transitionAgentTask, type AgentSourceImage, type AgentTaskState, type BlockingQuestion, type ProductGroup } from '../src/agent/interaction.ts'
 import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
-import { createAgentQuestionTools } from '../src/tools/agentQuestions.ts'
+import { askAgentUserOnceInputSchema, createAgentQuestionTools, submitAgentUserAnswersInputSchema } from '../src/tools/agentQuestions.ts'
 import { createAgentSkuTools } from '../src/tools/agentSku.ts'
 
 const now = '2026-12-03T00:00:00.000Z'
@@ -177,5 +177,95 @@ test('analysis questions may be reworded but must ask the same understanding que
   assert.equal(asked.blockingQuestions.length, 1)
   assert.equal(asked.blockingQuestions[0]?.id, 'understanding-product-type-0')
   assert.equal(asked.blockingQuestions[0]?.question, '这条珍珠链在商品里是作为手链还是项链销售？（影响标题与类目）')
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('analysis questions keep canonical choices and accept only explicit trusted custom answers', async (t) => {
+  const sourcePath = join(fixtureDir, 'choice-source.png')
+  writeFileSync(sourcePath, sourcePng)
+  const source: AgentSourceImage = { id: 'source-1', path: sourcePath, hash: sha256(sourcePng), width: 24, height: 24 }
+  const initial = await createAgentTaskState({ sourceImages: [source], now, storageKey })
+  const grouped = transitionAgentTask(initial, {
+    type: 'products-grouped',
+    groups: [{ id: 'group-1', productId: 'product-1', sourceImageIds: [source.id], primaryImageId: source.id, status: 'grouped' }],
+  }, now, { storageKey })
+  const requirements = {
+    platform: 'taobao', audience: 'buyers', brandTone: 'clear', scenes: ['product page'], priceBand: 'mid', intendedUse: 'listing',
+    restrictions: [], authorization: { cloudProcessing: false, budgetCny: 0, privacyAcknowledged: true }, assumptions: [],
+  }
+  const withRequirements = transitionAgentTask(grouped, { type: 'requirements-updated', requirements }, now, { storageKey })
+  const understanding = {
+    requirements,
+    observations: [{
+      productId: 'product-1', productType: '发夹', quantity: 1, colors: [], materialClues: [], structuralFeatures: [],
+      accessories: [], packaging: [], skuRelations: [], observations: [{ text: '发夹', evidenceRefs: ['source:source-1'] }], uncertainties: [],
+    }],
+    facts: [],
+    grouping: [{ productId: 'product-1', sourceImageIds: ['source-1'], primaryImageId: 'source-1' }],
+    conflicts: [],
+    questions: [{ code: 'color', kind: 'product-fact' as const, question: '发夹主体是什么颜色？', required: true, choices: ['红色', '黑色'] }],
+    model: 'test/vision', source: 'ai' as const, analyzedSourceHashes: { 'source-1': sha256(sourcePng) }, answersRevision: 0,
+  }
+  const analysis = transitionAgentTask(withRequirements, { type: 'understanding-recorded', understanding }, now, { storageKey })
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'choice-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  await store.save(initial)
+  await store.save(grouped)
+  await store.save(withRequirements)
+  await store.save(analysis)
+  const tools = createAgentQuestionTools({ stateDirectory: directory, storageKey, anchor, now: () => now })
+
+  await assert.rejects(tools.askAgentUserOnce.execute({
+    taskId: analysis.taskId, expectedRevision: analysis.revision,
+    questions: [{
+      id: 'understanding-color-0', code: 'color', kind: 'product-fact',
+      question: '发夹主体是什么颜色？', required: true, choices: ['红色'],
+    }],
+  }), /expected understanding-color-0 with choices 红色 \/ 黑色/)
+
+  // Extra model options and model-supplied answer fields cannot change the canonical offer.
+  const asked = await tools.askAgentUserOnce.execute({
+    taskId: analysis.taskId, expectedRevision: analysis.revision,
+    questions: [{
+      id: 'understanding-color-0', productId: 'product-1', code: 'color', kind: 'product-fact',
+      question: '发夹主体颜色？', required: true, choices: ['红色', '黑色', '白色'], answer: '白色',
+    }],
+  })
+  assert.deepEqual(asked.blockingQuestions, [{
+    id: 'understanding-color-0', code: 'color', kind: 'product-fact',
+    question: '发夹主体是什么颜色？', required: true, choices: ['红色', '黑色'],
+  }])
+  const cold = await new FileAgentTaskStateStore({ directory, storageKey, anchor }).load(analysis.taskId)
+  assert.deepEqual(cold.blockingQuestions, asked.blockingQuestions)
+
+  // The model input cannot carry trusted authorization through arguments.
+  assert.equal(askAgentUserOnceInputSchema.safeParse({
+    taskId: analysis.taskId, expectedRevision: analysis.revision,
+    questions: [{ ...asked.blockingQuestions[0]!, trustedHostCustomAnswers: { 'understanding-color-0': '白色' } }],
+  }).success, false)
+  assert.equal(submitAgentUserAnswersInputSchema.safeParse({
+    taskId: analysis.taskId, expectedRevision: asked.revision, answers: { 'understanding-color-0': '白色' },
+    trustedHostCustomAnswers: { 'understanding-color-0': '白色' },
+  }).success, false)
+
+  // Without explicit host trust the choice gate stays closed, and a mismatched trust value
+  // cannot authorize a different answer.
+  await assert.rejects(tools.submitAgentUserAnswers.execute({
+    taskId: analysis.taskId, expectedRevision: asked.revision, answers: { 'understanding-color-0': '白色' },
+  }), /not an allowed choice/)
+  await assert.rejects(tools.submitAgentUserAnswers.execute({
+    taskId: analysis.taskId, expectedRevision: asked.revision, answers: { 'understanding-color-0': '白色' },
+  }, { trustedHostCustomAnswers: { 'understanding-color-0': '米白色' } }), /not an allowed choice/)
+
+  const submitted = await tools.submitAgentUserAnswers.execute({
+    taskId: analysis.taskId, expectedRevision: asked.revision, answers: { 'understanding-color-0': '白色' },
+  }, { trustedHostCustomAnswers: { 'understanding-color-0': '白色' } })
+  assert.equal(submitted.phase, 'analysis')
+  assert.deepEqual(submitted.answers, { 'understanding-color-0': '白色' })
+  assert.deepEqual(submitted.blockingQuestions, [])
+  const submittedCold = await new FileAgentTaskStateStore({ directory, storageKey, anchor }).load(analysis.taskId)
+  assert.deepEqual(submittedCold.answers, { 'understanding-color-0': '白色' })
+  assert.deepEqual(submittedCold.blockingQuestions, [])
   t.after(() => rmSync(directory, { recursive: true, force: true }))
 })

@@ -4,6 +4,18 @@ import { sha256 } from '../core/hash.ts'
 import type { CategoryProfile, PreflightCheck, ReviewReport } from '../core/types.ts'
 import { buildPublishPreflight } from '../publish/preflight.ts'
 import { agentDeliveryContractSchema, agentDeliveryHash, type AgentDeliveryContract, type AgentDeliveryProduct } from './delivery.ts'
+import {
+  agentDetailPageEvidenceSchema,
+  agentDetailPageReviewReportSchema,
+  assertDetailPageEvidenceIntegrity,
+  assertUniqueDetailPageFileNames,
+  type AgentDetailPageEvidence,
+  type AgentDetailPageReviewReport,
+} from './detailPageComposer.ts'
+import { moduleForAssetRole, resolveDetailModule } from '../strategy/detailModules.ts'
+import { resolveLayout } from '../strategy/layouts.ts'
+import { resolvePlatformProfile } from '../strategy/platformProfile.ts'
+import { resolveStyle } from '../strategy/styles.ts'
 import { canonicalJson } from './stateSigning.ts'
 
 const nonEmptyString = z.string().min(1)
@@ -14,12 +26,16 @@ export const agentPublishReadinessAssetReportSchema = reviewReportSchema.extend(
   assetId: nonEmptyString,
 }).strict()
 
+export const agentPublishReadinessPageReportSchema = agentDetailPageReviewReportSchema
+
 export const agentPublishReadinessReviewSchema = z.object({
   status: reviewStatusSchema,
   assetReports: z.array(agentPublishReadinessAssetReportSchema).optional(),
+  pageReports: z.array(agentPublishReadinessPageReportSchema).optional(),
 }).strict()
 
 export type AgentPublishReadinessAssetReport = z.infer<typeof agentPublishReadinessAssetReportSchema>
+export type AgentPublishReadinessPageReport = z.infer<typeof agentPublishReadinessPageReportSchema>
 export type AgentPublishReadinessReview = z.infer<typeof agentPublishReadinessReviewSchema>
 
 export const AgentPublishReadinessProductSchema = z.object({
@@ -37,6 +53,7 @@ export const AgentPublishReadinessSchema = z.object({
   evaluatedAt: nonEmptyString,
   productionAttempt: z.number().int().positive().optional(),
   assetHashes: z.record(z.string(), sha256Hex).optional(),
+  detailPageHashes: z.record(z.string(), sha256Hex).optional(),
   products: z.array(AgentPublishReadinessProductSchema),
   blockers: z.array(z.object({
     code: nonEmptyString,
@@ -73,6 +90,7 @@ export interface BuildAgentPublishReadinessInput {
   readonly review: AgentPublishReadinessReview
   readonly productionAttempt: number
   readonly assetHashes: Readonly<Record<string, string>>
+  readonly detailPages?: readonly AgentDetailPageEvidence[] | undefined
   readonly now: string
 }
 
@@ -123,14 +141,21 @@ function reviewsForProduct(product: AgentDeliveryProduct, review: AgentPublishRe
   })
 }
 
-function evidencePayload(input: BuildAgentPublishReadinessInput, products: readonly AgentPublishReadinessProduct[], includeAttemptBinding: boolean): unknown {
+function evidencePayload(
+  input: BuildAgentPublishReadinessInput,
+  products: readonly AgentPublishReadinessProduct[],
+  includeAttemptBinding: boolean,
+  detailPages: readonly AgentDetailPageEvidence[] | undefined,
+): unknown {
   return {
     deliveryHash: agentDeliveryHash(input.delivery),
     categoryProfile: input.categoryProfile,
     review: {
       status: input.review.status,
       assetReports: stableSort(input.review.assetReports ?? []),
+      ...(input.review.pageReports ? { pageReports: stableSort(input.review.pageReports) } : {}),
     },
+    ...(detailPages ? { detailPages: stableSort(detailPages) } : {}),
     ...(includeAttemptBinding ? { productionAttempt: input.productionAttempt, assetHashes: input.assetHashes } : {}),
     products: products.map((product) => {
       const source = input.delivery.products.find((item) => item.productId === product.productId)!
@@ -187,6 +212,94 @@ export function buildAgentPublishReadiness(input: BuildAgentPublishReadinessInpu
     throw new Error('Agent publish readiness requires complete asset-level review reports when aggregate review is not passed')
   }
 
+  const platform = delivery.platform ? resolvePlatformProfile(delivery.platform) : undefined
+  if (!platform && delivery.products.some((product) => product.imagePlan.items.some((item) => item.workflowId !== undefined))) {
+    throw new Error('Agent publish readiness requires an explicit delivery platform for workflow-selected products')
+  }
+  let detailPages: AgentDetailPageEvidence[] | undefined
+  let pageReports: AgentPublishReadinessPageReport[] | undefined
+  if (platform) {
+    if (!Array.isArray(input.detailPages) || input.detailPages.length === 0) {
+      throw new Error('Agent publish readiness requires frozen detail page evidence for every delivery product')
+    }
+    detailPages = input.detailPages.map((page) => agentDetailPageEvidenceSchema.parse(page))
+    const deliveryProductIds = delivery.products.map((product) => product.productId)
+    const pageProductIds = detailPages.map((page) => page.productId)
+    if (new Set(pageProductIds).size !== pageProductIds.length || pageProductIds.length !== deliveryProductIds.length
+      || deliveryProductIds.some((productId) => !pageProductIds.includes(productId))) {
+      throw new Error('Agent publish readiness detail page evidence must cover every delivery product exactly once')
+    }
+    assertUniqueDetailPageFileNames(deliveryProductIds, 'Agent publish readiness detail page')
+    if (new Set(detailPages.map((page) => page.outputPath)).size !== detailPages.length) {
+      throw new Error('Agent publish readiness detail page output paths must be unique per product')
+    }
+    const deliveryHash = agentDeliveryHash(delivery)
+    const expectedWidth = Math.max(platform.detailMinWidth, platform.mainMinEdge)
+    const allowedFormats = new Set(platform.exportFormats.map((format) => format === 'jpg' ? 'jpeg' : format))
+    for (const page of detailPages) {
+      if (page.productionAttempt !== input.productionAttempt) throw new Error('Agent publish readiness detail page production attempt does not match the current input')
+      if (page.deliveryHash !== deliveryHash) throw new Error('Agent publish readiness detail page delivery hash does not match the frozen delivery')
+      if (page.platform !== platform.platform || page.region !== platform.region || page.language !== platform.language) {
+        throw new Error('Agent publish readiness detail page platform does not match the frozen delivery platform')
+      }
+      if (page.width !== expectedWidth || page.height > platform.longPageMaxHeight) {
+        throw new Error('Agent publish readiness detail page dimensions do not match the platform profile')
+      }
+      if (!allowedFormats.has(page.format)) {
+        throw new Error('Agent publish readiness detail page format is not accepted by the platform profile: ' + page.productId)
+      }
+      if (platform.maxFileBytes > 0 && page.fileBytes > platform.maxFileBytes) {
+        throw new Error('Agent publish readiness detail page exceeds the platform maxFileBytes: ' + page.productId)
+      }
+      assertDetailPageEvidenceIntegrity(page)
+      const product = delivery.products.find((item) => item.productId === page.productId)
+      if (!product) throw new Error('Agent publish readiness detail page references an unknown product: ' + page.productId)
+      const categoryId = categoryProfile.categoryId
+      const plannedStyle = resolveStyle(product.imagePlan.items.find((item) => item.styleDirectionId)?.styleDirectionId, { categoryId })
+      if (page.styleSource === 'planned') {
+        if (page.styleId !== plannedStyle.id) throw new Error('Agent publish readiness detail page style does not match the planned style: ' + page.productId)
+      } else {
+        const overrideStyle = resolveStyle(page.styleId, { categoryId })
+        if (overrideStyle.id === plannedStyle.id) throw new Error('Agent publish readiness detail page marks an unchanged style as an override: ' + page.productId)
+      }
+      const plannedItems = product.imagePlan.items.filter((item) => item.role !== 'white-background')
+      const sectionsById = new Map(page.sections.map((section) => [section.assetId, section]))
+      if (sectionsById.size !== page.sections.length || page.sections.length !== plannedItems.length
+        || plannedItems.some((item) => !sectionsById.has(item.id))) {
+        throw new Error('Agent publish readiness detail page sections must cover the planned assets exactly: ' + page.productId)
+      }
+      for (const item of plannedItems) {
+        const section = sectionsById.get(item.id)!
+        if (section.role !== item.role || section.assetHash !== input.assetHashes[item.id]) {
+          throw new Error('Agent publish readiness detail page section does not match the frozen asset: ' + item.id)
+        }
+        const module = item.moduleId ? resolveDetailModule(item.moduleId) : moduleForAssetRole(item.role)
+        if (!module) throw new Error('Agent publish readiness detail page has no implemented module for asset: ' + item.id)
+        if (section.moduleId !== module.id) throw new Error('Agent publish readiness detail page section module does not match the plan: ' + item.id)
+        const layout = resolveLayout(item.layoutId, module.id, module.defaultLayoutId)
+        if (section.layoutId !== layout.id) throw new Error('Agent publish readiness detail page section layout does not match the plan: ' + item.id)
+      }
+    }
+    const reports = review.pageReports ?? []
+    if (reports.length !== detailPages.length) {
+      throw new Error('Agent publish readiness requires complete detail page review reports')
+    }
+    if (new Set(reports.map((report) => report.productId)).size !== reports.length) {
+      throw new Error('Agent publish readiness detail page report IDs must be unique')
+    }
+    for (const report of reports) {
+      const page = detailPages.find((item) => item.productId === report.productId)
+      if (!page) throw new Error('Agent publish readiness detail page reports must reference planned detail pages only')
+      if (report.pageHash !== page.outputHash) {
+        throw new Error('Agent publish readiness detail page report must bind the exact page hash: ' + report.productId)
+      }
+    }
+    pageReports = reports
+  } else {
+    if (input.detailPages !== undefined) throw new Error('Detail page evidence requires a binding delivery platform')
+    if (review.pageReports !== undefined) throw new Error('Detail page review reports require a binding delivery platform')
+  }
+
   const products: AgentPublishReadinessProduct[] = delivery.products.map((product) => ({
     productId: product.productId,
     checklistStatus: product.publishChecklist.status,
@@ -227,19 +340,31 @@ export function buildAgentPublishReadiness(input: BuildAgentPublishReadinessInpu
       field: report.assetId,
     })
   }
+  for (const report of stableSort(pageReports ?? [])) {
+    if (report.status === 'passed') continue
+    blockers.push({
+      code: 'detail-page-review.' + report.status,
+      status: report.status,
+      message: report.status === 'failed' ? '详情页审核未通过：' + report.productId : '详情页审核需要人工处理：' + report.productId,
+      field: report.productId,
+    })
+  }
 
   const checklistStatus = aggregateStatus(products.map((product) => product.checklistStatus))
   const preflightStatus = aggregateStatus(products.map((product) => product.preflight.status))
-  const reviewPassed = review.status === 'passed' && (review.assetReports ?? []).every((report) => report.status === 'passed')
+  const reviewPassed = review.status === 'passed'
+    && (review.assetReports ?? []).every((report) => report.status === 'passed')
+    && (pageReports ?? []).every((report) => report.status === 'passed')
   const report: AgentPublishReadiness = {
     status: checklistStatus === 'passed' && preflightStatus === 'passed' && reviewPassed ? 'publish-ready' : 'draft',
     checklistStatus,
     preflightStatus,
     evaluatedAt: input.now,
     ...(includeAttemptBinding ? { productionAttempt: input.productionAttempt, assetHashes: input.assetHashes } : {}),
+    ...(detailPages ? { detailPageHashes: Object.fromEntries(detailPages.map((page) => [page.productId, page.outputHash])) } : {}),
     products,
     blockers,
-    evidenceHash: sha256(canonicalJson(evidencePayload({ ...input, delivery, categoryProfile, review }, products, includeAttemptBinding))),
+    evidenceHash: sha256(canonicalJson(evidencePayload({ ...input, delivery, categoryProfile, review }, products, includeAttemptBinding, detailPages))),
     reportHash: '',
   }
   return AgentPublishReadinessSchema.parse({ ...report, reportHash: sha256(canonicalJson(withoutReportHash(report))) })
@@ -267,6 +392,9 @@ export function verifyAgentPublishReadiness(readiness: AgentPublishReadiness, in
   }
   if (parsed.assetHashes !== undefined && canonicalJson(parsed.assetHashes) !== canonicalJson(input.assetHashes)) {
     throw new Error('Agent publish readiness asset hashes do not match the current input')
+  }
+  if (parsed.detailPageHashes !== undefined && input.delivery.platform === undefined) {
+    throw new Error('Agent publish readiness detail page hashes require a binding delivery platform')
   }
   const expected = buildAgentPublishReadiness(input, { includeAttemptBinding: !legacyAttemptOneReceipt })
 

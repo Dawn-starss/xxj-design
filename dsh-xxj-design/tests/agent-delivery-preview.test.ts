@@ -115,7 +115,7 @@ test('a delivery preview lists what a person must decide and signs only once tho
     'an unknown title reports the ids the plan actually generated',
   )
 
-  const signed = await tool.execute({ taskId, expectedRevision: revision, products: [{ productId: 'product-1', selectedTitleCandidateId: product.titleCandidates[0]!.id, attributeDecisions: decisions, logistics }], copyPlanFallbackReasons: { 'product-1': 'session copy output did not match the contract' } })
+  const signed = await tool.execute({ taskId, expectedRevision: revision, products: [{ productId: 'product-1', selectedTitleCandidateId: product.titleCandidates[0]!.id, attributeDecisions: decisions, logistics }], platform: { platform: 'taobao' }, copyPlanFallbackReasons: { 'product-1': 'session copy output did not match the contract' } })
   if ('preview' in signed) throw new Error('expected a signed delivery plan')
   assert.deepEqual(unresolvedDeliveryChecks(signed.delivery!), [])
   assert.equal(signed.delivery!.products[0]!.copy.selectedTitleCandidateId, product.titleCandidates[0]!.id)
@@ -129,7 +129,7 @@ test('a delivery preview lists what a person must decide and signs only once tho
 test('accepting unresolved checks signs a plan that can never become publish-ready', async () => {
   const { anchor, stateDirectory, taskId, revision } = await sampledTask('accepted')
   const tool = createAgentDeliveryTool({ stateDirectory, storageKey, anchor, now: () => now })
-  const signed = await tool.execute({ taskId, expectedRevision: revision, products: [{ productId: 'product-1' }], acceptUnresolvedChecks: true })
+  const signed = await tool.execute({ taskId, expectedRevision: revision, products: [{ productId: 'product-1' }], platform: { platform: 'taobao' }, acceptUnresolvedChecks: true })
   if ('preview' in signed) throw new Error('expected a signed delivery plan')
   assert.ok(unresolvedDeliveryChecks(signed.delivery!).length > 0)
   assert.equal(signed.deliverySummary?.checklistStatus, 'needs-human')

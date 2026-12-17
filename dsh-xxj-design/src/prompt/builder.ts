@@ -54,21 +54,35 @@ export function buildStructuredPrompt(assetSpec: AssetSpec, facts: ProductFacts,
   const directionPrompt = direction
     ? '方向：' + direction.directionId + '；配色：' + direction.palette.join('、') + '。' + (direction.positiveHint ?? '')
     : ''
-  const positivePrompt = sceneVariant
+  const qwenDirect = assetSpec.workflowId === 'qwen-image-2.1-direct-v1'
+  const roleLabel: Record<string, string> = {
+    'main-square': '方形商品主图', 'main-portrait': '竖版商品主图', 'selling-point': '商品卖点图',
+    'detail-story': '详情页首屏图', 'detail-facts': '商品信息图', 'white-background': '白底商品图',
+  }
+  const qwenRole = roleLabel[assetSpec.role] ?? '商品详情配图'
+  const positivePrompt = qwenDirect
     ? [
-      'Redraw only the scene background for ' + assetSpec.role + '.',
-      sceneBrief + '.',
-      compositionBrief + ' ' + colorBrief + ' ' + lightingBrief + '.',
-      'Bright high-key airy background only. Do not generate product, text, watermark, plants, branches, leaves, feathers, stones, pedestals, vases, bouquets, dried flowers, decorative objects or extra objects.',
-      'Background only, no dark or murky tones, no product, no text, no watermark, no plants, no vases, no bouquets, no dried flowers, no decorative objects, no extra objects.',
-    ].join(' ')
-    : [
-      '以上传原图为唯一商品视觉来源制作 ' + assetSpec.role + '。',
-      sceneBrief + '。',
-      compositionBrief + '；' + colorBrief + '；' + lightingBrief + '。',
-      directionPrompt,
-      '仅添加已确认事实与用户提供文案' + headline + subline + '。',
-    ].join('')
+      '以随附原始商品照片为唯一商品视觉参考，制作一张' + qwenRole + '。',
+      '严格保留原图中商品的真实外形、比例、颜色、结构、部件、配件、纹理和细节，不得重绘、替换、删减或添加商品内容。',
+      '只创作商品周围的背景、布光、构图和摆放氛围；' + sceneBrief + '；' + compositionBrief + '；' + colorBrief + '；' + lightingBrief + '。',
+      directionPrompt ? '视觉方向：' + directionPrompt : '',
+      '画面清晰、自然、具有电商摄影质感，商品主体完整醒目。不要在图片中生成文字，后续由排版阶段添加经过确认的文案。',
+    ].filter(Boolean).join('')
+    : sceneVariant
+      ? [
+        'Redraw only the scene background for ' + assetSpec.role + '.',
+        sceneBrief + '.',
+        compositionBrief + ' ' + colorBrief + ' ' + lightingBrief + '.',
+        'Bright high-key airy background only. Do not generate product, text, watermark, plants, branches, leaves, feathers, stones, pedestals, vases, bouquets, dried flowers, decorative objects or extra objects.',
+        'Background only, no dark or murky tones, no product, no text, no watermark, no plants, no vases, no bouquets, no dried flowers, no decorative objects, no extra objects.',
+      ].join(' ')
+      : [
+        '以上传原图为唯一商品视觉来源制作 ' + assetSpec.role + '。',
+        sceneBrief + '。',
+        compositionBrief + '；' + colorBrief + '；' + lightingBrief + '。',
+        directionPrompt,
+        '仅添加已确认事实与用户提供文案' + headline + subline + '。',
+      ].join('')
   const sceneNegative = [
     'Do not alter product shape, color, material or details.',
     'Do not add unconfirmed logos, text, certifications, price, sales, functions or promotions.',
@@ -78,15 +92,23 @@ export function buildStructuredPrompt(assetSpec: AssetSpec, facts: ProductFacts,
     'No dark, gloomy, murky, depressing, underexposed or crushed-black background.',
   ]
   const negativeStyle = direction?.negativeHint ? ['风格建议（可弱化）：' + direction.negativeHint] : []
-  const negativePrompt = sceneVariant
-    ? [...sceneNegative, ...negativeStyle].join(' ')
-    : [
-      '不要改变商品形态、颜色、材质与细节。',
-      '不要添加未确认的 logo、文字、认证、价格、销量、功能或促销。',
-      '不要虚构材质、工艺、尺寸或使用效果。',
-      '不要生成额外商品，不要低分辨率模糊，不要让文字遮挡商品。',
-      ...negativeStyle,
-    ].join('')
+  const negativePrompt = qwenDirect
+    ? [
+      '不要改变、重绘、替换或变形原图商品，不要改变商品的外形、比例、颜色、结构、纹理和细节。',
+      '不要增加或删除商品部件、配件、包装或其他商品；不要推断或添加未确认的材质、尺寸、工艺、功能、认证和效果。',
+      '不要生成文字、字母、数字、Logo、水印、二维码、价格、促销信息或虚构品牌标识。',
+      '不要让背景、道具、阴影或装饰遮挡商品；不要出现杂乱、模糊、低清、过曝、欠曝或不自然的画面。',
+      direction?.negativeHint ? '风格避让建议：' + direction.negativeHint : '',
+    ].filter(Boolean).join('')
+    : sceneVariant
+      ? [...sceneNegative, ...negativeStyle].join(' ')
+      : [
+        '不要改变商品形态、颜色、材质与细节。',
+        '不要添加未确认的 logo、文字、认证、价格、销量、功能或促销。',
+        '不要虚构材质、工艺、尺寸或使用效果。',
+        '不要生成额外商品，不要低分辨率模糊，不要让文字遮挡商品。',
+        ...negativeStyle,
+      ].join('')
 
   return structuredPromptSchema.parse({
     positivePrompt,

@@ -119,6 +119,13 @@ function buildPassedDelivery(productId = 'product-1'): AgentDeliveryContract {
     ...draft,
     products: [{
       ...ready,
+      imagePlan: {
+        ...ready.imagePlan,
+        items: ready.imagePlan.items.map((item) => {
+          const { workflowId: _workflowId, processingRoute: _processingRoute, ...legacyItem } = item
+          return legacyItem
+        }),
+      },
       copy: { ...ready.copy, selectedTitleCandidateId },
       generatedAssetIds: ready.imagePlan.items.map((item) => item.id),
       publishChecklist: { status: checklistStatus(checks), checks },

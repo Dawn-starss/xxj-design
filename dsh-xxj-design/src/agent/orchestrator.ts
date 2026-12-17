@@ -2,14 +2,16 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { getCategoryProfile } from '../category/profile.ts'
 import { sha256 } from '../core/hash.ts'
+import { assertAssetProcessingRoute } from '../core/processingRoute.ts'
 import { publishInputFileSchema } from '../core/schemas.ts'
-import type { AssetSpec, AttributeCandidate, CategoryProfile, GenerationRequest, GenerationResult, ImageProvider, LearningSummary, ProductFacts, PublishInputFile, PublishPreflightReport, ReviewReport, SkuClassification, StructuredPrompt, StylePlanningContext } from '../core/types.ts'
+import type { AssetSpec, AttributeCandidate, CategoryProfile, GenerationRequest, GenerationResult, ImageProcessingRoute, ImageProvider, LearningSummary, ProductFacts, PublishInputFile, PublishPreflightReport, ReviewReport, SkuClassification, StructuredPrompt, StylePlanningContext } from '../core/types.ts'
 import { openLearningStore, type RecordGenerationAttemptInput } from '../learning/store.ts'
 import { getStylePlanningContext, recordDirectionChoice, recordPipelineLearning, recordStyleFeedback } from '../learning/service.ts'
 import { attributPromptFailure, buildPrompt, revisePrompt, suggestRegeneration, type PromptAIAdapter, type PromptAuditRecord, type PromptBuildInput } from '../prompt/index.ts'
 import { SharpProvider } from '../providers/sharpProvider.ts'
 import { ComfyProvider } from '../providers/comfyProvider.ts'
 import { RoutedProvider } from '../providers/router.ts'
+import { isQwenImageDirectWorkflow } from '../providers/modelProfiles.ts'
 import { ProviderGenerationError } from '../providers/generationError.ts'
 import { generateBatch } from '../providers/batch.ts'
 import { analyzeProductImage, toProductFacts } from '../product/imageAnalysis.ts'
@@ -25,6 +27,48 @@ import { buildDirectionCandidates, selectDirectionCandidate, type DirectionCandi
 export type ProviderMode = 'sharp' | 'comfyui' | 'seedream' | 'auto'
 export type PipelineInteractionMode = 'explore' | 'production' | 'refine'
 export type PipelineState = 'awaiting-direction-selection' | 'direction-selected' | 'completed'
+
+/**
+ * Resolves the workflow id for a planned asset. A Qwen workflow pinned on the
+ * asset must never silently degrade to the SDXL default, and conflicting
+ * scene/workflow selections fail before any provider call.
+ */
+export function planAssetWorkflowId(
+  asset: Pick<AssetSpec, 'role' | 'workflowId' | 'sceneVariant' | 'processingRoute'>,
+  options: { providerMode: ProviderMode; injectedProvider: boolean },
+): string | undefined {
+  const explicitWorkflowId = asset.workflowId
+  if (asset.processingRoute) assertAssetProcessingRoute(asset, explicitWorkflowId)
+  if (asset.processingRoute === 'white-background-composite') return undefined
+  if (asset.processingRoute === 'source-preserving-layout') {
+    if (options.providerMode !== 'sharp') throw new Error('source-preserving-layout requires providerMode sharp')
+    return undefined
+  }
+  if (asset.processingRoute) {
+    if (options.providerMode === 'sharp' || options.providerMode === 'seedream') {
+      throw new Error('Explicit image-processing route ' + asset.processingRoute + ' requires its pinned ComfyUI workflow')
+    }
+    return explicitWorkflowId
+  }
+  if (options.injectedProvider) return explicitWorkflowId
+  if (options.providerMode === 'sharp') {
+    if (isQwenImageDirectWorkflow(explicitWorkflowId)) {
+      throw new Error('Qwen direct workflow requires a ComfyUI provider; Sharp cannot execute it')
+    }
+    return undefined
+  }
+  if (isQwenImageDirectWorkflow(explicitWorkflowId)) {
+    if (asset.sceneVariant) throw new Error('Qwen direct workflow cannot be combined with a scene/inpaint variant')
+    return explicitWorkflowId
+  }
+  if (asset.sceneVariant) {
+    if (explicitWorkflowId && !explicitWorkflowId.startsWith('product-scene-variants-')) {
+      throw new Error('Scene variant conflicts with the asset workflow: ' + explicitWorkflowId)
+    }
+    return explicitWorkflowId ?? 'product-scene-variants-v2'
+  }
+  return explicitWorkflowId ?? 'product-fidelity-v1'
+}
 
 export interface PipelineModeContract {
   mode: PipelineInteractionMode
@@ -66,10 +110,14 @@ export function getPipelineModeContract(mode: PipelineInteractionMode): Pipeline
   }
 }
 
-type CountedProvider = ImageProvider & { getCallCount(): number }
+type CountedProvider = ImageProvider & {
+  getCallCount(): number
+  getPromptSubmitCount?(): number
+}
 
 function countProvider(delegate: ImageProvider): CountedProvider {
   let calls = 0
+  const delegateWithPromptCount = delegate as ImageProvider & { getPromptSubmitCount?: () => number }
   return {
     id: delegate.id,
     capabilities: delegate.capabilities,
@@ -79,6 +127,9 @@ function countProvider(delegate: ImageProvider): CountedProvider {
       return delegate.generate(request, context)
     },
     getCallCount: () => calls,
+    ...(typeof delegateWithPromptCount.getPromptSubmitCount === 'function'
+      ? { getPromptSubmitCount: () => delegateWithPromptCount.getPromptSubmitCount!() }
+      : {}),
   }
 }
 
@@ -93,6 +144,7 @@ export interface SharpPipelineInput {
   detailCount?: number
   includeWhiteBackground?: boolean
   providerMode?: ProviderMode | undefined
+  processingRoute?: Exclude<ImageProcessingRoute, 'white-background-composite'> | undefined
   /** Defaults to production; production and refine require an explicit selected direction. */
   mode?: PipelineInteractionMode
   /** Required in refine mode; selects exactly one deterministic asset ID to regenerate. */
@@ -100,6 +152,7 @@ export interface SharpPipelineInput {
   comfyuiUrl?: string | undefined
   comfyuiWorkflowPath?: string | undefined
   sceneWorkflowPath?: string | undefined
+  qwenWorkflowPath?: string | undefined
   sceneVariants?: boolean | undefined
   providerRequestTimeoutMs?: number | undefined
   providerPollIntervalMs?: number | undefined
@@ -171,6 +224,8 @@ export interface SharpPipelineResult {
     successes: number
     cloudCalls: number
     providerCalls: number
+    /** Actual POST /prompt attempts reported by a local ComfyUI provider. */
+    promptSubmitAttempts?: number | undefined
   }
 }
 
@@ -350,6 +405,10 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
       ...(input.detailCount !== undefined ? { detailCount: input.detailCount } : {}),
       ...(input.includeWhiteBackground !== undefined ? { includeWhiteBackground: input.includeWhiteBackground } : {}),
       ...(sceneVariants ? { sceneVariants: true } : {}),
+      processingRoute: input.processingRoute ?? (sceneVariants
+        ? 'mask-composite'
+        : providerMode === 'sharp' ? 'source-preserving-layout'
+          : providerMode === 'seedream' ? null : 'source-preserving-img2img'),
       ...(headline ? { headline } : {}),
       ...(subline ? { subline } : {}),
       ...(selectedDirection?.directionId
@@ -394,6 +453,7 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
           ...(input.comfyuiUrl ? { baseUrl: input.comfyuiUrl } : {}),
           ...(input.comfyuiWorkflowPath ? { workflowPath: input.comfyuiWorkflowPath } : {}),
           ...(input.sceneWorkflowPath ? { sceneWorkflowPath: input.sceneWorkflowPath } : {}),
+          ...(input.qwenWorkflowPath ? { qwenWorkflowPath: input.qwenWorkflowPath } : {}),
           ...(input.providerRequestTimeoutMs !== undefined ? { requestTimeoutMs: input.providerRequestTimeoutMs } : {}),
           ...(input.providerPollIntervalMs !== undefined ? { pollIntervalMs: input.providerPollIntervalMs } : {}),
           ...(input.providerPollTimeoutMs !== undefined ? { pollTimeoutMs: input.providerPollTimeoutMs } : {}),
@@ -413,13 +473,18 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
     const idempotencyPrefix = providerMode === 'sharp' ? 'sharp_' : providerMode === 'seedream' ? 'seedream_' : 'routed_'
 
     const prepareAsset = async (asset: AssetSpec) => {
-      const workflowId = input.provider
-        ? undefined
-        : providerMode !== 'sharp'
-          ? asset.sceneVariant ? 'product-scene-variants-v2' : 'product-fidelity-v1'
-          : undefined
+      if (input.provider?.id === 'sharp' && isQwenImageDirectWorkflow(asset.workflowId)) {
+        throw new Error('Qwen direct workflow requires a ComfyUI provider; Sharp cannot execute it')
+      }
       const localWhiteBackground = providerMode === 'seedream' && asset.role === 'white-background'
       const assetProvider = localWhiteBackground ? sharpProvider : provider
+      if (providerMode !== 'sharp' && asset.processingRoute && assetProvider.capabilities.localOnly !== true) {
+        throw new Error('Cloud provider cannot execute explicit local image-processing route: ' + asset.processingRoute)
+      }
+      const workflowId = planAssetWorkflowId(asset, {
+        providerMode,
+        injectedProvider: Boolean(input.provider),
+      })
       const budget: GenerationRequest['budget'] = {
         allowCloud: localWhiteBackground ? false : input.allowCloud ?? false,
         maxCloudCalls: localWhiteBackground ? 0 : input.maxCloudCalls ?? 0,
@@ -683,11 +748,15 @@ export async function runSharpPipeline(input: SharpPipelineInput): Promise<Sharp
     }
     }
 
+    const providerPromptSubmitAttempts = typeof (provider as CountedProvider).getPromptSubmitCount === 'function'
+      ? (provider as CountedProvider).getPromptSubmitCount!()
+      : undefined
     const usage = {
       attempts: generationAttemptRecords.reduce((total, item) => total + item.usage.attempts, 0),
       successes: generationAttemptRecords.reduce((total, item) => total + item.usage.successes, 0),
       cloudCalls: generationAttemptRecords.reduce((total, item) => total + item.usage.cloudCalls, 0),
       providerCalls: provider.getCallCount(),
+      ...(providerPromptSubmitAttempts !== undefined ? { promptSubmitAttempts: providerPromptSubmitAttempts } : {}),
     }
     const publishPreflight = buildPublishPreflight({
       categoryProfile,

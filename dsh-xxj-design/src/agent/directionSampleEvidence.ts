@@ -17,6 +17,11 @@ export const agentDirectionSampleEvidenceSchema = z.object({
   productId: nonEmptyString,
   sampleSetId: nonEmptyString,
   sourceImageIds: z.array(nonEmptyString).min(1),
+  /**
+   * The group member whose bytes were actually sampled. Legacy single-source
+   * evidence predates this field and falls back to its only source image.
+   */
+  sourceImageId: nonEmptyString.optional(),
   sourceImageHashes: z.record(z.string(), sha256Hex),
   analysisHash: sha256Hex,
   categoryProfileHash: sha256Hex,
@@ -40,6 +45,13 @@ export const agentDirectionSampleEvidenceSchema = z.object({
   }
   if (JSON.stringify(Object.keys(evidence.sourceImageHashes).sort()) !== JSON.stringify([...evidence.sourceImageIds].sort())) {
     context.addIssue({ code: 'custom', path: ['sourceImageHashes'], message: 'Direction sample source hashes must cover exactly the source image IDs' })
+  }
+  if (evidence.sourceImageId !== undefined) {
+    if (!evidence.sourceImageIds.includes(evidence.sourceImageId)) {
+      context.addIssue({ code: 'custom', path: ['sourceImageId'], message: 'Direction sample selected source image must belong to the product group source images' })
+    }
+  } else if (evidence.sourceImageIds.length > 1) {
+    context.addIssue({ code: 'custom', path: ['sourceImageId'], message: 'Direction sample evidence requires a selected source image for multi-source groups' })
   }
   if (new Set(evidence.executions.map((execution) => execution.candidateId)).size !== 3) {
     context.addIssue({ code: 'custom', path: ['executions'], message: 'Direction sample executions must cover three unique candidates' })
@@ -86,6 +98,7 @@ export interface VerifyAgentDirectionSampleEvidenceOptions {
     imageHash: string
     width: number
     height: number
+    scorer?: { readonly sourceImageHash?: string | undefined } | undefined
   }[]
 }
 
@@ -122,6 +135,17 @@ export async function verifyAgentDirectionSampleEvidence(
   for (const source of options.sourceImages) {
     if (evidence.sourceImageHashes[source.id] !== source.hash) throw new Error('Direction sample evidence source hash does not match: ' + source.id)
   }
+  const selectedSourceImageId = evidence.sourceImageId
+    ?? (options.sourceImages.length === 1 ? options.sourceImages[0]!.id : undefined)
+  if (!selectedSourceImageId) throw new Error('Direction sample evidence requires a selected source image for multi-source groups')
+  if (!evidence.sourceImageIds.includes(selectedSourceImageId)) {
+    throw new Error('Direction sample evidence selected source image does not belong to the product group: ' + selectedSourceImageId)
+  }
+  const selectedSource = options.sourceImages.find((source) => source.id === selectedSourceImageId)
+  if (!selectedSource) throw new Error('Direction sample evidence selected source image is not a verified group member: ' + selectedSourceImageId)
+  if (evidence.sourceImageHashes[selectedSourceImageId] !== selectedSource.hash) {
+    throw new Error('Direction sample evidence selected source hash does not match: ' + selectedSourceImageId)
+  }
   if (evidence.analysisHash !== sha256(stableJson(options.analysis))) throw new Error('Direction sample evidence analysis hash does not match')
   if (evidence.categoryProfileHash !== sha256(stableJson(options.categoryProfile))) throw new Error('Direction sample evidence category profile hash does not match')
   if (!directionCandidatesMatchEvidenceHash(evidence.candidatesHash, options.candidates)) throw new Error('Direction sample evidence candidates hash does not match')
@@ -134,6 +158,12 @@ export async function verifyAgentDirectionSampleEvidence(
   const candidateIds = options.candidates.map((candidate) => candidate.id)
   if (stableJson(candidateIds) !== stableJson(options.reviews.map((review) => review.candidateId))) {
     throw new Error('Direction sample evidence candidates do not match reviews')
+  }
+  for (const review of options.reviews) {
+    const scorerSourceHash = review.scorer?.sourceImageHash
+    if (scorerSourceHash !== undefined && scorerSourceHash !== selectedSource.hash) {
+      throw new Error('Direction sample evidence selected source image does not match the review scorer source')
+    }
   }
   const pixelHashes: string[] = []
   for (const execution of evidence.executions) {

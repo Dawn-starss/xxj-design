@@ -32,9 +32,9 @@ test('checkpoint names resolve to the SDXL first family contract', () => {
   assert.equal(resolveModelProfileForCheckpoint('sd_xl_base_1.0.safetensors').family, 'sdxl')
   assert.equal(resolveModelProfileForCheckpoint('realisticVisionV60B1_v51VAE.safetensors').family, 'sd15')
   assert.equal(resolveModelProfileForCheckpoint(undefined).family, 'generic')
-  assert.equal(resolveModelProfileForCheckpoint('unknown-model.safetensors').family, 'generic')
+  assert.equal(resolveModelProfileForCheckpoint('qwen-image-2.1-Q4_K_M.gguf').family, 'qwen-image')
   assert.equal(getModelProfile('sdxl')?.defaultCfg, 7)
-  assert.deepEqual(listModelProfiles().map((profile) => profile.family), ['sdxl', 'sd15', 'generic'])
+  assert.deepEqual(listModelProfiles().map((profile) => profile.family), ['sdxl', 'sd15', 'qwen-image', 'generic'])
 })
 
 test('compilation appends required negative tags exactly once and keeps authored text', () => {
@@ -54,4 +54,18 @@ test('the generic profile does not invent negative tags', () => {
   const compiled = compilePromptForProfile(prompt({ negativePrompt: 'only-this' }), generic)
   assert.equal(compiled.negative, 'only-this')
   assert.equal(compiled.family, 'generic')
+})
+
+test('Qwen profile preserves authored Chinese sentences verbatim and rejects empty/English/tag prompts', () => {
+  const qwen = getModelProfile('qwen-image-2.1')!
+  const positive = '  以原图为唯一参考，保留商品  细节，在 柔和 自然光 下构图。 '
+  const negative = '  不要改变商品；不要添加文字、水印  或额外商品！ '
+  const compiled = compilePromptForProfile(prompt({ positivePrompt: positive, negativePrompt: negative }), qwen)
+  assert.equal(compiled.positive, positive)
+  assert.equal(compiled.negative, negative)
+  assert.equal(compiled.family, 'qwen-image')
+  for (const invalid of ['', '   ', 'no text, watermark', '文字，水印，模糊']) {
+    assert.throws(() => compilePromptForProfile(prompt({ positivePrompt: '保持商品不变。', negativePrompt: invalid }), qwen), /Qwen negative prompt/)
+    assert.throws(() => compilePromptForProfile(prompt({ positivePrompt: invalid, negativePrompt: '不要改变商品。' }), qwen), /Qwen positive prompt/)
+  }
 })

@@ -4,6 +4,7 @@ import type { PromptBuildInput, PromptValidationIssue, PromptValidationResult } 
 import type { StructuredPrompt } from '../core/types.ts'
 import { unique } from './local.ts'
 import { includesTerm, isUnconfirmedSensitiveUse } from './locks.ts'
+import { isQwenImageDirectWorkflow, qwenNaturalPromptIssue } from '../providers/modelProfiles.ts'
 
 // Category profiles are intentionally extensible and may leave these lists empty.
 // Keep an independent conservative floor for factual material, craft and colour claims.
@@ -33,6 +34,15 @@ export function validatePromptFacts(
   input: PromptBuildInput, prompt: StructuredPrompt, now: Date = new Date(),
 ): PromptValidationResult {
   const issues: PromptValidationIssue[] = []
+  if (isQwenImageDirectWorkflow(input.assetSpec.workflowId) || isQwenImageDirectWorkflow(input.workflowVersion)) {
+    for (const [field, value, label] of [
+      ['positivePrompt', prompt.positivePrompt, 'Qwen positive prompt'],
+      ['negativePrompt', prompt.negativePrompt, 'Qwen negative prompt'],
+    ] as const) {
+      const issue = qwenNaturalPromptIssue(value, label)
+      if (issue) issues.push({ severity: 'error', code: 'QWEN_PROMPT_INVALID', message: issue, field })
+    }
+  }
   const schema = structuredPromptSchema.safeParse(prompt)
   if (!schema.success) {
     for (const issue of schema.error.issues) {

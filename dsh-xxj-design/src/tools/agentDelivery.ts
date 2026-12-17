@@ -189,7 +189,13 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
       if (state.revision !== parsed.expectedRevision) throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
       if (state.delivery) throw new Error('A signed delivery plan is immutable')
       const now = options.now?.() ?? new Date().toISOString()
-      const platform = parsed.platform ? resolvePlatformProfile(parsed.platform) : undefined
+      const platformId = parsed.platform?.platform ?? state.requirements?.platform
+      const platform = platformId
+        ? resolvePlatformProfile(parsed.platform ?? { platform: platformId })
+        : undefined
+      if (parsed.assetMatrix && !platform) {
+        throw new Error('Asset matrix delivery requires a platform in the request or saved task requirements')
+      }
       const productIds = new Set(parsed.products.map((product) => product.productId))
       const unknownCopyPlanKeys = Object.keys(parsed.copyPlans ?? {}).filter((productId) => !productIds.has(productId))
       const unknownCopyFallbackKeys = Object.keys(parsed.copyPlanFallbackReasons ?? {}).filter((productId) => !productIds.has(productId))

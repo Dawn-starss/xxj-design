@@ -1,16 +1,25 @@
 import { randomUUID } from 'node:crypto'
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, extname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { sha256 } from '../core/hash.ts'
 import { stableJson } from '../core/ids.ts'
 import { generationRequestSchema } from '../core/schemas.ts'
+import { assertAssetProcessingRoute, assertProcessingRouteWorkflow } from '../core/processingRoute.ts'
+import sharp from 'sharp'
 import { buildTextOverlay } from '../render/textLayers.ts'
 import { postProcessComfyOutput } from '../image-runtime/index.ts'
 import { compositeProductLayer, createSceneCanvas, gradeSceneBackground, type SceneCanvasResult } from '../render/sceneCanvas.ts'
 import { buildComfyPrompt, generationSize, loadComfyWorkflow, type ComfyWorkflowDefinition, type ComfyWorkflowInput } from './comfyWorkflow.ts'
 import { assembleComfyPrompts } from './comfyPromptAssembly.ts'
 import { verifyWorkflowAgainstObjectInfo, type ComfyObjectInfo } from './comfyObjectInfo.ts'
-import { compilePromptForProfile, resolveModelProfileForCheckpoint } from './modelProfiles.ts'
+import {
+  assertQwenNaturalPrompt,
+  compilePromptForProfile,
+  getModelProfile,
+  isQwenImageDirectWorkflow,
+  resolveModelProfileForCheckpoint,
+} from './modelProfiles.ts'
 import type {
   GenerationRequest,
   GenerationResult,
@@ -24,6 +33,7 @@ export interface ComfyProviderOptions {
   baseUrl?: string | undefined
   workflowPath?: string | undefined
   sceneWorkflowPath?: string | undefined
+  qwenWorkflowPath?: string | undefined
   outputDir: string
   requestTimeoutMs?: number | undefined
   pollIntervalMs?: number | undefined
@@ -89,6 +99,10 @@ function delay(milliseconds: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+function bundledWorkflowPath(filename: string): string {
+  return fileURLToPath(new URL('../../workflows/comfyui/' + filename, import.meta.url))
+}
+
 function localBaseUrl(value: string): string {
   let url: URL
   try {
@@ -121,7 +135,7 @@ function imageType(filename: string): string {
   }
 }
 
-function historyOutput(history: JsonObject, promptId: string): { filename: string; subfolder: string; type: string } {
+function historyOutput(history: JsonObject, promptId: string, outputNodeId: string): { filename: string; subfolder: string; type: string } {
   const entry = object(history[promptId])
   const status = object(entry?.status)
   if (status?.status_str === 'error') {
@@ -129,10 +143,9 @@ function historyOutput(history: JsonObject, promptId: string): { filename: strin
   }
   const outputs = entry?.outputs
   if (outputs === undefined || outputs === null) throw new Error('COMFY_PENDING')
-  const outputNodes = Object.values(object(outputs) ?? {})
-  for (const node of outputNodes) {
-    const images = object(node)?.images
-    if (!Array.isArray(images)) continue
+  const outputNode = object(object(outputs)?.[outputNodeId])
+  const images = object(outputNode)?.images
+  if (Array.isArray(images)) {
     for (const candidate of images) {
       const image = object(candidate)
       const filename = text(image?.filename)
@@ -144,7 +157,7 @@ function historyOutput(history: JsonObject, promptId: string): { filename: strin
       }
     }
   }
-  throw new Error('ComfyUI history contained no output image')
+  throw new Error('ComfyUI history contained no output image from node ' + outputNodeId)
 }
 
 export class ComfyProvider implements ImageProvider {
@@ -160,6 +173,7 @@ export class ComfyProvider implements ImageProvider {
   }
 
   private callCount = 0
+  private promptSubmitCount = 0
   private readonly sourceMasks = new Map<string, string>()
   private readonly sourceMaskPromises = new Map<string, Promise<string>>()
   private readonly assetQueues = new Map<string, Promise<void>>()
@@ -171,6 +185,7 @@ export class ComfyProvider implements ImageProvider {
   private readonly fetchImpl: typeof fetch
   private readonly workflowPath: string | undefined
   private readonly sceneWorkflowPath: string | undefined
+  private readonly qwenWorkflowPath: string | undefined
   private readonly workflow: string | ComfyWorkflowDefinition | undefined
   private readonly verifyWorkflowObjects: boolean
   private objectInfoPromise: Promise<ComfyObjectInfo> | undefined
@@ -184,6 +199,7 @@ export class ComfyProvider implements ImageProvider {
     this.fetchImpl = options.fetchImpl ?? fetch
     this.workflowPath = options.workflowPath
     this.sceneWorkflowPath = options.sceneWorkflowPath
+    this.qwenWorkflowPath = options.qwenWorkflowPath
     this.workflow = options.workflow
     this.verifyWorkflowObjects = options.verifyWorkflowObjects === true
   }
@@ -275,12 +291,51 @@ export class ComfyProvider implements ImageProvider {
     return this.objectInfoPromise
   }
 
-  private async workflowDefinition(useSceneWorkflow: boolean): Promise<ComfyWorkflowDefinition> {
-    if (useSceneWorkflow) {
-      return await loadComfyWorkflow(this.sceneWorkflowPath ?? 'workflows/comfyui/product-scene-variants-v2.json')
+  private async workflowDefinition(useSceneWorkflow: boolean, workflowId?: string): Promise<ComfyWorkflowDefinition> {
+    if (workflowId === 'qwen-image-2.1-direct-v1') {
+      if (useSceneWorkflow) throw new Error('Qwen direct workflow cannot be combined with a scene/inpaint variant')
+      if (typeof this.workflow === 'object' && this.workflow.meta?.id === workflowId) {
+        if (this.workflow.meta.family !== 'qwen-image-2.1') throw new Error('Qwen direct workflow requires qwen-image-2.1 workflow family metadata')
+        return this.workflow
+      }
+      const path = this.qwenWorkflowPath ?? bundledWorkflowPath('qwen-image-2.1-direct-v1.json')
+      const workflow = await loadComfyWorkflow(path)
+      if (workflow.meta.id !== workflowId) throw new Error('Configured Qwen workflow id does not match the requested workflow: ' + workflow.meta.id)
+      if (workflow.meta.family !== 'qwen-image-2.1') throw new Error('Qwen direct workflow requires qwen-image-2.1 workflow family metadata')
+      return workflow
     }
-    if (typeof this.workflow === 'object') return this.workflow
-    return await loadComfyWorkflow(this.workflow ?? this.workflowPath ?? 'workflows/comfyui/product-fidelity-v1.json')
+    if (workflowId && workflowId !== 'product-fidelity-v1' && !workflowId.startsWith('product-scene-variants-')) {
+      throw new Error('Unsupported ComfyUI workflow selection: ' + workflowId)
+    }
+    if (useSceneWorkflow) {
+      if (workflowId && !workflowId.startsWith('product-scene-variants-')) throw new Error('Scene variant conflicts with the explicitly selected workflow')
+      const workflow = await loadComfyWorkflow(this.sceneWorkflowPath ?? bundledWorkflowPath('product-scene-variants-v2.json'))
+      if (workflowId && workflow.meta.id !== workflowId) throw new Error('Configured scene workflow id does not match the requested workflow: ' + workflow.meta.id)
+      return workflow
+    }
+    if (typeof this.workflow === 'object') {
+      if (workflowId && this.workflow.meta.id !== workflowId) throw new Error('Configured workflow id does not match the requested workflow: ' + this.workflow.meta.id)
+      return this.workflow
+    }
+    const workflow = await loadComfyWorkflow(this.workflow ?? this.workflowPath ?? bundledWorkflowPath('product-fidelity-v1.json'))
+    if (workflowId && workflow.meta.id !== workflowId) throw new Error('Configured workflow id does not match the requested workflow: ' + workflow.meta.id)
+    return workflow
+  }
+
+  /** Sends exactly one POST /prompt attempt and counts it at the actual fetch boundary. */
+  private async submitPrompt(prompt: JsonObject, signal?: AbortSignal): Promise<JsonObject> {
+    return await this.withRequest(signal, async (requestSignal) => {
+      throwIfAborted(requestSignal)
+      this.promptSubmitCount += 1
+      const response = await this.fetchImpl(this.baseUrl + '/prompt', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt }),
+        signal: requestSignal,
+      })
+      if (!response.ok) throw await this.responseError(response)
+      return await response.json() as JsonObject
+    })
   }
 
   private async uploadImage(path: string, signal?: AbortSignal): Promise<string> {
@@ -332,12 +387,7 @@ export class ComfyProvider implements ImageProvider {
       },
       '3': { class_type: 'SaveImage', inputs: { images: ['2', 2], filename_prefix: 'dsh-product-mask' } },
     }
-    this.callCount += 1
-    const queued = await this.requestJson('/prompt', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ prompt }),
-    }, signal) as JsonObject
+    const queued = await this.submitPrompt(prompt, signal)
     const promptId = text(queued.prompt_id)
     if (!promptId) throw new Error('ComfyUI mask prompt response did not contain prompt_id')
     const deadline = Date.now() + this.pollTimeoutMs
@@ -348,7 +398,7 @@ export class ComfyProvider implements ImageProvider {
       let history: JsonObject
       try {
         history = await this.requestJson('/history/' + encodeURIComponent(promptId), { method: 'GET' }, signal) as JsonObject
-        output = historyOutput(history, promptId)
+        output = historyOutput(history, promptId, '3')
       } catch (error) {
         if (!(error instanceof Error) || error.message !== 'COMFY_PENDING') throw error
       }
@@ -406,8 +456,41 @@ export class ComfyProvider implements ImageProvider {
     throwIfAborted(context.signal)
     const inputHash = sha256(source)
     const sceneVariant = (parsed.assetSpec as SceneAssetSpec).sceneVariant
-    const useSceneWorkflow = sceneVariant !== undefined
-    const workflow = await this.workflowDefinition(useSceneWorkflow)
+    const assetWorkflowId = parsed.assetSpec.workflowId
+    if (assetWorkflowId && parsed.workflowId && assetWorkflowId !== parsed.workflowId) {
+      throw new Error('ComfyUI workflowId does not match asset workflowId: ' + parsed.workflowId + ' vs ' + assetWorkflowId)
+    }
+    const requestedWorkflowId = parsed.workflowId ?? assetWorkflowId
+    assertAssetProcessingRoute(parsed.assetSpec, requestedWorkflowId)
+    if (isQwenImageDirectWorkflow(requestedWorkflowId) && sceneVariant) {
+      throw new Error('Qwen direct workflow cannot be combined with a scene/inpaint variant')
+    }
+    const useSceneWorkflow = parsed.assetSpec.processingRoute === 'mask-composite'
+      || (parsed.assetSpec.processingRoute === undefined && sceneVariant !== undefined)
+    if (sceneVariant && !useSceneWorkflow) {
+      throw new Error('Scene variant cannot execute on processing route: ' + String(parsed.assetSpec.processingRoute))
+    }
+    const sceneExecution = useSceneWorkflow ? sceneVariant : undefined
+    const workflow = await this.workflowDefinition(useSceneWorkflow, requestedWorkflowId)
+    assertProcessingRouteWorkflow(parsed.assetSpec, {
+      id: workflow.meta.id,
+      family: workflow.meta.family,
+      nodeClasses: Object.values(workflow.prompt).map((node) => node.class_type),
+    })
+    const qwenDirect = workflow.meta.family === 'qwen-image-2.1'
+    if (parsed.assetSpec.processingRoute === 'direct-reference-image' && !qwenDirect) {
+      throw new Error('direct-reference-image cannot execute on a non-Qwen workflow')
+    }
+    if (parsed.assetSpec.processingRoute === 'source-preserving-img2img' && qwenDirect) {
+      throw new Error('source-preserving-img2img cannot execute on a Qwen direct workflow')
+    }
+    const rawPositive = request.prompt.positivePrompt
+    const rawNegative = request.prompt.negativePrompt
+    if (qwenDirect) {
+      // Validate before upload/preflight side effects and never trim or rewrite the authored text.
+      assertQwenNaturalPrompt(rawPositive, 'Qwen positive prompt')
+      assertQwenNaturalPrompt(rawNegative, 'Qwen negative prompt')
+    }
     // D3: fail before queueing when the bound workflow references missing nodes or
     // an uninstalled checkpoint. Validation is opt-in so unit tests can keep mocks small;
     // the host production path enables it.
@@ -415,6 +498,7 @@ export class ComfyProvider implements ImageProvider {
     const size = generationSize(parsed.assetSpec.width, parsed.assetSpec.height, workflow.meta.maxGenerationPixels, workflow.meta.dimensionAlignment ?? 2)
     const assetsDir = resolve(this.outputDir, 'assets')
     const outputPath = resolve(assetsDir, assetId + '.png')
+    const promptSubmitStart = this.promptSubmitCount
     return await this.withAssetLock(outputPath, context.signal, async () => {
     this.callCount += 1
     await mkdir(assetsDir, { recursive: true })
@@ -436,7 +520,7 @@ export class ComfyProvider implements ImageProvider {
       }
       let image: string
       let mask: string | undefined
-      if (sceneVariant) {
+      if (sceneExecution) {
         const sourceMaskPath = await this.createSourceMask(sourcePath, inputHash, assetId, context.signal)
         sceneCanvas = await createSceneCanvas({
           sourcePath,
@@ -461,11 +545,18 @@ export class ComfyProvider implements ImageProvider {
       // D3: compile the family contract on top of the assembled prompt. This only
       // guarantees required negative tags; authored positive text is never rewritten.
       const checkpointClass = Object.values(workflow.prompt).find((node) => node.class_type === 'CheckpointLoaderSimple')
-      const checkpointForProfile = typeof checkpointClass?.inputs.ckpt_name === 'string' ? checkpointClass.inputs.ckpt_name : undefined
-      const assembled = assembleComfyPrompts(parsed.prompt, Boolean(sceneVariant))
+      const checkpointForProfile = workflow.meta.family === 'qwen-image-2.1'
+        ? workflow.meta.checkpoint
+        : typeof checkpointClass?.inputs.ckpt_name === 'string' ? checkpointClass.inputs.ckpt_name : undefined
+      const assembled = qwenDirect
+        ? { positive: rawPositive, negative: rawNegative }
+        : assembleComfyPrompts(parsed.prompt, Boolean(sceneExecution))
+      const profile = qwenDirect ? getModelProfile('qwen-image-2.1') : resolveModelProfileForCheckpoint(checkpointForProfile)
+      if (!profile) throw new Error('Qwen direct workflow requires the qwen-image-2.1 model profile')
+      if (qwenDirect && profile.family !== 'qwen-image') throw new Error('Qwen direct workflow requires the qwen-image model profile')
       const compiled = compilePromptForProfile(
         { ...parsed.prompt, positivePrompt: assembled.positive, negativePrompt: assembled.negative },
-        resolveModelProfileForCheckpoint(checkpointForProfile),
+        profile,
       )
       const positive = compiled.positive
       const negative = compiled.negative
@@ -477,14 +568,10 @@ export class ComfyProvider implements ImageProvider {
         width: size.width,
         height: size.height,
         ...(mask === undefined ? {} : { mask }),
-        ...(sceneVariant ? { denoise: sceneVariant.denoise } : {}),
+        ...(sceneExecution ? { denoise: sceneExecution.denoise } : {}),
       }
       const prompt = buildComfyPrompt(workflow, input)
-      const queued = await this.requestJson('/prompt', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ prompt }),
-      }, context.signal) as JsonObject
+      const queued = await this.submitPrompt(prompt, context.signal)
       const queuedPromptId = text(queued.prompt_id)
       if (!queuedPromptId) throw new Error('ComfyUI prompt response did not contain prompt_id')
       promptId = queuedPromptId
@@ -497,7 +584,7 @@ export class ComfyProvider implements ImageProvider {
         let history: JsonObject
         try {
           history = await this.requestJson('/history/' + encodeURIComponent(promptId), { method: 'GET' }, context.signal) as JsonObject
-          output = historyOutput(history, promptId)
+          output = historyOutput(history, promptId, workflow.meta.outputNodeId)
         } catch (error) {
           if (!(error instanceof Error) || error.message !== 'COMFY_PENDING') throw error
         }
@@ -514,28 +601,37 @@ export class ComfyProvider implements ImageProvider {
       const scenePath = resolve(attemptDirectory, 'scene.png')
       const stagedOutputPath = resolve(attemptDirectory, 'output.png')
       await writeFile(scenePath, scene)
-      const gradedScenePath = sceneVariant ? await gradeSceneBackground({ scenePath, sceneId: sceneVariant.sceneId }) : scenePath
-      let textSourcePath = gradedScenePath
       let composedPath: string | undefined
-      if (sceneCanvas) {
-        composedPath = resolve(attemptDirectory, 'composed.png')
-        await compositeProductLayer({ scenePath: gradedScenePath, cleanScenePath: sceneCanvas.imagePath, productLayerPath: sceneCanvas.productLayerPath, outputPath: composedPath })
-        textSourcePath = composedPath
+      if (qwenDirect) {
+        // Keep the full direct-generation composition; only fit it into the signed
+        // platform canvas. Do not crop or burn copy into the generated product image.
+        await sharp(scenePath)
+          .resize(parsed.assetSpec.width, parsed.assetSpec.height, { fit: 'contain', background: '#ffffff' })
+          .png()
+          .toFile(stagedOutputPath)
+      } else {
+        const gradedScenePath = sceneExecution ? await gradeSceneBackground({ scenePath, sceneId: sceneExecution.sceneId }) : scenePath
+        let textSourcePath = gradedScenePath
+        if (sceneCanvas) {
+          composedPath = resolve(attemptDirectory, 'composed.png')
+          await compositeProductLayer({ scenePath: gradedScenePath, cleanScenePath: sceneCanvas.imagePath, productLayerPath: sceneCanvas.productLayerPath, outputPath: composedPath })
+          textSourcePath = composedPath
+        }
+        const overlay = buildTextOverlay({
+          width: parsed.assetSpec.width,
+          height: parsed.assetSpec.height,
+          role: parsed.assetSpec.role,
+          ...(parsed.assetSpec.headline === undefined ? {} : { headline: parsed.assetSpec.headline }),
+          ...(parsed.assetSpec.subline === undefined ? {} : { subline: parsed.assetSpec.subline }),
+        })
+        await postProcessComfyOutput({
+          inputPath: textSourcePath,
+          outputPath: stagedOutputPath,
+          width: parsed.assetSpec.width,
+          height: parsed.assetSpec.height,
+          overlaySvg: overlay.toString('utf8'),
+        })
       }
-      const overlay = buildTextOverlay({
-        width: parsed.assetSpec.width,
-        height: parsed.assetSpec.height,
-        role: parsed.assetSpec.role,
-        ...(parsed.assetSpec.headline === undefined ? {} : { headline: parsed.assetSpec.headline }),
-        ...(parsed.assetSpec.subline === undefined ? {} : { subline: parsed.assetSpec.subline }),
-      })
-      await postProcessComfyOutput({
-        inputPath: textSourcePath,
-        outputPath: stagedOutputPath,
-        width: parsed.assetSpec.width,
-        height: parsed.assetSpec.height,
-        overlaySvg: overlay.toString('utf8'),
-      })
       throwIfAborted(context.signal)
       await rename(stagedOutputPath, outputPath)
       published = true
@@ -580,7 +676,10 @@ export class ComfyProvider implements ImageProvider {
     }
 
     const checkpointNode = Object.values(workflow.prompt).find((node) => node.class_type === 'CheckpointLoaderSimple')
-    const checkpointName = typeof checkpointNode?.inputs?.ckpt_name === 'string' ? checkpointNode.inputs.ckpt_name : undefined
+    const checkpointName = workflow.meta.family === 'qwen-image-2.1'
+      ? workflow.meta.checkpoint
+      : typeof checkpointNode?.inputs?.ckpt_name === 'string' ? checkpointNode.inputs.ckpt_name : undefined
+    const promptSubmitAttempts = this.promptSubmitCount - promptSubmitStart
 
     return {
       assetId,
@@ -590,11 +689,13 @@ export class ComfyProvider implements ImageProvider {
       seed: parsed.seed ?? 1,
       outputPaths: [outputPath],
       editableLayers: ['headline', 'subline'],
-      usage: { attempts: 1, successes: 1, cloudCalls: 0 },
-      warnings: [
-        'headline/subline 由本地 Sharp 后处理叠加；ComfyUI 仅生成无字场景图。',
-        ...(sceneCanvas ? ['场景蒙版白区覆盖率 ' + (sceneCanvas.maskCoverage * 100).toFixed(2) + '%；商品层已按 RMBG 商品蒙版在本地精确回贴，用干净场景参考清除生成背景中的商品残影，并混合干净场景恢复背景层次，按场景色度与方向光进行本地重打光及边缘羽化。'] : []),
-      ],
+      usage: { attempts: 1, successes: 1, cloudCalls: 0, promptSubmitAttempts },
+      warnings: qwenDirect
+        ? ['Qwen direct reference-image output: one /prompt call for this asset; no background removal or text overlay was run. The full image was contain-fitted to the signed output canvas.']
+        : [
+          'headline/subline 由本地 Sharp 后处理叠加；ComfyUI 仅生成无字场景图。',
+          ...(sceneCanvas ? ['场景蒙版白区覆盖率 ' + (sceneCanvas.maskCoverage * 100).toFixed(2) + '%；商品层已按 RMBG 商品蒙版在本地精确回贴，用干净场景参考清除生成背景中的商品残影，并混合干净场景恢复背景层次，按场景色度与方向光进行本地重打光及边缘羽化。'] : []),
+        ],
       provenance: {
         inputHashes: [inputHash],
         promptVersion: workflow.meta.id,
@@ -610,5 +711,17 @@ export class ComfyProvider implements ImageProvider {
 
   getCallCount(): number {
     return this.callCount
+  }
+
+  getGenerationAttemptCount(): number {
+    return this.callCount
+  }
+
+  getPromptSubmitCount(): number {
+    return this.promptSubmitCount
+  }
+
+  getPromptPostCount(): number {
+    return this.promptSubmitCount
   }
 }

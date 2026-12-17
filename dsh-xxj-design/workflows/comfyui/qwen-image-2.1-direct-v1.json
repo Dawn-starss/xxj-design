@@ -1,0 +1,64 @@
+{
+  "meta": {
+    "id": "qwen-image-2.1-direct-v1",
+    "version": 1,
+    "purpose": "direct-reference-image product asset generation",
+    "family": "qwen-image-2.1",
+    "checkpoint": "qwen-image-2.1-Q4_K_M.gguf",
+    "denoise": 1,
+    "steps": 25,
+    "cfg": 3,
+    "sampler": "euler",
+    "scheduler": "simple",
+    "maxGenerationPixels": 2097152,
+    "dimensionAlignment": 8,
+    "bindings": {
+      "image": "4",
+      "positive": "24",
+      "negative": "24",
+      "width": "24",
+      "height": "24",
+      "seed": "8",
+      "denoise": "8",
+      "imageInput": "images.image_1",
+      "positiveInput": "prompt",
+      "negativeInput": "negative_prompt",
+      "resolutionInput": "resolution"
+    },
+    "outputNodeId": "10"
+  },
+  "prompt": {
+    "1": { "class_type": "UnetLoaderGGUF", "inputs": { "unet_name": "qwen-image-2.1-Q4_K_M.gguf" } },
+    "2": { "class_type": "CLIPLoaderGGUF", "inputs": { "clip_name": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf", "type": "qwen_image" } },
+    "3": { "class_type": "VAELoader", "inputs": { "vae_name": "qwen_image_2.1_vae_bf16.safetensors" } },
+    "4": { "class_type": "LoadImage", "inputs": { "image": "runtime-source-image" } },
+    "8": {
+      "class_type": "KSampler",
+      "inputs": {
+        "seed": 1,
+        "steps": 25,
+        "cfg": 3,
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1,
+        "model": ["1", 0],
+        "positive": ["24", 0],
+        "negative": ["24", 1],
+        "latent_image": ["24", 2]
+      }
+    },
+    "9": { "class_type": "VAEDecode", "inputs": { "samples": ["8", 0], "vae": ["3", 0] } },
+    "10": { "class_type": "SaveImage", "inputs": { "filename_prefix": "DSH_Qwen_Product", "images": ["9", 0] } },
+    "24": {
+      "class_type": "TextEncodeQwenImage21",
+      "inputs": {
+        "prompt": "runtime-positive-prompt",
+        "negative_prompt": "runtime-negative-prompt",
+        "resolution": 864,
+        "clip": ["2", 0],
+        "images.image_1": ["4", 0],
+        "vae": ["3", 0]
+      }
+    }
+  }
+}

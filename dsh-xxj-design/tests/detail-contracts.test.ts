@@ -15,7 +15,7 @@ import {
   UnsupportedDetailModuleError,
 } from '../src/strategy/detailModules.ts'
 import { listStyles, getStyle, resolveStyle, rotateStyles, DEFAULT_STYLE_ID } from '../src/strategy/styles.ts'
-import { getLayout, resolveLayout, resolveLayoutSlots, listLayouts } from '../src/strategy/layouts.ts'
+import { assertLayoutCoversContent, getLayout, resolveLayout, resolveLayoutSlots, listLayouts } from '../src/strategy/layouts.ts'
 import { planAssetMatrix, defaultAssetMatrixConfig } from '../src/strategy/assetMatrix.ts'
 
 test('platform profile resolves defaults and rejects unsupported combinations', () => {
@@ -48,18 +48,19 @@ test('platform size, safe area and image fit are enforced', () => {
   assert.throws(() => assertPlatformImageFits(profile, { width: 700, height: 1200, role: 'detail-story' }), /below the platform minimum/)
 })
 
-test('detail modules expose six implemented types and fail closed on the rest', () => {
+test('detail modules expose general product modules and fail closed on unsupported modules', () => {
   const implemented = listDetailModules({ implementedOnly: true })
-  assert.equal(implemented.length, 6)
+  assert.equal(implemented.length, 15)
   assert.deepEqual(implemented.map((module) => module.id), [
     'hero', 'selling-points', 'product-detail', 'usage-scene', 'spec-table', 'sku-showcase',
+    'scene-atmosphere', 'brand-story', 'size-spec', 'craft-process', 'accessories', 'ingredients', 'after-sales', 'usage-tips', 'compatibility',
   ])
 
   const all = listDetailModules()
-  assert.equal(all.length, 16)
-  assert.equal(all.filter((module) => !module.implemented).length, 10)
+  assert.equal(all.length, 17)
+  assert.equal(all.filter((module) => !module.implemented).length, 2)
 
-  assert.throws(() => resolveDetailModule('brand-story'), UnsupportedDetailModuleError)
+  assert.throws(() => resolveDetailModule('multi-angle'), UnsupportedDetailModuleError)
   assert.throws(() => resolveDetailModule('nope'), /Unknown detail module/)
 })
 
@@ -77,6 +78,13 @@ test('module role mapping and readiness honour fact requirements', () => {
   const detail = resolveDetailModule('product-detail')
   const degraded = checkModuleReadiness(detail, [])
   assert.equal(degraded.status, 'degraded')
+
+  const sizeSpec = resolveDetailModule('size-spec')
+  assert.equal(checkModuleReadiness(sizeSpec, ['capacity']).status, 'ready')
+  assert.equal(checkModuleReadiness(sizeSpec, []).status, 'blocked')
+  const skuShowcase = resolveDetailModule('sku-showcase')
+  assert.equal(checkModuleReadiness(skuShowcase, ['sku']).status, 'ready')
+  assert.equal(checkModuleReadiness(skuShowcase, ['color']).status, 'blocked')
 
   assert.throws(() => assertModulePlanReady([selling], []), /无法生成/)
   assert.deepEqual(assertModulePlanReady([detail], []).length, 1)
@@ -108,7 +116,7 @@ test('layout templates resolve per module and reject incompatible pairings', () 
   assert.throws(() => resolveLayout('nope', 'hero', 'hero-centered'), /Unknown layout id/)
 
   const slots = resolveLayoutSlots(getLayout('hero-centered')!, 1000, 1200)
-  assert.equal(slots.length, 3)
+  assert.equal(slots.length, 4)
   assert.equal(slots[0]!.pxX, 100)
   assert.equal(slots[0]!.pxW, 800)
 })
@@ -150,4 +158,13 @@ test('asset matrix fails closed on empty input and platform caps', () => {
     sources: [{ id: 's1', width: 100, height: 100 }],
     platform: profile,
   }), /exceeds the platform maximum/)
+})
+
+
+test('future modules can declare existing layouts as defaults without silent content loss', () => {
+  const layout = resolveLayout(undefined, 'brand-story', 'detail-callout')
+  assert.equal(layout.id, 'detail-callout')
+  assert.throws(() => resolveLayout('point-left-copy', 'brand-story', 'detail-callout'), /does not support module/)
+  assert.doesNotThrow(() => assertLayoutCoversContent(layout, { title: '品牌故事', bullets: ['素材说明'] }))
+  assert.throws(() => assertLayoutCoversContent(layout, { title: '品牌故事', table: [['材质', '棉']] }), /does not render section content/)
 })

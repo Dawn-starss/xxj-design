@@ -224,7 +224,7 @@ test('delivery plan gates production and packages copy, specifications, SKU sour
   await assert.rejects(defaultGated.completeAgentProduction.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision }), /signed delivery plan is required/)
   await assert.rejects(deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision + 1, products }), /revision|changed/i)
   await assert.rejects(deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products: [{ productId: 'product-1', userFacts: [{ key: 'material', value: '合金', source: 'inferred', confidence: 'high', evidenceRefs: [], requiresUserConfirmation: false }] }] }))
-  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products, copyPlans: { 'product-1': aiCopyPlan } })
+  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products, copyPlans: { 'product-1': aiCopyPlan }, platform: { platform: 'taobao' } })
   if ('preview' in planned) throw new Error('expected a signed delivery plan')
   assert.equal(planned.phase, 'direction-selection')
   assert.equal(planned.copySources['product-1']?.source, 'ai')
@@ -255,9 +255,26 @@ test('delivery plan gates production and packages copy, specifications, SKU sour
         writeFileSync(path, bytes)
         return { assetId: item.id, productId: 'product-1', role: item.role, path, hash: sha256(bytes), width: item.width, height: item.height }
       }))
-      return localProductionOutputForTest(assets)
+      return localProductionOutputForTest(assets, context.delivery)
     },
-    reviewer: async (state) => { assert.equal(state.assets.length, delivery.products[0]!.imagePlan.items.length); return { status: 'passed', assetReports: passedAssetReportsForTest(state, now) } },
+    reviewer: async (state) => {
+      assert.equal(state.assets.length, delivery.products[0]!.imagePlan.items.length)
+      return {
+        status: 'passed',
+        assetReports: passedAssetReportsForTest(state, now),
+        ...(state.detailPages ? {
+          pageReports: state.detailPages.map((page) => ({
+            productId: page.productId,
+            pageHash: page.outputHash,
+            status: 'passed' as const,
+            issues: [],
+            checkedAt: now,
+            reviewer: 'vision-ai' as const,
+          })),
+        } : {}),
+        reviewer: 'vision-ai',
+      }
+    },
     packageDirectory: join(fixtureDir, 'delivery-packages'), now: () => now,
   })
   const started = await productionTools.startAgentProduction.execute({ taskId: analyzed.taskId, expectedRevision: planned.revision })
@@ -282,7 +299,7 @@ test('delivery plan gates production and packages copy, specifications, SKU sour
   assert.equal(sourceEntries.length, 1)
   assert.deepEqual(sourceEntries[0]![1], sourcePng)
   assert.deepEqual(JSON.parse(entries.get('sku-matrix.json')!.toString('utf8')), { contractVersion: 1, products: [{ productId: 'product-1', matrix: analyzed.skuPlans['product-1']!.matrix }] })
-  assert.equal(entries.size, cold.assets.length + 9)
+  assert.equal(entries.size, cold.assets.length + 11)
   t.after(() => rmSync(stateDirectory, { recursive: true, force: true }))
 })
 
@@ -302,7 +319,7 @@ test('delivery rejects a producer that omits planned asset IDs', async (t) => {
   const deliveryTools = createAgentDeliveryTool({ stateDirectory, storageKey, anchor, now: () => now })
   // This test only checks the producer contract, so it accepts a plan that is still missing
   // the title, attribute and logistics decisions a person would have to supply.
-  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products: [{ productId: 'product-1' }], acceptUnresolvedChecks: true })
+  const planned = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: sampled.revision, products: [{ productId: 'product-1' }], platform: { platform: 'taobao' }, acceptUnresolvedChecks: true })
   if ('preview' in planned) throw new Error('expected a signed delivery plan')
   const outputPath = join(fixtureDir, 'wrong-delivery-asset.png')
   writeFileSync(outputPath, await sharp({ create: { width: 64, height: 64, channels: 3, background: '#ffffff' } }).png().toBuffer())
@@ -337,7 +354,7 @@ test('legacy ZIP helper rejects tampered assets and complete packaging adopts ve
   let cleanupPackagePath: string | undefined
   const productionTools = createAgentProductionTools({
     stateDirectory, storageKey, anchor, requireDelivery: false,
-    producer: async () => {
+    producer: async (context) => {
       const assets = await Promise.all(planned.delivery!.products[0]!.imagePlan.items.map(async (item) => {
         const outputPath = join(fixtureDir, 'zip-production', analyzed.taskId + '-' + item.id + '.png')
         const bytes = await sharp({ create: { width: item.width, height: item.height, channels: 3, background: '#b8c4d8' } }).png().toBuffer()
@@ -346,7 +363,7 @@ test('legacy ZIP helper rejects tampered assets and complete packaging adopts ve
         producedBytes.set(item.id, bytes)
         return { assetId: item.id, productId: 'zip-product', role: item.role, path: outputPath, hash: sha256(bytes), width: item.width, height: item.height }
       }))
-      return localProductionOutputForTest(assets)
+      return localProductionOutputForTest(assets, context.delivery)
     },
     reviewer: async (state) => ({ status: 'passed', assetReports: passedAssetReportsForTest(state, now) }),
     packageDirectory: join(fixtureDir, 'zip-packages'),
@@ -631,7 +648,7 @@ test('unknown production commit status preserves the publication receipt', async
   let discardCalls = 0
   const tools = createAgentProductionTools({
     stateDirectory: fixture.stateDirectory, storageKey: fixture.storageKey, anchor: fixture.anchor, requireDelivery: false,
-    producer: async () => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item)))),
+    producer: async (context) => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item))), context.delivery),
     publishAssets: async (assets) => {
       mkdirSync(join(fixture.outputDirectory, 'production'), { recursive: true })
       renameSync(dirname(fixture.stagingPath), join(fixture.outputDirectory, 'production', 'assets'))
@@ -683,7 +700,7 @@ test('production rollback failure preserves the original CAS rejection reason', 
   let discardCalls = 0
   const tools = createAgentProductionTools({
     stateDirectory: fixture.stateDirectory, storageKey: fixture.storageKey, anchor: fixture.anchor, requireDelivery: false,
-    producer: async () => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item)))),
+    producer: async (context) => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item))), context.delivery),
     publishAssets: async (assets) => {
       mkdirSync(join(fixture.outputDirectory, 'production'), { recursive: true })
       renameSync(dirname(fixture.stagingPath), join(fixture.outputDirectory, 'production', 'assets'))
@@ -729,7 +746,7 @@ test('package pre-write save failure preserves the package and same-revision ret
   let cleanupCalls = 0
   const tools = createAgentProductionTools({
     stateDirectory: fixture.stateDirectory, storageKey: fixture.storageKey, anchor: fixture.anchor, requireDelivery: false,
-    producer: async () => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item)))),
+    producer: async (context) => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item))), context.delivery),
     reviewer: async (state) => ({ status: 'passed', assetReports: passedAssetReportsForTest(state, now) }),
     packageDirectory: packageRoot,
     cleanupPackage: async (path) => {
@@ -794,7 +811,7 @@ test('package post-write save throw conflicts on old revision and reloaded retry
   let cleanupCalls = 0
   const tools = createAgentProductionTools({
     stateDirectory: fixture.stateDirectory, storageKey: fixture.storageKey, anchor: fixture.anchor, requireDelivery: false,
-    producer: async () => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item)))),
+    producer: async (context) => localProductionOutputForTest(await Promise.all(fixture.planned.delivery!.products[0]!.imagePlan.items.map((item) => writeProductionStaging(fixture.stagingPath.replace(/\.png$/, '-' + item.id + '.png'), fixture.productId, item))), context.delivery),
     reviewer: async (state) => ({ status: 'passed', assetReports: passedAssetReportsForTest(state, now) }),
     packageDirectory: packageRoot,
     cleanupPackage: async (path) => {

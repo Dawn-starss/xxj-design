@@ -218,7 +218,7 @@ function productionTools(fixture: Awaited<ReturnType<typeof createAnalyzedFixtur
         const productId = context.delivery!.products.find((product) => product.imagePlan.items.some((planned) => planned.id === item.id))!.productId
         return { assetId: item.id, productId, role: item.role, path: outputPath, hash: sha256(bytes), width: 64, height: 64 }
       }))
-      return localProductionOutputForTest(assets)
+      return localProductionOutputForTest(assets, context.delivery)
     },
     reviewer: async (state) => {
       assert.equal(state.phase, 'review')

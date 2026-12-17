@@ -1,4 +1,6 @@
 import { readFile } from "node:fs/promises";
+import { assertQwenNaturalPrompt } from "./modelProfiles.ts";
+import { assertDirectReferenceWorkflowNodeClasses } from "../core/processingRoute.ts";
 
 export type ComfyWorkflowNode = {
   class_type: string;
@@ -27,7 +29,12 @@ export type ComfyWorkflowDefinition = {
       seed: string;
       denoise: string;
       mask?: string;
+      imageInput?: string;
+      positiveInput?: string;
+      negativeInput?: string;
+      resolutionInput?: string;
     };
+    family?: 'qwen-image-2.1';
     outputNodeId: string;
   };
   prompt: Record<string, ComfyWorkflowNode>;
@@ -49,31 +56,76 @@ export function assertComfyWorkflow(workflow: ComfyWorkflowDefinition): void {
     throw new Error("Invalid ComfyUI workflow: expected meta and prompt");
   }
   const { meta } = workflow;
+  const qwenWorkflow = meta.id === "qwen-image-2.1-direct-v1";
   const sceneWorkflow = meta.id === "product-scene-variants-v1" || meta.id === "product-scene-variants-v2";
-  if ((meta.id !== "product-fidelity-v1" && !sceneWorkflow) || meta.version < 1) {
+  if ((!qwenWorkflow && meta.id !== "product-fidelity-v1" && !sceneWorkflow) || meta.version < 1) {
     throw new Error("Invalid product workflow metadata");
   }
+  if (qwenWorkflow && meta.family !== 'qwen-image-2.1') throw new Error('Qwen workflow family metadata is required');
   if (meta.dimensionAlignment !== undefined && meta.dimensionAlignment !== 2 && meta.dimensionAlignment !== 8) {
     throw new Error("Product workflow dimensionAlignment must be 2 or 8");
   }
-  const maxDenoise = sceneWorkflow ? 0.90 : 0.35;
+  const maxDenoise = qwenWorkflow ? 1 : sceneWorkflow ? 0.90 : 0.35;
   if (!Number.isFinite(meta.denoise) || meta.denoise < 0 || meta.denoise > maxDenoise) {
     throw new Error("Product workflow denoise must be between 0 and " + maxDenoise);
   }
-  if (!Number.isInteger(meta.steps) || meta.steps < 1 || meta.steps > 20) {
-    throw new Error("Product fidelity steps must be between 1 and 20");
+  const maxSteps = qwenWorkflow ? 50 : 20;
+  if (!Number.isInteger(meta.steps) || meta.steps < 1 || meta.steps > maxSteps) {
+    throw new Error("Product workflow steps must be between 1 and " + maxSteps);
   }
   if (!Number.isInteger(meta.maxGenerationPixels) || meta.maxGenerationPixels < 4) {
     throw new Error("maxGenerationPixels must be an integer of at least 4");
   }
   const requiredNodes = new Set<string>([
-    ...Object.values(meta.bindings).filter((id): id is string => typeof id === "string"), meta.outputNodeId,
+    ...Object.entries(meta.bindings)
+      .filter(([key, id]) => !key.endsWith('Input') && typeof id === 'string')
+      .map(([, id]) => id as string),
+    meta.outputNodeId,
   ]);
   for (const id of requiredNodes) {
     const node = workflow.prompt[id];
     if (!node || typeof node.class_type !== "string" || !node.inputs || typeof node.inputs !== "object") {
       throw new Error(`Invalid ComfyUI workflow node: ${id}`);
     }
+  }
+  if (qwenWorkflow) {
+    const image = workflow.prompt[meta.bindings.image]!;
+    const encoder = workflow.prompt[meta.bindings.positive]!;
+    const sampler = workflow.prompt[meta.bindings.seed]!;
+    const output = workflow.prompt[meta.outputNodeId]!;
+    const unet = Object.values(workflow.prompt).find((node) => node.class_type === 'UnetLoaderGGUF');
+    const clip = Object.values(workflow.prompt).find((node) => node.class_type === 'CLIPLoaderGGUF');
+    const vae = Object.values(workflow.prompt).find((node) => node.class_type === 'VAELoader');
+    const samplerId = meta.bindings.seed;
+    if (image.class_type !== 'LoadImage' || encoder.class_type !== 'TextEncodeQwenImage21'
+      || workflow.prompt[meta.bindings.negative] !== encoder || sampler.class_type !== 'KSampler'
+      || output.class_type !== 'SaveImage' || !unet || !clip || !vae) {
+      throw new Error('Qwen workflow requires LoadImage, TextEncodeQwenImage21, GGUF UNet/CLIP, VAE, KSampler and SaveImage nodes');
+    }
+    const imageInput = meta.bindings.imageInput ?? 'images.image_1';
+    const positiveInput = meta.bindings.positiveInput ?? 'prompt';
+    const negativeInput = meta.bindings.negativeInput ?? 'negative_prompt';
+    const resolutionInput = meta.bindings.resolutionInput ?? 'resolution';
+    if (typeof encoder.inputs[positiveInput] !== 'string' || typeof encoder.inputs[negativeInput] !== 'string'
+      || !sameConnection(encoder.inputs[imageInput], meta.bindings.image)
+      || !sameConnection(encoder.inputs.clip, Object.keys(workflow.prompt).find((id) => workflow.prompt[id] === clip)!)
+      || !sameConnection(encoder.inputs.vae, Object.keys(workflow.prompt).find((id) => workflow.prompt[id] === vae)!)
+      || !Number.isInteger(encoder.inputs[resolutionInput])) {
+      throw new Error('Qwen text encoder prompt, source image, CLIP, VAE or resolution bindings are invalid');
+    }
+    if (!sameConnection(sampler.inputs.model, Object.keys(workflow.prompt).find((id) => workflow.prompt[id] === unet)!)
+      || !sameConnection(sampler.inputs.positive, meta.bindings.positive)
+      || !sameConnection(sampler.inputs.negative, meta.bindings.negative, 1)
+      || !sameConnection(output.inputs.images, Object.keys(workflow.prompt).find((id) => workflow.prompt[id]?.class_type === 'VAEDecode')!)) {
+      throw new Error('Qwen sampler/output graph is not connected to the validated text encoder and model');
+    }
+    assertDirectReferenceWorkflowNodeClasses(
+      Object.values(workflow.prompt)
+        .map((node) => node.class_type)
+        .filter((classType): classType is string => typeof classType === 'string'),
+    );
+    if (!samplerId) throw new Error('Qwen sampler binding is missing');
+    return;
   }
   if (sceneWorkflow) {
     const maskBinding = meta.bindings.mask;
@@ -104,8 +156,8 @@ export function assertComfyWorkflow(workflow: ComfyWorkflowDefinition): void {
   }
 }
 
-function sameConnection(value: unknown, nodeId: string): boolean {
-  return Array.isArray(value) && value.length === 2 && value[0] === nodeId && value[1] === 0;
+function sameConnection(value: unknown, nodeId: string, outputIndex = 0): boolean {
+  return Array.isArray(value) && value.length === 2 && value[0] === nodeId && value[1] === outputIndex;
 }
 
 export function parseComfyWorkflow(bytes: string | Uint8Array): ComfyWorkflowDefinition {
@@ -161,6 +213,32 @@ export function buildComfyPrompt(
   }
   const prompt = structuredClone(workflow.prompt);
   const { meta } = workflow;
+  if (meta.family === 'qwen-image-2.1') {
+    assertQwenNaturalPrompt(input.positive, 'Qwen positive prompt')
+    if (typeof input.negative !== 'string') throw new Error('Qwen negative prompt is required')
+    assertQwenNaturalPrompt(input.negative, 'Qwen negative prompt')
+    const imageNode = nodeInputs(prompt, meta.bindings.image);
+    const encoder = nodeInputs(prompt, meta.bindings.positive);
+    const samplerNode = nodeInputs(prompt, meta.bindings.seed);
+    imageNode.image = input.image;
+    encoder[meta.bindings.positiveInput ?? 'prompt'] = input.positive;
+    encoder[meta.bindings.negativeInput ?? 'negative_prompt'] = input.negative;
+    const resolution = Number(encoder[meta.bindings.resolutionInput ?? 'resolution']);
+    if (!Number.isInteger(resolution) || resolution < 256 || resolution > 2048) {
+      throw new Error('Qwen resolution must be an integer between 256 and 2048');
+    }
+    if (input.seed !== undefined) {
+      if (!Number.isInteger(input.seed) || input.seed < 0) throw new Error('seed must be a non-negative integer');
+      samplerNode.seed = input.seed;
+    }
+    if (input.denoise !== undefined) {
+      if (!Number.isFinite(input.denoise) || input.denoise < 0 || input.denoise > meta.denoise) {
+        throw new Error(`denoise must be between 0 and ${meta.denoise}`);
+      }
+      samplerNode.denoise = input.denoise;
+    }
+    return prompt;
+  }
   const widthNode = nodeInputs(prompt, meta.bindings.width);
   const heightNode = nodeInputs(prompt, meta.bindings.height);
   const size = generationSize(

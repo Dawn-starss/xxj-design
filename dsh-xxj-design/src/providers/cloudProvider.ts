@@ -8,6 +8,7 @@ import type {
   ProviderHealth,
 } from '../core/types.ts'
 import { ProviderGenerationError } from './generationError.ts'
+import { isLocalProcessingWorkflowId } from '../core/processingRoute.ts'
 
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical)
@@ -82,6 +83,20 @@ export class CloudProvider implements ImageProvider {
   async generate(request: GenerationRequest, context: ProviderContext): Promise<GenerationResult> {
     context.signal?.throwIfAborted()
     if (request.providerId !== this.id) throw new Error('CloudProvider only accepts providerId=' + this.id)
+    if (request.assetSpec.processingRoute !== undefined) {
+      throw new Error('CloudProvider cannot execute explicit local image-processing route: ' + request.assetSpec.processingRoute)
+    }
+    if (request.assetSpec.sceneVariant !== undefined) {
+      throw new Error('CloudProvider cannot execute a local scene/mask variant')
+    }
+    for (const workflowId of [request.workflowId, request.assetSpec.workflowId]) {
+      // product-fidelity-v1 is the legacy default workflow label stateless local callers
+      // attach even when the request carries no explicit processingRoute.
+      if (workflowId === 'product-fidelity-v1') continue
+      if (isLocalProcessingWorkflowId(workflowId)) {
+        throw new Error('CloudProvider cannot execute a local processing workflow: ' + workflowId)
+      }
+    }
     if (!request.budget.allowCloud || request.budget.maxCloudCalls < 1) {
       throw new Error('Cloud generation requires allowCloud=true and maxCloudCalls>=1')
     }

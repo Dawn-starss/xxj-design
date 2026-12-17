@@ -29,10 +29,11 @@
     "image-runtime-fixture/"
   ],
   "scripts": {
-    "test": "tsx --test --test-concurrency=1 tests/*.test.ts",
+    "test": "tsx --test --import ./tests/helpers/image-runtime-teardown.mjs --test-concurrency=1 tests/*.test.ts",
+    "test:targeted": "tsx --test --import ./tests/helpers/image-runtime-teardown.mjs --test-concurrency=1",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
-    "check": "npm run typecheck && npm test",
+    "check": "npm run typecheck && npm run build && npm test",
     "cli": "tsx src/cli.ts",
     "fidelity": "tsx scripts/comfy-fidelity-regression.ts",
     "scene": "tsx scripts/comfy-scene-variants.ts",

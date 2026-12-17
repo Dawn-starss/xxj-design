@@ -15,17 +15,18 @@ export type DetailModuleId =
   | 'usage-scene'
   | 'spec-table'
   | 'sku-showcase'
-  // Registered but intentionally not implemented yet.
-  | 'multi-angle'
   | 'scene-atmosphere'
   | 'brand-story'
   | 'size-spec'
-  | 'before-after'
   | 'craft-process'
   | 'accessories'
   | 'ingredients'
   | 'after-sales'
   | 'usage-tips'
+  | 'compatibility'
+  // Registered but intentionally not implemented yet.
+  | 'multi-angle'
+  | 'before-after'
 
 export type MissingFactPolicy = 'block' | 'degrade'
 
@@ -35,6 +36,8 @@ export interface DetailModuleDefinition {
   readonly marketingGoal: string
   /** Confirmed fact keys this module needs. Empty means "visual only". */
   readonly requiredFactKeys: readonly string[]
+  /** Each group requires at least one of its confirmed fact keys. */
+  readonly requiredFactGroups?: readonly (readonly string[])[] | undefined
   /** What to do when a required fact is missing. */
   readonly onMissingFact: MissingFactPolicy
   /** Preferred layout template id; resolved by the layout registry. */
@@ -105,11 +108,118 @@ const IMPLEMENTED_MODULES: readonly DetailModuleDefinition[] = [
   {
     id: 'sku-showcase',
     label: 'SKU 展示',
-    marketingGoal: '展示多 SKU 或成套关系',
-    requiredFactKeys: ['color'],
+    marketingGoal: '展示已确认的规格选项与成套关系',
+    requiredFactKeys: [],
+    requiredFactGroups: [['sku']],
     onMissingFact: 'block',
     defaultLayoutId: 'sku-grid',
     assetRole: 'detail-story',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'scene-atmosphere',
+    label: '场景氛围',
+    marketingGoal: '以克制的情境建立视觉氛围，不暗示未经证实的使用效果',
+    requiredFactKeys: [],
+    onMissingFact: 'degrade',
+    defaultLayoutId: 'scene-full-bleed',
+    assetRole: 'detail-story',
+    reviewPolicy: 'visual-only',
+    implemented: true,
+  },
+  {
+    id: 'brand-story',
+    label: '品牌故事',
+    marketingGoal: '呈现用户确认的品牌背景，不补写品牌历史或资质',
+    requiredFactKeys: ['brand_story'],
+    onMissingFact: 'block',
+    defaultLayoutId: 'hero-centered',
+    assetRole: 'detail-story',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'size-spec',
+    label: '尺寸与规格',
+    marketingGoal: '集中展示可核对的尺寸、容量或其他规格',
+    requiredFactKeys: [],
+    requiredFactGroups: [['size', 'dimensions', 'length', 'width', 'height', 'diameter', 'capacity', 'weight', 'volume', 'power', 'model']],
+    onMissingFact: 'block',
+    defaultLayoutId: 'spec-table-two-column',
+    assetRole: 'detail-facts',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'craft-process',
+    label: '工艺与结构',
+    marketingGoal: '说明已确认的工艺、结构或制造信息',
+    requiredFactKeys: [],
+    requiredFactGroups: [['craft', 'process', 'manufacturing_process', 'structure']],
+    onMissingFact: 'block',
+    defaultLayoutId: 'detail-callout',
+    assetRole: 'detail-facts',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'accessories',
+    label: '配件与包装清单',
+    marketingGoal: '准确列出已确认的随附物品与包装内容',
+    requiredFactKeys: [],
+    requiredFactGroups: [['included', 'included_items', 'accessories', 'contents', 'packaging']],
+    onMissingFact: 'block',
+    defaultLayoutId: 'spec-table-two-column',
+    assetRole: 'detail-facts',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'ingredients',
+    label: '材质与成分',
+    marketingGoal: '展示已确认的材质或成分信息，不推断功效与安全性',
+    requiredFactKeys: [],
+    requiredFactGroups: [['material', 'ingredients', 'composition', 'formula']],
+    onMissingFact: 'block',
+    defaultLayoutId: 'spec-table-two-column',
+    assetRole: 'detail-facts',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'after-sales',
+    label: '售后与服务',
+    marketingGoal: '仅呈现已确认的售后政策与服务范围',
+    requiredFactKeys: [],
+    requiredFactGroups: [['warranty', 'return_policy', 'after_sales', 'service']],
+    onMissingFact: 'block',
+    defaultLayoutId: 'detail-callout',
+    assetRole: 'detail-facts',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'usage-tips',
+    label: '使用与维护',
+    marketingGoal: '提供已确认的使用、保养或维护说明',
+    requiredFactKeys: [],
+    requiredFactGroups: [['usage', 'usage_tips', 'care_instructions', 'maintenance']],
+    onMissingFact: 'block',
+    defaultLayoutId: 'detail-callout',
+    assetRole: 'detail-facts',
+    reviewPolicy: 'fact-locked',
+    implemented: true,
+  },
+  {
+    id: 'compatibility',
+    label: '适用与兼容范围',
+    marketingGoal: '清楚说明已确认的适配对象或兼容范围，不推断适配性',
+    requiredFactKeys: [],
+    requiredFactGroups: [['compatibility', 'compatible_with', 'supported_models', 'fitment', 'applicable_scope']],
+    onMissingFact: 'block',
+    defaultLayoutId: 'spec-table-two-column',
+    assetRole: 'detail-facts',
     reviewPolicy: 'fact-locked',
     implemented: true,
   },
@@ -117,15 +227,7 @@ const IMPLEMENTED_MODULES: readonly DetailModuleDefinition[] = [
 
 const REGISTERED_ONLY: ReadonlyArray<{ id: DetailModuleId; label: string; goal: string }> = [
   { id: 'multi-angle', label: '多角度图', goal: '从多个角度呈现外观' },
-  { id: 'scene-atmosphere', label: '场景氛围图', goal: '营造氛围而非演示功能' },
-  { id: 'brand-story', label: '品牌故事图', goal: '传达品牌理念' },
-  { id: 'size-spec', label: '尺寸/容量图', goal: '展示尺寸与容量' },
   { id: 'before-after', label: '效果对比图', goal: '展示使用前后差异' },
-  { id: 'craft-process', label: '工艺制作图', goal: '展示制作过程' },
-  { id: 'accessories', label: '配件/赠品图', goal: '明确收货内容' },
-  { id: 'ingredients', label: '成分图', goal: '展示材质或成分' },
-  { id: 'after-sales', label: '售后保障图', goal: '说明质保退换' },
-  { id: 'usage-tips', label: '使用建议图', goal: '说明使用注意事项' },
 ]
 
 const ALL_MODULES: readonly DetailModuleDefinition[] = [
@@ -191,6 +293,9 @@ export function checkModuleReadiness(
 ): ModuleReadiness {
   const available = new Set(confirmedFactKeys)
   const missing = module.requiredFactKeys.filter((key) => !available.has(key))
+  for (const group of module.requiredFactGroups ?? []) {
+    if (!group.some((key) => available.has(key))) missing.push('其中一项：' + group.join(' / '))
+  }
   if (missing.length === 0) return { moduleId: module.id, status: 'ready' }
   const reason = '缺少必需事实：' + missing.join(', ')
   return module.onMissingFact === 'block'

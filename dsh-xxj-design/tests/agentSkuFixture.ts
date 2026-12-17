@@ -4,28 +4,44 @@ import { confirmSkuPlan, proposeSkuPlan } from '../src/publish/skuContract.ts'
 import type { FileAgentTaskStateStore } from '../src/agent/taskStateStore.ts'
 import { buildAgentPublishReadiness, type AgentPublishReadinessAssetReport } from '../src/agent/publishReadiness.ts'
 import { agentDeliveryContractSchema, buildAgentDeliveryContract } from '../src/agent/delivery.ts'
+import type { PlatformProfile } from '../src/strategy/platformProfile.ts'
 
 const analysisHistory = new WeakMap<AgentTaskState, AgentTaskState[]>()
 
 /** Supply the same deterministic local execution evidence the real host producer returns. */
-export function localProductionOutputForTest(assets: readonly AgentAssetReference[]): {
+export function localProductionOutputForTest(
+  assets: readonly AgentAssetReference[],
+  delivery?: AgentTaskState['delivery'],
+): {
   assets: AgentAssetReference[]
   execution: AgentProductionExecution
 } {
   const copied = assets.map((asset) => ({ ...asset }))
+  const plannedById = new Map((delivery?.products ?? []).flatMap((product) => product.imagePlan.items).map((item) => [item.id, item]))
   return {
     assets: copied,
     execution: {
       mode: 'local',
       primaryProvider: 'comfyui',
-      routes: copied.map((asset) => ({
-        assetId: asset.assetId,
-        assetHash: asset.hash,
-        providerId: 'comfyui',
-        attempts: ['comfyui'],
-        fallbackUsed: false,
-        cloudCalls: 0,
-      })),
+      routes: copied.map((asset) => {
+        const planned = plannedById.get(asset.assetId)
+        const providerId: 'comfyui' | 'sharp' = planned?.processingRoute === 'white-background-composite' ? 'sharp' : 'comfyui'
+        const attempts: Array<'comfyui' | 'sharp'> = [providerId]
+        return {
+          assetId: asset.assetId,
+          assetHash: asset.hash,
+          providerId,
+          attempts,
+          fallbackUsed: false,
+          cloudCalls: 0,
+          ...(planned?.processingRoute
+            ? {
+                processingRoute: planned.processingRoute,
+                ...(planned.workflowId ? { workflowId: planned.workflowId } : {}),
+              }
+            : {}),
+        }
+      }),
     },
   }
 }
@@ -84,7 +100,7 @@ export async function saveAnalysisForTest(store: FileAgentTaskStateStore, state:
 export function planPublishReadyDeliveryForTest(
   state: AgentTaskState,
   now: string,
-  options: { storageKey: Uint8Array | string },
+  options: { storageKey: Uint8Array | string; platform?: PlatformProfile | undefined },
 ): AgentTaskState {
   if (!state.categoryProfile) throw new Error('Delivery fixture requires a bound category profile')
   const draft = buildAgentDeliveryContract({
@@ -95,6 +111,7 @@ export function planPublishReadyDeliveryForTest(
     categoryProfile: state.categoryProfile,
     selectedDirections: state.selectedDirections,
     skuPlans: state.skuPlans,
+    ...(options.platform ? { platform: options.platform } : {}),
     productInputs: state.groups.map((group) => ({
       productId: group.productId,
       attributeDecisions: state.categoryProfile!.publishSchema.importantAttributes.map((attribute) => ({
@@ -105,9 +122,25 @@ export function planPublishReadyDeliveryForTest(
       logistics: { dispatchTime: '48小时内', dispatchLocation: '杭州', deliveryMethod: '快递', returnService: '七天无理由' },
     })),
   })
+  // Platform-less fixtures model the legacy signed contract, which predates workflow selection.
+  const compatibleDraft = options.platform
+    ? draft
+    : agentDeliveryContractSchema.parse({
+        ...draft,
+        products: draft.products.map((product) => ({
+          ...product,
+          imagePlan: {
+            ...product.imagePlan,
+            items: product.imagePlan.items.map((item) => {
+              const { workflowId: _workflowId, processingRoute: _processingRoute, ...legacyItem } = item
+              return legacyItem
+            }),
+          },
+        })),
+      })
   const delivery = agentDeliveryContractSchema.parse({
-    ...draft,
-    products: draft.products.map((product) => {
+    ...compatibleDraft,
+    products: compatibleDraft.products.map((product) => {
       const selectedTitleCandidateId = product.copy.strategy.titleCandidates[0]?.id
       const checks = product.publishChecklist.checks.map((check) => check.code.startsWith('asset.role.') || (check.code === 'title.selected' && selectedTitleCandidateId)
         ? { ...check, status: 'passed' as const }
@@ -155,9 +188,11 @@ export function evaluateReadinessForTest(
     review: {
       status: state.review.status,
       ...(assetReports ? { assetReports } : {}),
+      ...(state.review.pageReports ? { pageReports: state.review.pageReports } : {}),
     },
     productionAttempt: state.productionAttempt,
     assetHashes: Object.fromEntries(state.assets.map((asset) => [asset.assetId, asset.hash])),
+    ...(state.detailPages ? { detailPages: state.detailPages } : {}),
     now,
   })
   return transitionAgentTask(state, { type: 'readiness-evaluated', readiness }, now, options)

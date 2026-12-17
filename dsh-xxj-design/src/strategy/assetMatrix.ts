@@ -6,7 +6,8 @@
  * uses, and why. Every slot is traceable; nothing is generated without a slot.
  */
 
-import { resolveDetailModule, type DetailModuleId } from './detailModules.ts'
+import { checkModuleReadiness, resolveDetailModule, type DetailModuleId } from './detailModules.ts'
+import { resolveLayout } from './layouts.ts'
 import type { ModuleOutlineSlot } from './modulePlanning.ts'
 import type { PlatformProfile } from './platformProfile.ts'
 
@@ -130,6 +131,16 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
     throw new Error('Detail image count ' + detailImageCount + ' exceeds the platform maximum ' + input.platform.detailImageMax)
   }
 
+  const sourceById = new Map(input.sources.map((source) => [source.id, source]))
+  const resolveOutlineSource = (sourceImageId: unknown): AssetMatrixSource => {
+    if (typeof sourceImageId !== 'string' || sourceImageId.trim().length === 0 || sourceImageId !== sourceImageId.trim()) {
+      throw new Error('Module outline sourceImageId must be a non-empty verified source image id')
+    }
+    const source = sourceById.get(sourceImageId)
+    if (!source) throw new Error('Module outline references an unknown or foreign source image: ' + sourceImageId)
+    return source
+  }
+
   const notes: string[] = []
   const slots: AssetMatrixSlot[] = []
   let cursor = 0
@@ -139,16 +150,29 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
     return source
   }
 
-  const push = (category: AssetCategory, moduleId: DetailModuleId, role: string, rationale: string): void => {
+  const push = (
+    category: AssetCategory,
+    moduleId: DetailModuleId,
+    role: string,
+    rationale: string,
+    explicitSource?: AssetMatrixSource,
+    explicitLayoutId?: string,
+  ): void => {
     const module = resolveDetailModule(moduleId)
-    const source = nextSource()
+    if (input.confirmedFactKeys !== undefined) {
+      const readiness = checkModuleReadiness(module, input.confirmedFactKeys)
+      if (readiness.status === 'blocked') throw new Error('Asset matrix module cannot run: ' + readiness.reason)
+    }
+    // Absent an explicit AI choice, keep the exact existing round-robin sequence over
+    // the slots that still rely on the matrix default.
+    const source = explicitSource ?? nextSource()
     slots.push({
       index: slots.length + 1,
       category,
       moduleId: module.id,
       assetRole: role,
       sourceImageId: source.id,
-      layoutId: module.defaultLayoutId,
+      layoutId: explicitLayoutId ?? module.defaultLayoutId,
       rationale,
     })
   }
@@ -174,12 +198,16 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
         throw new Error('Module outline cannot use a fixed category module for an other slot: ' + slot.moduleId)
       }
       const module = resolveDetailModule(slot.moduleId)
-      if (slot.layoutId !== module.defaultLayoutId) throw new Error('Module outline layout does not match module ' + module.id)
+      if (input.confirmedFactKeys !== undefined) {
+        const readiness = checkModuleReadiness(module, input.confirmedFactKeys)
+        if (readiness.status === 'blocked') throw new Error('Module outline selects a module that cannot run: ' + readiness.reason)
+      }
+      const layout = resolveLayout(slot.layoutId, module.id, module.defaultLayoutId)
       // The category decides the asset role: a white-background slot filled by the hero
-      // module must still be a white-background asset, otherwise the platform compliance
-      // image is silently replaced by a generated scene.
+      // module must still be a white-background asset, otherwise platform compliance is lost.
       const role = slot.category === 'other' ? module.assetRole : CATEGORY_ROLE[slot.category]
-      push(slot.category, module.id, role, slot.rationale)
+      const explicitSource = slot.sourceImageId === undefined ? undefined : resolveOutlineSource(slot.sourceImageId)
+      push(slot.category, module.id, role, slot.rationale, explicitSource, layout.id)
     }
   } else {
     for (let index = 0; index < config.whiteBackground; index += 1) {
@@ -195,9 +223,15 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
     const rotation = input.preferredModuleIds && input.preferredModuleIds.length > 0
       ? input.preferredModuleIds
       : OTHER_MODULE_ROTATION
+    const eligibleRotation = input.confirmedFactKeys === undefined
+      ? rotation
+      : rotation.filter((moduleId) => checkModuleReadiness(resolveDetailModule(moduleId), input.confirmedFactKeys!).status !== 'blocked')
+    if (config.other > 0 && eligibleRotation.length === 0) {
+      throw new Error('No supporting detail module has the confirmed facts required by the asset matrix')
+    }
     const seed = Number.isSafeInteger(input.seed) ? (input.seed as number) : 0
     for (let index = 0; index < config.other; index += 1) {
-      const moduleId = rotation[((seed + index) % rotation.length + rotation.length) % rotation.length]!
+      const moduleId = eligibleRotation[((seed + index) % eligibleRotation.length + eligibleRotation.length) % eligibleRotation.length]!
       const module = resolveDetailModule(moduleId)
       push('other', module.id, module.assetRole, 'AI 智能匹配：' + module.marketingGoal)
     }

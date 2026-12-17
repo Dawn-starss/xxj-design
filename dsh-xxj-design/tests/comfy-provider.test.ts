@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -108,7 +109,7 @@ test('ComfyProvider uploads, queues, polls, downloads, and composites text local
     assert.equal(calls[4]!.url.searchParams.get('filename'), 'scene.png')
     assert.equal(result.providerId, 'comfyui')
     assert.equal(result.workflowId, 'product-fidelity-v1')
-    assert.deepEqual(result.usage, { attempts: 1, successes: 1, cloudCalls: 0 })
+    assert.deepEqual(result.usage, { attempts: 1, successes: 1, cloudCalls: 0, promptSubmitAttempts: 1 })
     assert.equal(result.seed, 17)
     assert.match(result.warnings.join(' '), /本地 Sharp 后处理/)
     assert.deepEqual(result.provenance.inputHashes, [sha256(await readFile(sourcePath))])
@@ -122,6 +123,229 @@ test('ComfyProvider uploads, queues, polls, downloads, and composites text local
     assert.equal(metadata.height, 64)
     const { data } = await sharp(result.outputPaths[0]!).extract({ left: 10, top: 10, width: 1, height: 1 }).raw().toBuffer({ resolveWithObject: true })
     assert.ok(data[0]! > 200 && data[1]! > 200 && data[2]! > 200, 'local text overlay panel should be visible')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider Qwen direct uses node 10 only and preserves Chinese prompts without legacy overlay', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-qwen-direct-'))
+  try {
+    const { sourcePath, scene } = await fixture(directory)
+    const calls: Array<{ url: URL; method: string; body: BodyInit | null | undefined }> = []
+    const fetchImpl = (async (input, init) => {
+      const url = new URL(String(input))
+      const method = init?.method ?? 'GET'
+      calls.push({ url, method, body: init?.body })
+      if (url.pathname === '/upload/image') return json({ name: 'qwen-source.png', subfolder: '', type: 'input' })
+      if (url.pathname === '/prompt') return json({ prompt_id: 'qwen-prompt' })
+      if (url.pathname === '/history/qwen-prompt') return json({
+        'qwen-prompt': { status: { status_str: 'success' }, outputs: {
+          '31:16': { images: [{ filename: 'wrong-cutout.png', subfolder: '', type: 'output' }] },
+          '10': { images: [{ filename: 'qwen-direct.png', subfolder: '', type: 'output' }] },
+        } },
+      })
+      if (url.pathname === '/view') {
+        assert.equal(url.searchParams.get('filename'), 'qwen-direct.png')
+        return new Response(new Blob([new Uint8Array(scene)]), { headers: { 'content-type': 'image/png' } })
+      }
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const workflowPath = fileURLToPath(new URL('../workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url))
+    const provider = new ComfyProvider({ outputDir: directory, qwenWorkflowPath: workflowPath, fetchImpl, pollIntervalMs: 1 })
+    const value = request(sourcePath)
+    value.workflowId = 'qwen-image-2.1-direct-v1'
+    value.prompt.positivePrompt = '  以原图为唯一商品参考，保持商品  细节不变，在柔和自然光下构图。 '
+    value.prompt.negativePrompt = ' 不要改变商品，不要添加文字、水印  或额外商品！ '
+    const result = await provider.generate(value, { now: () => new Date('2026-12-01T00:00:00.000Z') })
+    const queued = JSON.parse(String(calls.find((call) => call.url.pathname === '/prompt')?.body)) as { prompt: Record<string, { inputs: Record<string, unknown> }> }
+    assert.equal(queued.prompt['24']!.inputs.prompt, value.prompt.positivePrompt)
+    assert.equal(queued.prompt['24']!.inputs.negative_prompt, value.prompt.negativePrompt)
+    assert.equal(queued.prompt['24']!.inputs.resolution, 864)
+    assert.deepEqual(queued.prompt['24']!.inputs['images.image_1'], ['4', 0])
+    assert.equal(queued.prompt['4']!.inputs.image, 'qwen-source.png')
+    assert.equal(calls.filter((call) => call.url.pathname === '/prompt').length, 1)
+    assert.equal(provider.getCallCount(), 1)
+    assert.equal(provider.getPromptSubmitCount(), 1)
+    assert.equal(result.usage.promptSubmitAttempts, 1)
+    assert.equal(result.workflowId, 'qwen-image-2.1-direct-v1')
+    assert.equal(result.model, 'qwen-image-2.1-Q4_K_M.gguf')
+    assert.match(result.warnings.join(' '), /no background removal or text overlay/)
+    const metadata = await sharp(result.outputPaths[0]!).metadata()
+    assert.equal(metadata.width, 96)
+    assert.equal(metadata.height, 64)
+    const { data } = await sharp(result.outputPaths[0]!).extract({ left: 0, top: 0, width: 1, height: 1 }).raw().toBuffer({ resolveWithObject: true })
+    assert.ok(data[0]! > 240 && data[1]! > 240 && data[2]! > 240, 'contain fit should leave a white margin rather than crop the source output')
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider routes Qwen assets by asset workflowId when request workflowId is absent and never falls back to SDXL', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-qwen-route-'))
+  try {
+    const { sourcePath, scene } = await fixture(directory)
+    const calls: Array<{ url: URL; body: BodyInit | null | undefined }> = []
+    const fetchImpl = (async (input, init) => {
+      const url = new URL(String(input))
+      calls.push({ url, body: init?.body })
+      if (url.pathname === '/upload/image') return json({ name: 'qwen-source.png', subfolder: '', type: 'input' })
+      if (url.pathname === '/prompt') return json({ prompt_id: 'qwen-route-prompt' })
+      if (url.pathname === '/history/qwen-route-prompt') return json({
+        'qwen-route-prompt': { status: { status_str: 'success' }, outputs: { '10': { images: [{ filename: 'qwen.png', subfolder: '', type: 'output' }] } } },
+      })
+      if (url.pathname === '/view') return new Response(new Blob([new Uint8Array(scene)]), { headers: { 'content-type': 'image/png' } })
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const workflowPath = fileURLToPath(new URL('../workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url))
+    const provider = new ComfyProvider({ outputDir: directory, qwenWorkflowPath: workflowPath, fetchImpl, pollIntervalMs: 1 })
+    const value = request(sourcePath)
+    value.workflowId = undefined
+    value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+    value.prompt.positivePrompt = '以原图为唯一参考，保持商品细节，在自然光下构图。'
+    value.prompt.negativePrompt = '不要改变商品，不要添加文字或水印。'
+    const result = await provider.generate(value, {})
+    const queued = JSON.parse(String(calls.find((call) => call.url.pathname === '/prompt')?.body)) as {
+      prompt: Record<string, { class_type?: string; inputs?: Record<string, unknown> }>
+    }
+    assert.equal(queued.prompt['24']?.class_type, 'TextEncodeQwenImage21')
+    assert.equal(queued.prompt['24']?.inputs?.prompt, value.prompt.positivePrompt)
+    assert.equal(queued.prompt['24']?.inputs?.negative_prompt, value.prompt.negativePrompt)
+    assert.equal(result.workflowId, 'qwen-image-2.1-direct-v1')
+    assert.equal(calls.filter((call) => call.url.pathname === '/prompt').length, 1)
+    assert.equal(provider.getCallCount(), 1)
+    assert.equal(provider.getPromptSubmitCount(), 1)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider rejects Qwen invalid prompts and workflow mismatches before any upload or /prompt POST', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-qwen-validation-'))
+  try {
+    const { sourcePath } = await fixture(directory)
+    let fetchCalls = 0
+    const workflowPath = fileURLToPath(new URL('../workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url))
+    const provider = new ComfyProvider({
+      outputDir: directory,
+      qwenWorkflowPath: workflowPath,
+      fetchImpl: (async () => { fetchCalls += 1; throw new Error('network must not be called') }) as typeof fetch,
+    })
+    const validPositive = '以原图为唯一参考，保持商品细节，在自然光下构图。'
+    const validNegative = '不要改变商品，不要添加文字或水印。'
+    const cases: Array<{ mutate: (value: GenerationRequest) => void; message: RegExp }> = [
+      { mutate: (value) => { value.workflowId = 'qwen-image-2.1-direct-v1'; value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'; value.prompt.positivePrompt = 'clean studio, soft light'; value.prompt.negativePrompt = validNegative }, message: /Qwen positive prompt/ },
+      { mutate: (value) => { value.workflowId = 'qwen-image-2.1-direct-v1'; value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'; value.prompt.positivePrompt = validPositive; value.prompt.negativePrompt = '' }, message: /Qwen negative prompt/ },
+      { mutate: (value) => { value.workflowId = 'qwen-image-2.1-direct-v1'; value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'; value.prompt.positivePrompt = validPositive; value.prompt.negativePrompt = '文字，水印，模糊' }, message: /Qwen negative prompt/ },
+      { mutate: (value) => { value.workflowId = 'product-fidelity-v1'; value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'; value.prompt.positivePrompt = validPositive; value.prompt.negativePrompt = validNegative }, message: /workflowId does not match asset workflowId/ },
+      { mutate: (value) => { value.workflowId = 'qwen-image-2.1-direct-v1'; value.assetSpec.workflowId = 'product-fidelity-v1'; value.prompt.positivePrompt = validPositive; value.prompt.negativePrompt = validNegative }, message: /workflowId does not match asset workflowId/ },
+    ]
+    for (const item of cases) {
+      const value = request(sourcePath)
+      item.mutate(value)
+      await assert.rejects(provider.generate(value, {}), item.message)
+    }
+    assert.equal(fetchCalls, 0, 'invalid Qwen prompt or workflow mismatch must not contact ComfyUI')
+    assert.equal(provider.getCallCount(), 0)
+    assert.equal(provider.getPromptSubmitCount(), 0)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider counts actual /prompt POST attempts on failures separately from generation attempts', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-prompt-count-'))
+  try {
+    const { sourcePath, scene } = await fixture(directory)
+    const workflowPath = fileURLToPath(new URL('../workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url))
+    const qwenRequest = (): GenerationRequest => {
+      const value = request(sourcePath)
+      value.workflowId = 'qwen-image-2.1-direct-v1'
+      value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+      value.prompt.positivePrompt = '以原图为唯一参考，保持商品细节，在自然光下构图。'
+      value.prompt.negativePrompt = '不要改变商品，不要添加文字或水印。'
+      return value
+    }
+    let promptPosts = 0
+    const failed = new ComfyProvider({
+      outputDir: directory,
+      qwenWorkflowPath: workflowPath,
+      pollIntervalMs: 1,
+      fetchImpl: (async (input) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/upload/image') return json({ name: 'uploaded.png' })
+        if (url.pathname === '/prompt') {
+          promptPosts += 1
+          return json({ error: 'busy' }, 500)
+        }
+        throw new Error('Unexpected route: ' + url.pathname)
+      }) as typeof fetch,
+    })
+    await assert.rejects(failed.generate(qwenRequest(), {}), /HTTP 500/)
+    assert.equal(promptPosts, 1, 'one HTTP attempt must not be retried')
+    assert.equal(failed.getPromptSubmitCount(), 1)
+    assert.equal(failed.getPromptPostCount(), 1)
+    assert.equal(failed.getGenerationAttemptCount(), 1)
+
+    const uploadFailure = new ComfyProvider({
+      outputDir: directory,
+      qwenWorkflowPath: workflowPath,
+      pollIntervalMs: 1,
+      fetchImpl: (async (input) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/upload/image') return json({ error: 'upload failed' }, 503)
+        if (url.pathname === '/prompt') promptPosts += 1
+        throw new Error('Unexpected route: ' + url.pathname)
+      }) as typeof fetch,
+    })
+    await assert.rejects(uploadFailure.generate(qwenRequest(), {}), /HTTP 503/)
+    assert.equal(uploadFailure.getPromptSubmitCount(), 0, 'failure before /prompt must not count a prompt POST')
+    assert.equal(uploadFailure.getGenerationAttemptCount(), 1)
+
+    let missingIdPosts = 0
+    const missingId = new ComfyProvider({
+      outputDir: directory,
+      qwenWorkflowPath: workflowPath,
+      pollIntervalMs: 1,
+      fetchImpl: (async (input) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/upload/image') return json({ name: 'uploaded.png' })
+        if (url.pathname === '/prompt') {
+          missingIdPosts += 1
+          return json({})
+        }
+        throw new Error('Unexpected route: ' + url.pathname)
+      }) as typeof fetch,
+    })
+    await assert.rejects(missingId.generate(qwenRequest(), {}), /prompt_id/)
+    assert.equal(missingIdPosts, 1)
+    assert.equal(missingId.getPromptSubmitCount(), 1)
+    assert.equal(missingId.getGenerationAttemptCount(), 1)
+
+    let successPosts = 0
+    const success = new ComfyProvider({
+      outputDir: directory,
+      qwenWorkflowPath: workflowPath,
+      pollIntervalMs: 1,
+      fetchImpl: (async (input) => {
+        const url = new URL(String(input))
+        if (url.pathname === '/upload/image') return json({ name: 'uploaded.png' })
+        if (url.pathname === '/prompt') {
+          successPosts += 1
+          return json({ prompt_id: 'count-success' })
+        }
+        if (url.pathname === '/history/count-success') return json({
+          'count-success': { status: { status_str: 'success' }, outputs: { '10': { images: [{ filename: 'ok.png', subfolder: '', type: 'output' }] } } },
+        })
+        if (url.pathname === '/view') return new Response(new Blob([new Uint8Array(scene)]), { headers: { 'content-type': 'image/png' } })
+        throw new Error('Unexpected route: ' + url.pathname)
+      }) as typeof fetch,
+    })
+    const result = await success.generate(qwenRequest(), {})
+    assert.equal(successPosts, 1)
+    assert.equal(success.getPromptSubmitCount(), 1)
+    assert.equal(success.getGenerationAttemptCount(), 1)
+    assert.equal(result.usage.promptSubmitAttempts, 1)
   } finally {
     await rm(directory, { recursive: true, force: true })
   }
@@ -436,7 +660,8 @@ test('ComfyProvider cleans failed source-mask publication and retries without ca
     await rm(blockedMaskPath, { recursive: true, force: true })
     const result = await provider.generate(sceneRequest(sourcePath), {})
     assert.equal(counts.maskPrompts, 2, 'a failed mask computation must not populate the inputHash cache')
-    assert.equal(provider.getCallCount(), 4)
+    assert.equal(provider.getCallCount(), 2, 'generation attempts stay separate from mask/scene prompt submissions')
+    assert.equal(provider.getPromptSubmitCount(), 3)
     assert.equal(result.outputPaths[0], join(assetsDirectory, 'asset_1.png'))
     assert.deepEqual((await readdir(assetsDirectory)).sort(), [
       'asset_1-composed.png',
@@ -647,4 +872,99 @@ test('D3 family compilation appends required negative tags for the bound checkpo
   assert.equal(profile.family, 'sdxl')
   assert.equal(profile.supportsNegative, true)
   assert.ok(profile.requiredNegativeTags.includes('watermark'))
+})
+
+test('ComfyProvider direct-reference-image rejects a scene variant before upload or RMBG', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-direct-scene-'))
+  try {
+    const { sourcePath } = await fixture(directory)
+    let fetchCalls = 0
+    const workflowPath = fileURLToPath(new URL('../workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url))
+    const provider = new ComfyProvider({
+      outputDir: directory,
+      qwenWorkflowPath: workflowPath,
+      fetchImpl: (async () => { fetchCalls += 1; throw new Error('network must not be called') }) as typeof fetch,
+    })
+    const value = request(sourcePath)
+    value.workflowId = 'qwen-image-2.1-direct-v1'
+    value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+    value.assetSpec.processingRoute = 'direct-reference-image'
+    value.assetSpec.sceneVariant = {
+      key: 'studio', sceneId: 'neutral-studio', sceneDirection: 'studio', lightingDirection: 'soft',
+      compositionId: 'center', compositionDirection: 'centered', productScale: 0.6, denoise: 0.5,
+    }
+    await assert.rejects(provider.generate(value, {}), /direct-reference-image requires the Qwen direct workflow and cannot use a scene variant/)
+    assert.equal(fetchCalls, 0)
+    assert.equal(provider.getPromptSubmitCount(), 0)
+    assert.equal(provider.getCallCount(), 0)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider resolves the bundled Qwen workflow outside the repository cwd and keeps direct output free of RMBG', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-qwen-cwd-'))
+  const previousCwd = process.cwd()
+  try {
+    const { sourcePath, scene } = await fixture(directory)
+    let promptPosts = 0
+    const fetchImpl = (async (input, init) => {
+      const url = new URL(String(input))
+      if (url.pathname === '/upload/image') return json({ name: 'qwen-source.png', subfolder: '', type: 'input' })
+      if (url.pathname === '/prompt') {
+        promptPosts += 1
+        return json({ prompt_id: 'cwd-qwen-prompt' })
+      }
+      if (url.pathname === '/history/cwd-qwen-prompt') return json({
+        'cwd-qwen-prompt': { status: { status_str: 'success' }, outputs: { '10': { images: [{ filename: 'qwen.png', subfolder: '', type: 'output' }] } } },
+      })
+      if (url.pathname === '/view') return new Response(new Blob([new Uint8Array(scene)]), { headers: { 'content-type': 'image/png' } })
+      throw new Error('Unexpected route: ' + url.pathname)
+    }) as typeof fetch
+    const provider = new ComfyProvider({ outputDir: directory, fetchImpl, pollIntervalMs: 1 })
+    const value = request(sourcePath)
+    value.workflowId = undefined
+    value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+    value.assetSpec.processingRoute = 'direct-reference-image'
+    value.prompt.positivePrompt = '以原图为唯一商品参考，保持商品细节不变，在柔和自然光下构图。'
+    value.prompt.negativePrompt = '不要改变商品，不要添加文字、水印或额外商品。'
+    process.chdir(directory)
+    const result = await provider.generate(value, { now: () => new Date('2026-12-01T00:00:00.000Z') })
+    assert.equal(promptPosts, 1)
+    assert.equal(result.workflowId, 'qwen-image-2.1-direct-v1')
+    assert.match(result.warnings.join(' '), /no background removal or text overlay/)
+    assert.deepEqual(await readdir(join(directory, 'assets')), ['asset_1.png'])
+    assert.equal(existsSync(join(directory, 'assets', 'asset_1-source-mask.png')), false)
+  } finally {
+    process.chdir(previousCwd)
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('ComfyProvider rejects a configured Qwen workflow with an RMBG node before upload', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'dsh-comfy-qwen-rmbg-'))
+  try {
+    const { sourcePath } = await fixture(directory)
+    const originalWorkflow = await loadComfyWorkflow(fileURLToPath(new URL('../workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url)))
+    const mutated = structuredClone(originalWorkflow) as unknown as { prompt: Record<string, unknown> }
+    mutated.prompt['99'] = { class_type: 'RMBG', inputs: { image: ['4', 0] } }
+    const workflowPath = join(directory, 'qwen-with-rmbg.json')
+    await writeFile(workflowPath, JSON.stringify(mutated), 'utf8')
+    let fetchCalls = 0
+    const provider = new ComfyProvider({
+      outputDir: directory,
+      qwenWorkflowPath: workflowPath,
+      fetchImpl: (async () => { fetchCalls += 1; throw new Error('network must not be called') }) as typeof fetch,
+    })
+    const value = request(sourcePath)
+    value.workflowId = 'qwen-image-2.1-direct-v1'
+    value.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+    value.assetSpec.processingRoute = 'direct-reference-image'
+    value.prompt.positivePrompt = '以原图为唯一商品参考，保持商品细节不变，在柔和自然光下构图。'
+    value.prompt.negativePrompt = '不要改变商品，不要添加文字、水印或额外商品。'
+    await assert.rejects(provider.generate(value, {}), /RMBG|background-removal|cutout/)
+    assert.equal(fetchCalls, 0)
+  } finally {
+    await rm(directory, { recursive: true, force: true })
+  }
 })

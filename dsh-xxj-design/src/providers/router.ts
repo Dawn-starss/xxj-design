@@ -1,4 +1,6 @@
 import { stat } from 'node:fs/promises'
+import { sha256 } from '../core/hash.ts'
+import { stableJson } from '../core/ids.ts'
 import type {
   GenerationRequest,
   GenerationResult,
@@ -8,6 +10,8 @@ import type {
   ProviderHealth,
 } from '../core/types.ts'
 import { ProviderGenerationError } from './generationError.ts'
+import { assertAssetProcessingRoute } from '../core/processingRoute.ts'
+import { isQwenImageDirectWorkflow } from './modelProfiles.ts'
 
 export interface RoutedProviderOptions {
   primary: ImageProvider
@@ -53,7 +57,8 @@ async function withAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<
 export class RoutedProvider implements ImageProvider {
   readonly id = 'router'
   readonly capabilities: ProviderCapabilities
-  private readonly cache = new Map<string, GenerationResult>()
+  private readonly cache = new Map<string, { fingerprint: string; result: GenerationResult }>()
+  private readonly requestFingerprints = new Map<string, string>()
   private callCount = 0
 
   constructor(private readonly options: RoutedProviderOptions) {
@@ -97,6 +102,26 @@ export class RoutedProvider implements ImageProvider {
     }
   }
 
+  private requestFingerprint(request: GenerationRequest, requestedWorkflowId?: string): string {
+    return sha256(stableJson({ request, resolvedWorkflowId: requestedWorkflowId ?? null }))
+  }
+
+  private assertRequestFingerprint(request: GenerationRequest, fingerprint: string): void {
+    const previousFingerprint = this.requestFingerprints.get(request.idempotencyKey)
+    if (previousFingerprint && previousFingerprint !== fingerprint) {
+      throw new Error('RoutedProvider idempotency key was reused for a different request or processing route')
+    }
+    this.requestFingerprints.set(request.idempotencyKey, fingerprint)
+  }
+
+  private requestWorkflowId(request: GenerationRequest): string | undefined {
+    const assetWorkflowId = request.assetSpec.workflowId
+    if (assetWorkflowId && request.workflowId && assetWorkflowId !== request.workflowId) {
+      throw new Error('Generation workflowId does not match asset workflowId: ' + request.workflowId + ' vs ' + assetWorkflowId)
+    }
+    return request.workflowId ?? assetWorkflowId
+  }
+
   private assertBudget(request: GenerationRequest, nextAttempts: number): void {
     if (request.budget.maxTotalCalls < nextAttempts) {
       throw new Error('Generation budget allows only ' + request.budget.maxTotalCalls + ' total call(s)')
@@ -114,6 +139,7 @@ export class RoutedProvider implements ImageProvider {
     context: ProviderContext,
     reason: string,
     failedAttempts: number,
+    fingerprint: string,
   ): Promise<GenerationResult> {
     try {
       this.assertBudget(request, failedAttempts + 1)
@@ -123,6 +149,7 @@ export class RoutedProvider implements ImageProvider {
         cloudCalls: 0,
       })
     }
+    this.assertRequestFingerprint(request, fingerprint)
     this.callCount += 1
     const fallbackRequest = this.requestFor(this.options.fallback, request)
     let result: GenerationResult
@@ -144,7 +171,7 @@ export class RoutedProvider implements ImageProvider {
       },
       warnings: [...result.warnings, reason + '; fell back to ' + this.options.fallback.id],
     }
-    this.cache.set(request.idempotencyKey, structuredClone(merged))
+    this.cache.set(request.idempotencyKey, { fingerprint, result: structuredClone(merged) })
     return merged
   }
 
@@ -152,15 +179,28 @@ export class RoutedProvider implements ImageProvider {
     context.signal?.throwIfAborted()
     if (request.providerId !== this.id) throw new Error('RoutedProvider only accepts providerId=router')
     if (request.budget.maxTotalCalls < 1) throw new Error('Generation budget allows no total calls')
+    const requestedWorkflowId = this.requestWorkflowId(request)
+    assertAssetProcessingRoute(request.assetSpec, requestedWorkflowId)
+    const qwenRequest = isQwenImageDirectWorkflow(requestedWorkflowId)
+    const routePinned = request.assetSpec.processingRoute !== undefined && request.assetSpec.processingRoute !== 'white-background-composite'
+    const fallbackAllowed = (this.options.fallbackEnabled ?? true) && !qwenRequest && !routePinned
+    const fingerprint = this.requestFingerprint(request, requestedWorkflowId)
     const cached = this.cache.get(request.idempotencyKey)
     if (cached) {
-      const exists = await Promise.all(cached.outputPaths.map((path) => fileExists(path)))
-      if (exists.every(Boolean)) return structuredClone(cached)
+      if (cached.fingerprint !== fingerprint) {
+        throw new Error('RoutedProvider idempotency key was reused for a different request or processing route')
+      }
+      const exists = await Promise.all(cached.result.outputPaths.map((path) => fileExists(path)))
+      if (exists.every(Boolean)) return structuredClone(cached.result)
       this.cache.delete(request.idempotencyKey)
     }
 
+    if (request.assetSpec.processingRoute === 'source-preserving-layout') {
+      return this.fallbackResult(request, context, 'source-preserving-layout is routed to the deterministic local renderer', 0, fingerprint)
+    }
     if (request.assetSpec.role === 'white-background') {
-      return this.fallbackResult(request, context, 'white-background is routed to the deterministic local compositor', 0)
+      if (qwenRequest) throw new Error('Qwen direct workflow cannot be routed to the deterministic local compositor')
+      return this.fallbackResult(request, context, 'white-background is routed to the deterministic local compositor', 0, fingerprint)
     }
 
     const health = await withAbort(this.options.primary.healthcheck(context), context.signal).catch((error: unknown) => {
@@ -170,29 +210,44 @@ export class RoutedProvider implements ImageProvider {
     context.signal?.throwIfAborted()
     if (!health.ok) {
       const reason = 'primary provider ' + this.options.primary.id + ' healthcheck failed: ' + (health.detail ?? 'unavailable')
-      if (!(this.options.fallbackEnabled ?? true)) throw new Error(reason)
-      return this.fallbackResult(request, context, reason, 0)
+      if (!fallbackAllowed) {
+        if (qwenRequest) throw new ProviderGenerationError(reason + '; Qwen direct workflow cannot fall back to another provider', { attempts: 0, cloudCalls: 0 })
+        throw new Error(reason)
+      }
+      return this.fallbackResult(request, context, reason, 0, fingerprint)
     }
 
     this.assertBudget(request, 1)
+    this.assertRequestFingerprint(request, fingerprint)
     this.callCount += 1
-    const primaryRequest = this.requestFor(this.options.primary, request, request.workflowId ?? 'product-fidelity-v1')
+    const primaryRequest = this.requestFor(this.options.primary, request, requestedWorkflowId ?? 'product-fidelity-v1')
     try {
       const result = await this.options.primary.generate(primaryRequest, context)
       context.signal?.throwIfAborted()
-      this.cache.set(request.idempotencyKey, structuredClone(result))
+      this.cache.set(request.idempotencyKey, { fingerprint, result: structuredClone(result) })
       return result
     } catch (error) {
       if (isCancellation(error, context.signal)) throw error
       const reason = 'primary provider ' + this.options.primary.id + ' failed: ' + errorMessage(error)
-      if (!(this.options.fallbackEnabled ?? true)) {
+      if (qwenRequest) {
+        throw new ProviderGenerationError(reason + '; Qwen direct workflow cannot fall back to another provider', { attempts: 1, cloudCalls: 0 })
+      }
+      if (!fallbackAllowed) {
         throw new ProviderGenerationError(reason, { attempts: 1, cloudCalls: 0 })
       }
-      return this.fallbackResult(request, context, reason, 1)
+      return this.fallbackResult(request, context, reason, 1, fingerprint)
     }
   }
 
   getCallCount(): number {
     return this.callCount
+  }
+
+  getPromptSubmitCount(): number {
+    const count = (provider: ImageProvider): number => {
+      const candidate = provider as ImageProvider & { getPromptSubmitCount?: () => number }
+      return typeof candidate.getPromptSubmitCount === 'function' ? candidate.getPromptSubmitCount() : 0
+    }
+    return count(this.options.primary) + count(this.options.fallback)
   }
 }

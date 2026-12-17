@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { DatabaseSync } from 'node:sqlite'
 import { HostToolError, finalizeToolContent, renderToolOutput } from './errors.js'
 import { invokeDisposer, invokeRegistration, resolveDisposer } from './lifecycle.js'
-import { createDshProductGroupingAdapter, createDshProductUnderstandingAdapter } from './vision-understanding.js'
+import { createDshProductGroupingAdapter, createDshProductUnderstandingAdapter, readVerifiedImage } from './vision-understanding.js'
+import { createSessionDetailPageReviewAdapter } from './detail-page-review.js'
 import { createNativeSessionSourceImageTools } from './native-session-tools.js'
 import { createSessionPromptAdapter } from './prompt-adapter.js'
 import { createSessionDirectionPlanningAdapter } from './direction-planning.js'
@@ -32,14 +33,15 @@ import {
   buildPrompt,
   PROMPT_VERSION,
   stableJson,
-  composeAgentDetailPage,
-  defaultDetailPagePath,
   getStyle,
+  assertAssetProcessingRoute,
+  isQwenImageDirectWorkflow,
   planAssets,
   reviewAsset,
   sha256,
   SharpProvider,
   tools as agentTools,
+  verifyAgentDetailPageEvidence,
   productUnderstandingCandidateJsonSchema,
   productUnderstandingCandidateSchemaDescription,
   toProductFacts,
@@ -1648,6 +1650,7 @@ function resolveConfig(config = {}) {
     learningDatabasePath,
     workflowPath: resolve(config.workflowPath || join(libraryRoot, 'workflows', 'comfyui', 'xxj-authored-scene-20261208.json')),
     sceneWorkflowPath: resolve(config.sceneWorkflowPath || join(libraryRoot, 'workflows', 'comfyui', 'xxj-authored-scene-20261208.json')),
+    qwenWorkflowPath: resolve(config.qwenWorkflowPath || join(libraryRoot, 'workflows', 'comfyui', 'qwen-image-2.1-direct-v1.json')),
     comfyBaseUrl: config.comfyBaseUrl || 'http://127.0.0.1:8188',
     categoryProfile: getCategoryProfile(config.categoryId || 'general/accessory'),
     storageKey: ensureStorageKey(stateDirectory, config.internalStorageKey || config.storageKey),
@@ -1742,7 +1745,8 @@ function wrapTool(name, description, parameters, timeoutMs, tool, options = {}) 
             throw error
           }
           throwIfLeaseLost()
-          const value = prepared.persisted ?? await tool.execute(prepared.args, { signal: operationSignal, ...(exec.agent !== undefined ? { agent: exec.agent } : {}) })
+          const toolContext = prepared.toolContext && typeof prepared.toolContext === 'object' ? prepared.toolContext : {}
+          const value = prepared.persisted ?? await tool.execute(prepared.args, { ...toolContext, signal: operationSignal, ...(exec.agent !== undefined ? { agent: exec.agent } : {}) })
           // A long operation whose cross-process lease was lost must never report
           // a committed result. Its AbortSignal was aborted on heartbeat loss so
           // cooperative state commits fail closed before saving.
@@ -1763,12 +1767,20 @@ function wrapTool(name, description, parameters, timeoutMs, tool, options = {}) 
   }
 }
 
+function canonicalOfferedChoice(returnedLabel, choices) {
+  if (choices.includes(returnedLabel)) return returnedLabel
+  const suffix = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
+  const matches = choices.filter((choice) => choice.replace(suffix, '') === returnedLabel)
+  return matches.length === 1 ? matches[0] : undefined
+}
+
 /** Renders the answers a real user gave into the id -> text map the state machine stores. */
 function expectedAnswersFromAsk(userAnswers) {
   const answers = {}
   for (const answer of userAnswers) {
+    if (typeof answer.id !== 'string' || !answer.id) continue
     const value = answer.custom !== undefined && answer.custom.trim() ? answer.custom : answer.selected.join('、')
-    if (value.trim()) answers[answer.id] = value
+    if (value.trim()) Object.defineProperty(answers, answer.id, { value, enumerable: true, configurable: true, writable: true })
   }
   return answers
 }
@@ -1783,6 +1795,9 @@ function checkSubmittedAnswersMatchAsk(pendingUserAnswers, args) {
   if (!pending) {
     throw new Error('submit_agent_user_answers requires a prior ask_agent_user_once for this task; answers must come from the user')
   }
+  if (pending.taskId !== undefined && pending.taskId !== args.taskId) {
+    throw new Error('submit_agent_user_answers must answer the questions asked for this task')
+  }
   if (args.expectedRevision !== pending.expectedRevision) {
     throw new Error('submit_agent_user_answers must answer the questions asked at revision ' + pending.askedRevision)
   }
@@ -1794,9 +1809,10 @@ function checkSubmittedAnswersMatchAsk(pendingUserAnswers, args) {
     throw new Error('answers must cover exactly the questions that were asked: ' + expectedKeys.join(', '))
   }
   for (const key of expectedKeys) {
-    const submittedValue = typeof submitted[key] === 'string' ? submitted[key].trim() : undefined
-    if (submittedValue !== expected[key].trim()) {
-      throw new Error('answer for ' + key + ' must be exactly the value the user provided: ' + expected[key])
+    const submittedValue = Object.hasOwn(submitted, key) && typeof submitted[key] === 'string' ? submitted[key].trim() : undefined
+    const expectedValue = Object.hasOwn(expected, key) && typeof expected[key] === 'string' ? expected[key] : undefined
+    if (expectedValue === undefined || submittedValue !== expectedValue.trim()) {
+      throw new Error('answer for ' + key + ' must be exactly the value the user provided: ' + expectedValue)
     }
   }
   return { args, pending }
@@ -1814,6 +1830,58 @@ function plannedSpecs(facts, profile, direction) {
     includeWhiteBackground: false,
     preferredStyleDirectionId: direction,
   })
+}
+
+/**
+ * Qwen direct-image prompt writing attaches the selected source image to the
+ * current session model. Verify the source id/hash against the signed task and
+ * selected delivery item before any model invocation, and bind authorization to
+ * that exact task/source pair. Never fall back to another source.
+ */
+async function verifyQwenVisionSource({ persisted, context, facts, spec, source }) {
+  if (persisted.taskId !== context.taskId) {
+    throw new HostToolError('AUTHORIZATION_REQUIRED', 'Qwen vision authorization is not bound to the current task')
+  }
+  const authorization = persisted.requirements?.authorization
+  if (authorization?.privacyAcknowledged !== true) {
+    throw new HostToolError('AUTHORIZATION_REQUIRED', 'Qwen visual prompt writing requires current-session image processing authorization for this task and source')
+  }
+  const selectedSourceId = spec.sourceImageId
+  if (typeof selectedSourceId !== 'string' || selectedSourceId.trim().length === 0 || selectedSourceId !== selectedSourceId.trim()) {
+    throw new HostToolError('ATTACHMENT_ERROR', 'Qwen selected item has no verified source image id')
+  }
+  const signedGroup = (persisted.groups ?? []).find((item) => item.productId === facts.productId)
+  const taskGroup = (context.groups ?? []).find((item) => item.productId === facts.productId)
+  if (!signedGroup || !taskGroup
+    || !signedGroup.sourceImageIds.includes(selectedSourceId)
+    || !taskGroup.sourceImageIds.includes(selectedSourceId)) {
+    throw new HostToolError('ATTACHMENT_ERROR', 'Qwen selected item source image is not part of the signed product group')
+  }
+  const signed = (persisted.sourceImages ?? []).find((image) => image.id === selectedSourceId)
+  const taskSource = (context.sourceImages ?? []).find((image) => image.id === selectedSourceId)
+  if (!signed || !taskSource || signed.path !== taskSource.path || signed.hash !== taskSource.hash) {
+    throw new HostToolError('ATTACHMENT_ERROR', 'Qwen vision source image does not match the signed task source id/hash')
+  }
+  const analysisSources = (facts.sourceImages ?? []).filter((image) => image.id === selectedSourceId)
+  if (analysisSources.length !== 1 || !source || source.id !== selectedSourceId
+    || analysisSources[0].path !== signed.path || analysisSources[0].hash !== signed.hash
+    || source.path !== signed.path || source.hash !== signed.hash) {
+    throw new HostToolError('ATTACHMENT_ERROR', 'Qwen vision source image does not match the selected item source; no fallback source is allowed')
+  }
+  try {
+    await readVerifiedImage({ id: signed.id, path: signed.path, hash: signed.hash })
+  } catch (error) {
+    throw new HostToolError('ATTACHMENT_ERROR', 'Qwen vision source image failed verified-image checks (size, magic or hash): ' + (error instanceof Error ? error.message : String(error)))
+  }
+  return {
+    source: { ...taskSource },
+    authorization: {
+      taskId: persisted.taskId,
+      sourceImageId: signed.id,
+      sourceHash: signed.hash,
+      privacyAcknowledged: true,
+    },
+  }
 }
 
 export function createAgentHostTools(ctx, config = {}) {
@@ -1895,6 +1963,7 @@ export function createAgentHostTools(ctx, config = {}) {
     baseUrl: executionSettings?.comfyBaseUrl || resolved.comfyBaseUrl,
     workflowPath: executionSettings?.workflowPath || resolved.workflowPath,
     sceneWorkflowPath: executionSettings?.sceneWorkflowPath || resolved.sceneWorkflowPath,
+    qwenWorkflowPath: resolved.qwenWorkflowPath,
     workflow: executionSettings?.workflow,
     outputDir,
     requestTimeoutMs: 60_000,
@@ -2043,13 +2112,30 @@ export function createAgentHostTools(ctx, config = {}) {
         for (const spec of plannedItems) {
           assertNotCancelled(signal)
           if (polishRun.only && !polishRun.only.has(spec.id)) continue
-          let source = facts.sourceImages.find((image) => image.id === spec.sourceImageId)
-          if (!planned && !source) source = facts.sourceImages[0]
-          if (!source) throw new Error('Product facts have no source image: ' + facts.productId)
+          const effectiveWorkflowId = spec.workflowId ?? (spec.processingRoute ? undefined : executionSettings?.workflowId)
+          const assetSpec = !spec.workflowId && effectiveWorkflowId
+            ? { ...spec, workflowId: effectiveWorkflowId }
+            : spec
+          assertAssetProcessingRoute(assetSpec, effectiveWorkflowId)
+          const qwenDirect = assetSpec.role !== 'white-background'
+            && (assetSpec.processingRoute === 'direct-reference-image' || isQwenImageDirectWorkflow(assetSpec.workflowId))
+          let source = facts.sourceImages.find((image) => image.id === assetSpec.sourceImageId)
+          if (!planned && !source && !qwenDirect) source = facts.sourceImages[0]
+          if (!source) {
+            if (qwenDirect) {
+              throw new HostToolError('ATTACHMENT_ERROR', 'Qwen selected item source image ' + assetSpec.sourceImageId + ' is missing from product analysis sources; no fallback source is allowed')
+            }
+            throw new Error('Product facts have no source image: ' + facts.productId)
+          }
+          let qwenVision
+          if (qwenDirect) {
+            qwenVision = await verifyQwenVisionSource({ persisted, context, facts, spec: assetSpec, source })
+            source = qwenVision.source
+          }
           // Direction and style are signed into the delivery; resolve the full
           // direction contract from task state so both reach the prompt.
-          const directionCandidate = spec.directionId
-            ? (persisted.directionCandidates[facts.productId] ?? []).find((candidate) => candidate.directionId === spec.directionId)
+          const directionCandidate = assetSpec.directionId
+            ? (persisted.directionCandidates[facts.productId] ?? []).find((candidate) => candidate.directionId === assetSpec.directionId)
             : (persisted.directionCandidates[facts.productId] ?? []).find((candidate) => candidate.id === direction.candidateId)
           const directionContext = directionCandidate ? {
             directionId: directionCandidate.directionId,
@@ -2065,13 +2151,13 @@ export function createAgentHostTools(ctx, config = {}) {
           } : undefined
           // White-background deliverables are plain canvas composites, not generated
           // images; ComfyUI refuses them by contract, so Sharp renders them locally.
-          if (spec.role === 'white-background') {
+          if (assetSpec.role === 'white-background') {
             const sharpProvider = new SharpProvider({ outputDir: stagingDirectory })
             const sharpRequest = {
-              idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + (polishRun.variant === 'base' ? '' : ':' + polishRun.variant) + ':' + spec.id,
-              assetSpec: spec,
+              idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + (polishRun.variant === 'base' ? '' : ':' + polishRun.variant) + ':' + assetSpec.id,
+              assetSpec: assetSpec,
               sourceImages: [source.path],
-              prompt: buildStructuredPrompt(spec, facts, context.categoryProfile, directionContext),
+              prompt: buildStructuredPrompt(assetSpec, facts, context.categoryProfile, directionContext),
               providerId: 'sharp',
               workflowId: 'sharp-composite-v1',
               budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
@@ -2079,20 +2165,21 @@ export function createAgentHostTools(ctx, config = {}) {
             }
             const sharpResult = await sharpProvider.generate(sharpRequest, { signal })
             const sharpOutputPath = sharpResult.outputPaths[0]
-            if (!sharpOutputPath) throw new Error('Sharp provider returned no output path for ' + spec.id)
+            if (!sharpOutputPath) throw new Error('Sharp provider returned no output path for ' + assetSpec.id)
             const sharpHash = sha256(readFileSync(sharpOutputPath))
             assets.push({
-              assetId: spec.id,
+              assetId: assetSpec.id,
               productId: facts.productId,
-              role: spec.role,
+              role: assetSpec.role,
               path: sharpOutputPath,
               hash: sharpHash,
-              width: spec.width,
-              height: spec.height,
+              width: assetSpec.width,
+              height: assetSpec.height,
             })
             routes.push({
-              assetId: spec.id,
+              assetId: assetSpec.id,
               assetHash: sharpHash,
+              ...(assetSpec.processingRoute ? { processingRoute: assetSpec.processingRoute } : {}),
               providerId: 'sharp',
               attempts: ['sharp'],
               fallbackUsed: false,
@@ -2101,34 +2188,55 @@ export function createAgentHostTools(ctx, config = {}) {
             })
             continue
           }
-          // Adaptive prompt: the session model may author descriptive fields only; core
-          // re-validates the patch and falls back to local rules when it does not pass.
-          let structuredPrompt = buildStructuredPrompt(spec, facts, context.categoryProfile, directionContext)
+          // Adaptive prompt: the session model may author descriptive fields only;
+          // Qwen direct requires an accepted Chinese natural-language prompt and never
+          // falls back to local rules or rewrites the authored negative prompt.
+          let structuredPrompt = buildStructuredPrompt(assetSpec, facts, context.categoryProfile, directionContext)
           let promptSource = 'fallback'
           let promptVersion = PROMPT_VERSION
-          const promptAdapter = createSessionPromptAdapter({ ctx, agent: sessionAgent })
+          const promptAdapter = createSessionPromptAdapter({
+            ctx,
+            agent: sessionAgent,
+            ...(qwenDirect ? {
+              taskId: context.taskId,
+              visionImage: { taskId: context.taskId, id: source.id, path: source.path, hash: source.hash },
+              visionAuthorization: qwenVision.authorization,
+              allowVisionInput: qwenVision.authorization.privacyAcknowledged === true,
+              purpose: 'qwen-image-2.1-visual-prompt',
+            } : {}),
+          })
+          if (qwenDirect && !promptAdapter) {
+            throw new HostToolError('MODEL_UNAVAILABLE', 'Qwen direct generation requires a current-session vision-capable prompt model; local fallback is not allowed')
+          }
           if (promptAdapter) {
             // The signed delivery item already carries the effective style (user
             // choice wins at planning time); fall back to the candidate's style
             // only when the item's value is missing or no longer resolvable.
-            const styleProfile = getStyle(spec.styleDirectionId ?? '') ?? getStyle(directionCandidate?.styleId ?? '')
+            const styleProfile = getStyle(assetSpec.styleDirectionId ?? '') ?? getStyle(directionCandidate?.styleId ?? '')
             try {
               const built = await buildPrompt({
                 productFacts: facts,
                 categoryProfile: context.categoryProfile,
-                assetSpec: spec,
+                assetSpec: assetSpec,
                 ...(directionContext ? { direction: directionContext } : {}),
                 ...(styleProfile ? { styleDirection: { id: styleProfile.id, direction: styleProfile.description } } : {}),
                 provider: { id: 'comfyui', capabilities: { referenceImages: true, imageToImage: true, maskInpaint: true, textRendering: false, maxBatch: 1, supportedRatios: ['1:1', '4:5', '3:4', '16:9', '9:16'], localOnly: true } },
                 budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
-                revisionInstructions: polishRun.revisions.get(spec.id) ?? [],
-                ...(executionSettings?.workflowId ? { workflowVersion: executionSettings.workflowId } : {}),
+                revisionInstructions: polishRun.revisions.get(assetSpec.id) ?? [],
+                ...(assetSpec.workflowId ? { workflowVersion: assetSpec.workflowId } : executionSettings?.workflowId ? { workflowVersion: executionSettings.workflowId } : {}),
               }, { adapter: promptAdapter, signal })
+              if (built.generation.mode !== 'ai' && qwenDirect) {
+                throw new HostToolError('MODEL_UNAVAILABLE', 'Qwen direct generation requires an accepted AI-authored Chinese visual prompt from the session model; local fallback is not allowed')
+              }
               structuredPrompt = built.prompt
               promptSource = built.generation.mode === 'ai' ? 'ai' : 'fallback'
               promptVersion = built.audit.version
             } catch (error) {
               assertNotCancelled(signal, error)
+              if (qwenDirect) {
+                if (error instanceof HostToolError) throw error
+                throw new HostToolError('INVALID_OUTPUT', error instanceof Error ? error.message : String(error))
+              }
               // Invalid model descriptions may use the deterministic prompt.
             }
           }
@@ -2136,12 +2244,12 @@ export function createAgentHostTools(ctx, config = {}) {
           // Hash only; the observation layer never stores prompt text.
           const promptHash = sha256(stableJson(structuredPrompt))
           const request = {
-            idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + (polishRun.variant === 'base' ? '' : ':' + polishRun.variant) + ':' + spec.id,
-            assetSpec: spec,
+            idempotencyKey: 'agent-production:' + context.taskId + ':' + productionAttempt + (polishRun.variant === 'base' ? '' : ':' + polishRun.variant) + ':' + assetSpec.id,
+            assetSpec: assetSpec,
             sourceImages: [source.path],
             prompt: structuredPrompt,
             providerId: 'comfyui',
-            workflowId: executionSettings?.workflowId || 'product-fidelity-v1',
+            workflowId: assetSpec.workflowId || executionSettings?.workflowId || 'product-fidelity-v1',
             budget: { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 },
             privacy: { allowUpload: false },
           }
@@ -2150,7 +2258,7 @@ export function createAgentHostTools(ctx, config = {}) {
           let failedCloudCalls = 0
           let fallbackReason = cloudConstructionFailure ? 'Cloud provider construction failed before any generation request' : undefined
           let reservation
-          if (cloudProvider) {
+          if (cloudProvider && !assetSpec.processingRoute) {
             try {
               reservation = await cloudBudget.reserve({
                 taskId: context.taskId,
@@ -2204,21 +2312,22 @@ export function createAgentHostTools(ctx, config = {}) {
             result = await productionProvider.generate(request, { signal })
           }
           const outputPath = result.outputPaths[0]
-          if (!outputPath) throw new Error('Generation provider returned no output path for ' + spec.id)
+          if (!outputPath) throw new Error('Generation provider returned no output path for ' + assetSpec.id)
           const bytes = readFileSync(outputPath)
           const assetHash = sha256(bytes)
           assets.push({
-            assetId: spec.id,
+            assetId: assetSpec.id,
             productId: facts.productId,
-            role: spec.role,
+            role: assetSpec.role,
             path: outputPath,
             hash: assetHash,
-            width: spec.width,
-            height: spec.height,
+            width: assetSpec.width,
+            height: assetSpec.height,
           })
           routes.push({
-            assetId: spec.id,
+            assetId: assetSpec.id,
             assetHash,
+            ...(assetSpec.processingRoute ? { processingRoute: assetSpec.processingRoute } : {}),
             providerId: result.providerId,
             attempts,
             fallbackUsed: attempts.length > 1,
@@ -2493,11 +2602,36 @@ export function createAgentHostTools(ctx, config = {}) {
         reviewer: needsPolishReview ? 'vision-ai' : report.reviewer,
       })
     }
+    const pageReports = []
+    if (state.delivery?.platform && Array.isArray(state.detailPages)) {
+      const execution = executionContext.getStore()
+      const pageReviewer = createSessionDetailPageReviewAdapter({
+        ctx,
+        agent: execution?.agent,
+        signal: execution?.signal,
+      })
+      if (pageReviewer && state.requirements?.authorization?.privacyAcknowledged) {
+        for (const product of state.delivery.products) {
+          const page = state.detailPages.find((candidate) => candidate.productId === product.productId)
+          if (!page) continue
+          try {
+            await verifyAgentDetailPageEvidence(state, page, state.assets)
+            pageReports.push(await pageReviewer.review({ state, page }, {
+              agent: execution?.agent,
+              signal: execution?.signal,
+            }))
+          } catch (error) {
+            const code = typeof error?.code === 'string' ? error.code : 'review-unavailable'
+            console.warn('[xxj-design] Detail-page visual review was not completed for ' + product.productId + ' (' + code + ')')
+          }
+        }
+      }
+    }
     const status = assetReports.some((report) => report.status === 'failed')
       ? 'failed'
       : assetReports.some((report) => report.status === 'needs-human') ? 'needs-human' : 'passed'
     const reason = status === 'passed' ? undefined : assetReports.flatMap((report) => report.issues.map((issue) => report.assetId + ': ' + issue.code + ' ' + issue.message)).join('; ')
-    return { status, ...(reason ? { reason } : {}), assetReports, checkedAt: new Date().toISOString(), reviewer: 'local-rules' }
+    return { status, ...(reason ? { reason } : {}), assetReports, ...(pageReports.length ? { pageReports } : {}), checkedAt: new Date().toISOString(), reviewer: 'local-rules' }
   }
 
   mkdirSync(join(resolved.stateDirectory, 'session-source'), { recursive: true, mode: 0o700 })
@@ -4055,8 +4189,11 @@ export function createAgentHostTools(ctx, config = {}) {
       },
       required: ['taskId', 'expectedRevision', 'productId', 'confirmationRevision', 'decisions'],
     }, 120_000, sku.confirmAgentSkus),
-    hostWrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性六维评分（商品保真、品牌匹配、平台可读性、构图、差异化、真实感）并自动选优；仅调用本机ComfyUI。全部未过阈值时可为该商品自动重采，最多三轮，额度耗尽则返回明确失败原因。', {
-      type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' } }, required: ['taskId', 'expectedRevision', 'productId'],
+    hostWrapTool('sample_agent_directions', '为单个商品生成三方向真实本机样张，执行确定性六维评分（商品保真、品牌匹配、平台可读性、构图、差异化、真实感）并自动选优；仅调用本机ComfyUI。全部未过阈值时可为该商品自动重采，最多三轮，额度耗尽则返回明确失败原因。可选 sourceImageId 显式指定已校验源图，多图未指定时核心拒绝。', {
+      type: 'object', additionalProperties: false, properties: {
+        taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, productId: { type: 'string' },
+        sourceImageId: { type: 'string', description: '可选：从该商品组已校验源图中显式选择方向采样使用的源图 ID；多图组缺省时由核心 fail closed。' },
+      }, required: ['taskId', 'expectedRevision', 'productId'],
     }, 1_800_000, directions.sampleAgentDirections, {
       beforeExecute: async (args, exec) => {
         if (typeof args?.taskId !== 'string' || typeof args?.productId !== 'string') return { args }
@@ -4172,6 +4309,7 @@ export function createAgentHostTools(ctx, config = {}) {
           userFacts: args.products.map((product) => [product.productId, product.userFacts ?? []]),
           profile: profile.version,
           requirements: state.requirements,
+          understandingObservations: state.understanding?.observations ?? [],
           directions: state.groups.map((group) => {
             const candidateId = state.selectedDirections?.[group.productId]?.candidateId
             return [group.productId, state.directionCandidates?.[group.productId]?.find((item) => item.id === candidateId) ?? null]
@@ -4215,11 +4353,35 @@ export function createAgentHostTools(ctx, config = {}) {
           }
           if (moduleAdapter && args.assetMatrix) {
             try {
+              const group = (state.groups ?? []).find((item) => item.productId === product.productId)
+              const groupSourceIds = new Set(group?.sourceImageIds ?? [])
+              const verifiedGroupSources = (state.sourceImages ?? [])
+                .filter((source) => groupSourceIds.has(source.id))
+                .map((source) => ({ id: source.id, width: source.width, height: source.height }))
+              // Safe per-image semantic summaries from committed understanding evidence:
+              // keep only observations whose evidence points at a source image in this
+              // product group. Uncertainties/guesses never become facts.
+              const committedObservations = (state.understanding?.observations ?? [])
+                .filter((entry) => entry.productId === product.productId)
+                .map((entry) => ({
+                  productId: entry.productId,
+                  observations: (entry.observations ?? [])
+                    .map((observation) => ({
+                      text: observation.text,
+                      evidenceRefs: (observation.evidenceRefs ?? []).filter((ref) => typeof ref === 'string'
+                        && ref.startsWith('source:') && groupSourceIds.has(ref.slice('source:'.length))),
+                    }))
+                    .filter((observation) => typeof observation.text === 'string' && observation.text.trim().length > 0
+                      && observation.evidenceRefs.length > 0),
+                }))
+                .filter((entry) => entry.observations.length > 0)
               modulePlans[product.productId] = await moduleAdapter.build({
                 config: args.assetMatrix,
                 facts,
                 requirements: state.requirements,
                 ...(direction ? { direction } : {}),
+                ...(verifiedGroupSources.length > 0 ? { sourceImages: verifiedGroupSources } : {}),
+                ...(committedObservations.length > 0 ? { observations: committedObservations } : {}),
               }, { signal: exec.signal })
             } catch {
               // The core tool falls back per product and reports source=fallback with a reason.
@@ -4266,7 +4428,7 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       },
     }),
-    hostWrapTool('ask_agent_user_once', '把当前需要用户决定的问题一次性提交给用户；必须使用此工具而非通用ask_user_question。传了 choices 的问题，用户答案必须是其中一项。返回的 answersToSubmit 必须原样作为 submit_agent_user_answers 的 answers 传入。', {
+    hostWrapTool('ask_agent_user_once', '把当前需要用户决定的问题一次性提交给用户；必须使用此工具而非通用ask_user_question。传了 choices 的问题会向用户展示这些选项，用户也可以自行填写答案。返回的 answersToSubmit 必须原样作为 submit_agent_user_answers 的 answers 传入。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, questions: { type: 'array', items: questionInputSchema } }, required: ['taskId', 'expectedRevision', 'questions'],
     }, 1_800_000, questions.askAgentUserOnce, {
       beforeExecute: async (args, exec) => {
@@ -4275,11 +4437,16 @@ export function createAgentHostTools(ctx, config = {}) {
         if (state.revision !== parsed.expectedRevision) {
           throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
         }
-        if (state.phase === 'awaiting-user' || state.blockingQuestions.length > 0) {
-          throw new Error('Agent task already has pending user questions')
+        // Validate against the analysis understanding and canonicalize choices before
+        // opening the native UI. The same canonical questions are offered and persisted.
+        let resolvedQuestions
+        try {
+          resolvedQuestions = agentTools.resolveAgentUserQuestions(state, parsed.questions)
+        } catch (error) {
+          throw new HostToolError('INVALID_INPUT', error instanceof Error ? error.message : String(error))
         }
         const asked = await ctx.userQuestions.ask({
-          questions: parsed.questions.map((question) => ({
+          questions: resolvedQuestions.map((question) => ({
             id: question.id,
             question: question.question,
             header: question.kind,
@@ -4289,46 +4456,97 @@ export function createAgentHostTools(ctx, config = {}) {
           ...(exec.agent !== undefined ? { agent: exec.agent } : {}),
           signal: exec.signal,
         })
-        const userAnswers = asked.answers.map((answer) => ({
-          id: answer.id,
-          selected: [...answer.selected],
-          ...(answer.custom !== undefined ? { custom: answer.custom } : {}),
-        }))
-        // A user who types their own answer instead of picking an offered option is still
-        // answering: drop the option list for that question so the answer can be committed.
-        // The guard below still requires the submitted text to be exactly what the user gave.
-        const answersById = new Map(userAnswers.map((answer) => [answer.id, answer]))
-        const commitQuestions = parsed.questions.map((question) => {
-          if (!question.choices) return question
-          const answer = answersById.get(question.id)
-          const value = answer ? expectedAnswersFromAsk([answer])[question.id] : undefined
-          if (value === undefined || question.choices.includes(value)) return question
-          // Drop the key entirely: an explicit undefined would be signed in memory but
-          // dropped when the state is written as JSON, invalidating its signature.
-          const { choices: _choices, ...rest } = question
-          return rest
+        if (!asked || !Array.isArray(asked.answers)) {
+          throw new HostToolError('INVALID_INPUT', 'User question service returned an invalid answer list')
+        }
+        const userAnswers = asked.answers.map((answer) => {
+          if (!answer || typeof answer !== 'object' || typeof answer.id !== 'string' || !answer.id
+            || !Array.isArray(answer.selected) || answer.selected.some((value) => typeof value !== 'string')
+            || (answer.custom !== undefined && typeof answer.custom !== 'string')) {
+            throw new HostToolError('INVALID_INPUT', 'User question service returned answers that do not match the asked question IDs')
+          }
+          return {
+            id: answer.id,
+            selected: [...answer.selected],
+            ...(answer.custom !== undefined ? { custom: answer.custom } : {}),
+          }
         })
-        // The answers handed back here are the only values submit_agent_user_answers
-        // may commit; otherwise a model can invent "user" answers without ever asking.
-        pendingUserAnswers.set(parsed.taskId, {
+        const askedIds = new Set(resolvedQuestions.map((question) => question.id))
+        const seenAnswerIds = new Set()
+        for (const answer of userAnswers) {
+          if (!askedIds.has(answer.id) || seenAnswerIds.has(answer.id)) {
+            throw new HostToolError('INVALID_INPUT', 'User question service returned answers that do not match the asked question IDs')
+          }
+          seenAnswerIds.add(answer.id)
+          const question = resolvedQuestions.find((item) => item.id === answer.id)
+          if (question?.choices) {
+            answer.selected = answer.selected.map((label) => {
+              const canonicalChoice = canonicalOfferedChoice(label, question.choices)
+              if (canonicalChoice === undefined) {
+                throw new HostToolError('INVALID_INPUT', 'User question service returned an option that was not offered for question: ' + answer.id)
+              }
+              return canonicalChoice
+            })
+          }
+        }
+        const expectedAnswers = expectedAnswersFromAsk(userAnswers)
+        // Only a custom value the native UI returned for a canonical choice question is
+        // trusted; model-supplied question.answer fields never grant custom authorization.
+        const customAnswers = {}
+        for (const answer of userAnswers) {
+          const question = resolvedQuestions.find((item) => item.id === answer.id)
+          if (question?.choices && answer.selected.some((choice) => !question.choices.includes(choice))) {
+            throw new HostToolError('INVALID_INPUT', 'User question service returned an option that was not offered for question: ' + answer.id)
+          }
+          if (typeof answer.custom !== 'string' || !answer.custom.trim()) continue
+          const value = Object.hasOwn(expectedAnswers, answer.id) ? expectedAnswers[answer.id] : undefined
+          if (value === undefined) continue
+          if (question?.choices && !question.choices.includes(value.trim())) {
+            Object.defineProperty(customAnswers, answer.id, { value, enumerable: true, configurable: true, writable: true })
+          }
+        }
+        for (const question of resolvedQuestions) {
+          if (question.required && !Object.hasOwn(expectedAnswers, question.id)) {
+            throw new HostToolError('INVALID_INPUT', 'User question service did not answer required question: ' + question.id)
+          }
+        }
+        // The exact answers and revision are bound only after the state transition succeeds.
+        return {
+          args: { ...parsed, questions: resolvedQuestions },
+          userAnswers,
+          expectedAnswers,
+          customAnswers,
           askedRevision: parsed.expectedRevision,
-          expectedRevision: parsed.expectedRevision + 1,
-          answers: expectedAnswersFromAsk(userAnswers),
-        })
-        return { args: { ...parsed, questions: commitQuestions }, userAnswers }
+        }
       },
-      transform: (value, _args, _exec, prepared) => ({
-        ...value,
-        userAnswers: prepared.userAnswers,
-        // The exact id -> text map submit_agent_user_answers accepts, so the model does not
-        // have to convert the answer list itself and cannot reword what the user chose.
-        answersToSubmit: expectedAnswersFromAsk(prepared.userAnswers),
-      }),
+      transform: (value, args, _exec, prepared) => {
+        pendingUserAnswers.set(args.taskId, {
+          taskId: args.taskId,
+          askedRevision: prepared.askedRevision,
+          expectedRevision: value.revision,
+          answers: prepared.expectedAnswers,
+          customAnswers: prepared.customAnswers,
+        })
+        return {
+          ...value,
+          userAnswers: prepared.userAnswers,
+          // The exact id -> text map submit_agent_user_answers accepts, so the model does not
+          // have to convert the answer list itself and cannot reword what the user chose.
+          answersToSubmit: prepared.expectedAnswers,
+        }
+      },
     }),
     hostWrapTool('submit_agent_user_answers', '提交用户明确答案并恢复此前阶段；answers 必须与 ask_agent_user_once 返回的 answersToSubmit 完全一致，不会自动重新分析商品。', {
       type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, answers: { type: 'object', additionalProperties: true } }, required: ['taskId', 'expectedRevision', 'answers'],
     }, 120_000, questions.submitAgentUserAnswers, {
-      beforeExecute: async (args) => checkSubmittedAnswersMatchAsk(pendingUserAnswers, args),
+      beforeExecute: async (args) => {
+        const { pending } = checkSubmittedAnswersMatchAsk(pendingUserAnswers, args)
+        return {
+          args,
+          pending,
+          toolContext: { trustedHostCustomAnswers: pending.customAnswers ?? {} },
+        }
+      },
       transform: (value, args, _exec, prepared) => {
         if (pendingUserAnswers.get(args.taskId) === prepared.pending) pendingUserAnswers.delete(args.taskId)
         return value
@@ -4414,37 +4632,7 @@ export function createAgentHostTools(ctx, config = {}) {
     }),
     hostWrapTool('review_agent_assets', '用宿主本地规则复核全部资产；needs-human按失败处理，绝不自动通过。', mutationParameters, 120_000, production.reviewAgentAssets),
     hostWrapTool('evaluate_agent_publish_readiness', '综合交付检查、类目预检与审核证据，生成签署的draft或publish-ready门禁。', mutationParameters, 120_000, readiness),
-    hostWrapTool('package_agent_assets', '仅在发布就绪门禁通过后生成并复验完整交付文件夹、联系表与证据包，完成任务状态；随后在同一输出根下合成详情长图。', mutationParameters, 120_000, production.packageAgentAssets, {
-      // The complete-v1 folder contract stays untouched: the long page is written to a
-      // sibling directory after packaging commits, so a composition failure can never
-      // invalidate an already-verified package.
-      transform: async (value) => {
-        if (!value || typeof value !== 'object' || value.phase !== 'completed') return value
-        try {
-          const state = await loadTaskForTool(value.taskId)
-          if (state.phase !== 'completed' || !state.packagePath || state.review.status !== 'passed') {
-            return { ...value, detailPage: { status: 'skipped', reason: 'task is not in a composable completed state' } }
-          }
-          const group = state.groups[0]
-          if (!group) return { ...value, detailPage: { status: 'skipped', reason: 'task has no product group' } }
-          const platform = state.requirements?.platform
-          const supportedPlatform = ['taobao', 'tmall', '1688', 'amazon', 'tiktok', 'shopify'].includes(platform)
-            ? platform
-            : undefined
-          if (!supportedPlatform) {
-            return { ...value, detailPage: { status: 'skipped', reason: 'platform has no detail-page profile: ' + String(platform) } }
-          }
-          const root = resolve(resolved.outputDirectory, 'detail-pages', value.taskId)
-          const evidence = await composeAgentDetailPage(state, group.productId, {
-            platform: { platform: supportedPlatform },
-            outputPath: defaultDetailPagePath(root, group.productId),
-          })
-          return { ...value, detailPage: { status: 'composed', ...evidence } }
-        } catch (error) {
-          return { ...value, detailPage: { status: 'failed', reason: error instanceof Error ? error.message : String(error) } }
-        }
-      },
-    }),
+    hostWrapTool('package_agent_assets', '仅在发布就绪门禁通过后生成完整商品素材包（含各产品详情长图及其哈希证据），并完成任务。', mutationParameters, 120_000, production.packageAgentAssets),
   ]
   Object.defineProperty(definitions, 'close', {
     value: close,

@@ -340,7 +340,7 @@ test('provenance lock database rejects hard-linked sidecars and detects database
   const holder = new DatabaseSync(databasePath, { timeout: 0 })
   holder.exec('PRAGMA busy_timeout = 0')
   holder.exec('BEGIN IMMEDIATE')
-  holder.exec('CREATE TABLE IF NOT EXISTS test_holder (id INTEGER)')
+  // The writer reservation is sufficient for the transaction-phase identity check.
   let replacementError
   const pending = saveNativeImageProvenance({
     stateDirectory: f.stateDirectory,

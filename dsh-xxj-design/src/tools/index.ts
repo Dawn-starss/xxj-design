@@ -29,6 +29,8 @@ export interface ToolExecutionContext {
   readonly signal?: AbortSignal | undefined
   /** Host execution identity; provider-neutral tools may ignore it. */
   readonly agent?: unknown
+  /** Host-only exact custom answers returned by the native question UI; never sourced from model tool arguments. */
+  readonly trustedHostCustomAnswers?: Readonly<Record<string, string>> | undefined
 }
 
 export interface ToolDefinition<I = unknown, O = unknown> {

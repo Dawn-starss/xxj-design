@@ -106,10 +106,10 @@ async function confirmedFixture() {
   return { root, sourceImages, categoryProfile, analyzed, proposed, plan, confirmed }
 }
 
-function correctedPlan(plan: SkuPlan, sourceImages: AgentSourceImage[]): SkuPlan {
+function correctedPlan(plan: SkuPlan, sourceImages: AgentSourceImage[], categoryProfile: ReturnType<typeof getCategoryProfile>): SkuPlan {
   return confirmSkuPlan({
     plan,
-    categoryProfile: getCategoryProfile(plan.categoryId),
+    categoryProfile,
     sourceImages,
     decisions: plan.records.map((record) => ({
       candidateKey: record.candidateKey,
@@ -173,7 +173,7 @@ test('projection derives stable SKU IDs, is idempotent, and never creates direct
 test('confirmationRevision greater than one derives a stable sku-corrected event', async (t) => {
   const fixture = await confirmedFixture()
   t.after(() => rmSync(fixture.root, { recursive: true, force: true }))
-  const plan = correctedPlan(fixture.plan, fixture.sourceImages)
+  const plan = correctedPlan(fixture.plan, fixture.sourceImages, fixture.categoryProfile)
   const corrected = {
     ...fixture.confirmed,
     revision: fixture.confirmed.revision + 1,

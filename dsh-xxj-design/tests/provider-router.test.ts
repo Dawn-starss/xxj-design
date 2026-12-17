@@ -220,6 +220,52 @@ test('RoutedProvider preserves a failed attempt when fallback is disabled', asyn
   assert.equal(fallback.calls, 0)
 })
 
+test('RoutedProvider routes a Qwen asset by asset workflowId when request workflowId is missing instead of defaulting to SDXL', async () => {
+  const primary = new StubProvider('comfyui')
+  const fallback = new StubProvider('sharp')
+  const router = new RoutedProvider({ primary, fallback })
+  const request = makeRequest()
+  request.workflowId = undefined
+  request.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+  const result = await router.generate(request, {})
+  assert.equal(primary.calls, 1)
+  assert.equal(fallback.calls, 0)
+  assert.equal(primary.requests[0]?.workflowId, 'qwen-image-2.1-direct-v1')
+  assert.equal(result.workflowId, 'qwen-image-2.1-direct-v1')
+})
+
+test('RoutedProvider rejects mismatched request/asset workflow ids before any provider call', async () => {
+  for (const [requestWorkflowId, assetWorkflowId] of [
+    ['product-fidelity-v1', 'qwen-image-2.1-direct-v1'],
+    ['qwen-image-2.1-direct-v1', 'product-fidelity-v1'],
+  ] as const) {
+    const primary = new StubProvider('comfyui')
+    const fallback = new StubProvider('sharp')
+    let healthchecks = 0
+    primary.healthcheck = async () => { healthchecks += 1; return { ok: true } }
+    const router = new RoutedProvider({ primary, fallback })
+    const request = makeRequest()
+    request.workflowId = requestWorkflowId
+    request.assetSpec.workflowId = assetWorkflowId
+    await assert.rejects(router.generate(request, {}), /workflowId does not match asset workflowId/)
+    assert.equal(healthchecks, 0)
+    assert.equal(primary.calls, 0)
+    assert.equal(fallback.calls, 0)
+  }
+})
+
+test('RoutedProvider never falls back a failed Qwen request to another provider', async () => {
+  const primary = new StubProvider('comfyui', 'error')
+  const fallback = new StubProvider('sharp')
+  const router = new RoutedProvider({ primary, fallback })
+  const request = makeRequest()
+  request.workflowId = undefined
+  request.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+  await assert.rejects(router.generate(request, {}), /Qwen direct workflow cannot fall back/)
+  assert.equal(primary.calls, 1)
+  assert.equal(fallback.calls, 0)
+})
+
 test('RoutedProvider rejects cloud budgets and source uploads', async () => {
   const router = new RoutedProvider({ primary: new StubProvider('comfyui'), fallback: new StubProvider('sharp') })
   const cloudRequest = makeRequest()
@@ -228,4 +274,53 @@ test('RoutedProvider rejects cloud budgets and source uploads', async () => {
   const uploadRequest = makeRequest()
   uploadRequest.privacy = { allowUpload: true }
   await assert.rejects(router.generate(uploadRequest, {}), /does not permit source image uploads/)
+})
+
+test('RoutedProvider keeps explicit direct-reference routes pinned and never falls back', async () => {
+  for (const behavior of ['error', 'health-error'] as const) {
+    const primary = new StubProvider('comfyui', behavior)
+    const fallback = new StubProvider('sharp')
+    const router = new RoutedProvider({ primary, fallback })
+    const request = makeRequest()
+    request.idempotencyKey = 'explicit-direct-' + behavior
+    request.workflowId = undefined
+    request.assetSpec.workflowId = 'qwen-image-2.1-direct-v1'
+    request.assetSpec.processingRoute = 'direct-reference-image'
+    await assert.rejects(router.generate(request, {}), /Qwen direct workflow cannot fall back/)
+    assert.equal(fallback.calls, 0)
+    assert.equal(primary.calls, behavior === 'error' ? 1 : 0)
+  }
+})
+
+test('RoutedProvider rejects a request workflow that conflicts with an explicit layout route before healthcheck', async () => {
+  const primary = new StubProvider('comfyui')
+  const fallback = new StubProvider('sharp')
+  let healthchecks = 0
+  primary.healthcheck = async () => { healthchecks += 1; return { ok: true } }
+  const router = new RoutedProvider({ primary, fallback })
+  const request = makeRequest()
+  request.assetSpec.processingRoute = 'source-preserving-layout'
+  request.workflowId = 'qwen-image-2.1-direct-v1'
+  await assert.rejects(router.generate(request, {}), /request workflow does not match source-preserving-layout/)
+  assert.equal(healthchecks, 0)
+  assert.equal(primary.calls, 0)
+  assert.equal(fallback.calls, 0)
+})
+
+test('RoutedProvider rejects idempotency key reuse across processing routes instead of hitting a stale cache', async () => {
+  const primary = new StubProvider('comfyui')
+  const fallback = new StubProvider('sharp')
+  const router = new RoutedProvider({ primary, fallback })
+  const request = makeRequest()
+  request.idempotencyKey = 'cross-route-cache'
+  const first = await router.generate(request, {})
+  assert.equal(first.providerId, 'comfyui')
+  const changed = makeRequest()
+  changed.idempotencyKey = 'cross-route-cache'
+  changed.assetSpec.processingRoute = 'source-preserving-img2img'
+  changed.assetSpec.workflowId = 'product-fidelity-v1'
+  changed.workflowId = 'product-fidelity-v1'
+  await assert.rejects(router.generate(changed, {}), /different request or processing route/)
+  assert.equal(primary.calls, 1)
+  assert.equal(fallback.calls, 0)
 })

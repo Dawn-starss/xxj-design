@@ -1,0 +1,259 @@
+{
+  "schemaVersion": 1,
+  "evidenceClass": "synthetic-test-only",
+  "notice": "本文件中的源图和产物均由代码生成，是简单像素合成测试图，仅用于离线 fidelity 规则回归；不是真实商品照片，不能作为真实视觉质量、保真或交付验收证据。",
+  "cases": [
+    {
+      "id": "synthetic-slim-hair-clip-pair",
+      "label": "合成像素夹具：细长双件米色蝴蝶结发夹（一对）",
+      "categoryId": "饰品/流行首饰/时尚饰品新/发饰",
+      "family": "slim-multi-part",
+      "shapeKind": "slim-hair-clip-pair",
+      "headline": "合成测试：米色蝴蝶结发夹",
+      "subline": "离线规则夹具，非真实商品图",
+      "syntheticImage": {
+        "width": 160,
+        "height": 160,
+        "background": "#f4efe4",
+        "foreground": "#cdb794",
+        "accent": "#8c6f4e"
+      },
+      "expected": {
+        "productKind": "synthetic-hair-clip-pair",
+        "quantity": 2,
+        "features": ["合成像素图", "细长双件", "米色", "蝴蝶结发夹"],
+        "visualChecks": [
+          "保持两只细长发夹的独立轮廓与数量",
+          "保持米色与蝴蝶结装饰",
+          "背景为有意合成底色",
+          "无额外或重复发夹",
+          "文字后处理规则由本地检查验证（合成夹具不代表真实排版质量）"
+        ]
+      },
+      "manualFailure": {
+        "check": "productQuantityPreserved",
+        "note": "合成失败样本：两只发夹被合并或只剩一只，数量规则必须失败。"
+      }
+    },
+    {
+      "id": "synthetic-slim-beaded-bracelet",
+      "label": "合成像素夹具：细长多部件串珠手链",
+      "categoryId": "饰品/流行首饰/时尚饰品新/手链",
+      "family": "slim-multi-part",
+      "shapeKind": "slim-beaded-bracelet",
+      "headline": "合成测试：珍珠串珠手链",
+      "subline": "离线多部件规则夹具，非真实商品图",
+      "syntheticImage": {
+        "width": 160,
+        "height": 160,
+        "background": "#e8f0f3",
+        "foreground": "#f7f4ea",
+        "accent": "#b89a56"
+      },
+      "expected": {
+        "productKind": "synthetic-beaded-bracelet",
+        "quantity": 1,
+        "features": ["合成像素图", "细长环状", "多颗串珠", "金色延长链"],
+        "visualChecks": [
+          "保持单条环状手链与多颗串珠轮廓",
+          "保持浅色串珠与金色延长链",
+          "背景符合有意合成底色",
+          "无额外或重复手链与串珠",
+          "文字后处理规则由本地检查验证（合成夹具不代表真实排版质量）"
+        ]
+      },
+      "manualFailure": {
+        "check": "backgroundIntentional",
+        "note": "合成失败样本：背景变成无意残留/杂乱底色，背景规则必须失败。"
+      }
+    },
+    {
+      "id": "synthetic-food-pepper-crate",
+      "label": "合成像素夹具：食品多主体整箱青椒",
+      "categoryId": "食品/生鲜/蔬菜/青椒",
+      "family": "food-multi-subject",
+      "shapeKind": "food-pepper-crate",
+      "headline": "合成测试：整箱青椒",
+      "subline": "离线食品多主体夹具，非真实商品图",
+      "syntheticImage": {
+        "width": 180,
+        "height": 160,
+        "background": "#f1e9d8",
+        "foreground": "#4f8a3d",
+        "accent": "#7a5a32"
+      },
+      "expected": {
+        "productKind": "synthetic-green-pepper-crate-multi-subject",
+        "quantity": 6,
+        "features": ["合成像素图", "整箱多主体", "青椒绿色", "木箱场景"],
+        "visualChecks": [
+          "保持箱内 6 个青椒主体，不合并或漏画",
+          "保持绿色表皮与木箱结构",
+          "背景符合有意合成底色",
+          "无额外或重复青椒",
+          "文字后处理规则由本地检查验证（合成夹具不代表真实排版质量）"
+        ]
+      },
+      "manualFailure": {
+        "check": "noExtraOrDuplicatedProduct",
+        "note": "合成失败样本：箱内多出或复制青椒，无额外/重复商品规则必须失败。"
+      }
+    },
+    {
+      "id": "synthetic-boxed-rectangular-gift-box",
+      "label": "合成像素夹具：盒装矩形礼盒",
+      "categoryId": "包装/礼盒/通用礼盒",
+      "family": "boxed-rectangular",
+      "shapeKind": "boxed-gift-box",
+      "headline": "合成测试：矩形礼盒",
+      "subline": "离线盒装矩形夹具，非真实商品图",
+      "syntheticImage": {
+        "width": 160,
+        "height": 160,
+        "background": "#efe7ee",
+        "foreground": "#c86f7a",
+        "accent": "#e7c66b"
+      },
+      "expected": {
+        "productKind": "synthetic-boxed-gift-box",
+        "quantity": 1,
+        "features": ["合成像素图", "盒装矩形", "立体盒盖", "缎带装饰"],
+        "visualChecks": [
+          "保持矩形礼盒与盒盖立体轮廓",
+          "保持盒体颜色与缎带材质区分",
+          "背景符合有意合成底色",
+          "无额外或重复礼盒",
+          "文字后处理规则由本地检查验证（合成夹具不代表真实排版质量）"
+        ]
+      },
+      "manualFailure": {
+        "check": "silhouettePreserved",
+        "note": "合成失败样本：矩形盒体轮廓坍塌变形，轮廓规则必须失败。"
+      }
+    },
+    {
+      "id": "synthetic-electronics-home-desk-lamp",
+      "label": "合成像素夹具：电子家居桌面台灯",
+      "categoryId": "家用电器/生活电器/台灯",
+      "family": "electronics-home",
+      "shapeKind": "electronics-desk-lamp",
+      "headline": "合成测试：桌面台灯",
+      "subline": "离线电子家居夹具，非真实商品图",
+      "syntheticImage": {
+        "width": 160,
+        "height": 180,
+        "background": "#e8edf2",
+        "foreground": "#3b4754",
+        "accent": "#e6b84d"
+      },
+      "expected": {
+        "productKind": "synthetic-desk-lamp",
+        "quantity": 1,
+        "features": ["合成像素图", "电子家居", "矩形底座", "灯罩与支架"],
+        "visualChecks": [
+          "保持台灯底座、支架与梯形灯罩轮廓",
+          "保持深色机身与暖色灯罩配色",
+          "背景符合有意合成底色",
+          "无额外或重复台灯",
+          "文字后处理规则由本地检查验证（合成夹具不代表真实排版质量）"
+        ]
+      },
+      "manualFailure": {
+        "check": "colorPatternMaterialPreserved",
+        "note": "合成失败样本：机身配色/材质感漂移，颜色与材质规则必须失败。"
+      }
+    }
+  ],
+  "faults": [
+    {
+      "fault": "source-hash-drift",
+      "label": "源图哈希漂移",
+      "expectedFailedCodes": ["source.hash"],
+      "note": "实际源图哈希与清单不一致时必须失败。"
+    },
+    {
+      "fault": "provider-mode-non-comfyui",
+      "label": "Provider 模式不是 ComfyUI",
+      "expectedFailedCodes": ["provider.mode"],
+      "note": "离线回归不允许切换到其他 Provider 模式。"
+    },
+    {
+      "fault": "cloud-call",
+      "label": "云端调用非零",
+      "expectedFailedCodes": ["usage.cloud-calls", "asset.main-square.cloud-calls"],
+      "note": "总用量或单个生成记录出现云调用即失败。"
+    },
+    {
+      "fault": "usage-successes-mismatch",
+      "label": "成功生成数不匹配",
+      "expectedFailedCodes": ["usage.successes"],
+      "note": "成功数必须等于资产数。"
+    },
+    {
+      "fault": "usage-provider-calls-mismatch",
+      "label": "Provider 调用数不匹配",
+      "expectedFailedCodes": ["usage.provider-calls"],
+      "note": "Provider 调用数必须等于资产数。"
+    },
+    {
+      "fault": "usage-attempts-mismatch",
+      "label": "尝试次数不足",
+      "expectedFailedCodes": ["usage.attempts"],
+      "note": "尝试次数不得少于资产数。"
+    },
+    {
+      "fault": "missing-generation",
+      "label": "缺少主图生成记录",
+      "expectedFailedCodes": ["asset.main-square.generation"],
+      "note": "资产没有对应生成记录时必须失败。"
+    },
+    {
+      "fault": "main-provider-fallback",
+      "label": "主图静默回退 Sharp",
+      "expectedFailedCodes": ["asset.main-square.provider", "provider.comfyui-present"],
+      "note": "非白底主图必须由 ComfyUI 生成，不能静默回退。"
+    },
+    {
+      "fault": "wrong-workflow",
+      "label": "工作流 ID 漂移",
+      "expectedFailedCodes": ["asset.main-square.workflow"],
+      "note": "ComfyUI 生成必须绑定 product-fidelity-v1。"
+    },
+    {
+      "fault": "missing-provenance",
+      "label": "来源哈希缺失",
+      "expectedFailedCodes": ["asset.main-square.provenance"],
+      "note": "ComfyUI provenance 必须包含已批准源图哈希。"
+    },
+    {
+      "fault": "missing-main-output",
+      "label": "主图输出缺失",
+      "expectedFailedCodes": ["asset.main-square.file-exists", "asset.main-square.file-size", "asset.main-square.dimensions"],
+      "note": "未检查到输出文件时文件存在、大小和尺寸规则都必须失败。"
+    },
+    {
+      "fault": "small-main-output",
+      "label": "主图输出过小",
+      "expectedFailedCodes": ["asset.main-square.file-size"],
+      "note": "输出文件不大于 1 KiB 时必须失败。"
+    },
+    {
+      "fault": "wrong-main-dimensions",
+      "label": "主图尺寸不匹配",
+      "expectedFailedCodes": ["asset.main-square.dimensions"],
+      "note": "输出宽高必须等于资产规划尺寸。"
+    },
+    {
+      "fault": "missing-local-review",
+      "label": "本地审稿未通过",
+      "expectedFailedCodes": ["asset.main-square.review"],
+      "note": "本地审稿不是 passed 时资产规则必须失败。"
+    },
+    {
+      "fault": "wrong-white-provider",
+      "label": "白底图 Provider 错误",
+      "expectedFailedCodes": ["asset.white-background.provider", "provider.sharp-present"],
+      "note": "白底图必须由 Sharp 生成。"
+    }
+  ]
+}

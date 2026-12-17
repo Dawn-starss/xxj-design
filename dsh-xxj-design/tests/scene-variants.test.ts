@@ -36,6 +36,8 @@ test('default planning keeps legacy IDs and has no scene variants', () => {
   for (const asset of defaults) {
     assert.equal(asset.id, legacyAssetId(facts.productId, asset.role))
     assert.equal(Object.hasOwn(asset, 'sceneVariant'), false)
+    assert.equal(asset.processingRoute, asset.role === 'white-background' ? 'white-background-composite' : undefined)
+    assert.equal(asset.workflowId, undefined)
   }
 })
 
@@ -58,15 +60,18 @@ test('scene mode changes only variant IDs and attaches role-specific variants', 
     if (asset.role === 'white-background') {
       assert.equal(Object.hasOwn(asset, 'sceneVariant'), false)
       assert.equal(asset.id, original.id)
+      assert.equal(asset.processingRoute, 'white-background-composite')
     } else {
-      const expected = getSceneVariantForRole(asset.role)
+      const expected = getSceneVariantForRole(asset.role) ?? getSceneVariantForRole(asset.kind === 'detail' ? 'detail-facts' : 'main-square')
       assert.ok(expected)
       assert.deepEqual(asset.sceneVariant, expected)
+      assert.equal(asset.processingRoute, 'mask-composite')
+      assert.equal(asset.workflowId, 'product-scene-variants-v2')
       assert.equal(asset.id, sceneAssetId(facts.productId, asset.role, expected.key))
       assert.notEqual(asset.id, original.id)
     }
-    const { id: _variantId, sceneVariant: _sceneVariant, ...variantRest } = asset
-    const { id: _legacyId, ...legacyRest } = original
+    const { id: _variantId, sceneVariant: _sceneVariant, workflowId: _workflowId, processingRoute: _processingRoute, ...variantRest } = asset
+    const { id: _legacyId, sceneVariant: _legacyScene, workflowId: _legacyWorkflowId, processingRoute: _legacyProcessingRoute, ...legacyRest } = original
     assert.deepEqual(variantRest, legacyRest)
   }
 })

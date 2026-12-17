@@ -487,6 +487,7 @@ test('GUI taskStore and package tool share the completed learning guard', async 
     const planned = await deliveryTool.execute({
       taskId: analyzed.taskId,
       expectedRevision: sampled.revision,
+      platform: { platform: 'taobao' },
       products: [{
         productId: 'product-1',
         selectedTitleCandidateId,
@@ -521,14 +522,21 @@ test('GUI taskStore and package tool share the completed learning guard', async 
           execution: {
             mode: 'local',
             primaryProvider: 'comfyui',
-            routes: assets.map((asset) => ({
-              assetId: asset.assetId,
-              assetHash: asset.hash,
-              providerId: 'comfyui',
-              attempts: ['comfyui'],
-              fallbackUsed: false,
-              cloudCalls: 0,
-            })),
+            routes: assets.map((asset) => {
+              const spec = context.delivery.products.flatMap((product) => product.imagePlan.items)
+                .find((item) => item.id === asset.assetId)
+              const providerId = spec.processingRoute === 'white-background-composite' ? 'sharp' : 'comfyui'
+              return {
+                assetId: asset.assetId,
+                assetHash: asset.hash,
+                providerId,
+                attempts: [providerId],
+                fallbackUsed: false,
+                cloudCalls: 0,
+                processingRoute: spec.processingRoute,
+                ...(spec.workflowId ? { workflowId: spec.workflowId } : {}),
+              }
+            }),
           },
         }
       },
@@ -540,6 +548,14 @@ test('GUI taskStore and package tool share the completed learning guard', async 
         return {
           status: 'passed',
           assetReports: state.assets.map((asset) => ({ assetId: asset.assetId, status: 'passed', issues: [], checkedAt: now, reviewer: 'local-rules' })),
+          pageReports: (state.detailPages ?? []).map((page) => ({
+            productId: page.productId,
+            pageHash: page.outputHash,
+            status: 'passed',
+            issues: [],
+            checkedAt: now,
+            reviewer: 'vision-ai',
+          })),
           checkedAt: now,
           reviewer: 'local-rules',
         }
