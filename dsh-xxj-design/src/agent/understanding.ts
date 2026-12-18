@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { agentUserFactReference, type AgentUserInput } from './taskInputs.ts'
 import { createHash } from 'node:crypto'
 import type { ProductFact, ProductFacts } from '../core/types.ts'
 import { productFactSchema } from '../core/schemas.ts'
@@ -95,7 +96,7 @@ export const productUnderstandingCandidateSchema = z.object({
 export type ProductUnderstandingCandidate = z.infer<typeof productUnderstandingCandidateSchema>
 
 /** DSH-compatible wire schema; the Zod candidate schema remains the execution boundary. */
-export const productUnderstandingCandidateSchemaDescription = 'Candidate for every current product group. Use the exact productId and sourceImageIds returned by group_agent_images/get_agent_source_images. observations contains one item per group; every observations[].observations[] item needs text and evidenceRefs such as ["source:<imageId>"]. facts may be empty; use source "image" only for directly visible facts and "user" only for explicit submitted answers, with evidenceRefs ["answer:<questionId>"] and a value exactly matching that answer. Do not include requirements, model, source, analyzedSourceHashes, answersRevision, duplicateOf or any other field.'
+export const productUnderstandingCandidateSchemaDescription = 'Candidate for every current product group. Use the exact productId and sourceImageIds returned by intake_agent_images/get_agent_task. observations contains one item per group and each observation needs text and evidenceRefs ["source:<imageId>"]. Choose grouping.primaryImageId from actual image content as the best main view and keep all views of the same product together. facts may be empty. source "user" means ordinary facts explicitly provided in the conversation, source "image" means directly visible evidence. User facts may also be saved with update_agent_task and are merged by product automatically. No question receipt or answer ID is required. Do not include requirements, model, source, analyzedSourceHashes, answersRevision, duplicateOf or other fields.'
 
 export const productUnderstandingCandidateJsonSchema = {
   type: 'object',
@@ -157,7 +158,7 @@ export const productUnderstandingCandidateJsonSchema = {
         properties: {
           productId: { type: 'string' },
           sourceImageIds: { type: 'array', items: { type: 'string' } },
-          primaryImageId: { type: 'string' },
+          primaryImageId: { type: 'string', description: 'Best representative main view, chosen from the actual image content; never default to the first uploaded image.' },
         },
         required: ['productId', 'sourceImageIds', 'primaryImageId'],
       },
@@ -284,6 +285,9 @@ export function normalizeProductUnderstanding(value: unknown, context: AgentProd
   if (parsed.answersRevision !== Object.keys(answers).length) throw new Error('Product understanding answers revision is stale')
   for (const fact of parsed.facts) {
     if (fact.source !== 'user') continue
+    const supplied = context.userInput?.facts.find((item) => fact.evidenceRefs.includes(agentUserFactReference(item)))
+    if (supplied) continue
+    if (fact.evidenceRefs.some((ref) => ref.startsWith('source:') && context.sourceImages.some((image) => 'source:' + image.id === ref))) continue
     const answerRef = fact.evidenceRefs.find((ref) => ref.startsWith('answer:'))
     const answerId = answerRef?.slice('answer:'.length)
     if (!answerRef || !answerId || answers[answerId] === undefined) {
@@ -381,7 +385,7 @@ export function validateUnderstandingFacts(
 
 export function productFactsFromUnderstanding(
   value: ProductUnderstanding,
-  context: Pick<AgentProductAnalysisContext, 'groups' | 'sourceImages'> | Pick<AgentProductAnalysisContext, 'groups'> & { readonly sourceImages: readonly { id: string; path: string; hash: string; width: number; height: number }[] },
+  context: { readonly groups: AgentProductAnalysisContext['groups']; readonly sourceImages: readonly { id: string; path: string; hash: string; width: number; height: number }[]; readonly userInput?: AgentUserInput },
   suppliedFacts: readonly ProductFact[] = [],
   answers: Readonly<Record<string, string>> = {},
 ): ProductFacts[] {
@@ -397,7 +401,10 @@ export function productFactsFromUnderstanding(
         && answers[answerId]!.trim() === fact.value.trim()
     }))
     validateUnderstandingFacts(facts, [observations], answers)
-    const confirmed = suppliedFacts.filter((fact) => fact.source === 'user' && fact.confidence === 'high' && !fact.requiresUserConfirmation)
+    const userFacts: ProductFact[] = (context.userInput?.facts ?? []).filter((fact) => fact.productId === group.productId).map((fact) => ({
+      key: fact.key, value: fact.value, source: 'user', confidence: 'high', evidenceRefs: [agentUserFactReference(fact)], requiresUserConfirmation: false,
+    }))
+    const confirmed = [...suppliedFacts.filter((fact) => fact.source === 'user' && fact.confidence === 'high' && !fact.requiresUserConfirmation), ...userFacts]
     const confirmedKeys = new Set(confirmed.map((fact) => fact.key))
     const imageFacts = facts.filter((fact) => !confirmedKeys.has(fact.key))
     const factKeys = new Set(imageFacts.map((fact) => fact.key))

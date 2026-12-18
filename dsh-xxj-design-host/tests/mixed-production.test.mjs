@@ -9,6 +9,7 @@ import {
   FileAgentTaskStateAnchor,
   FileAgentTaskStateStore,
   ProviderGenerationError,
+  buildAgentDeliveryContract,
   createAgentTaskState,
   getCategoryProfile,
   loadComfyWorkflow,
@@ -17,7 +18,7 @@ import {
   tools as agentTools,
   transitionAgentTask,
 } from 'dsh-xxj-design'
-import { createAgentHostTools } from '../host.js'
+import { createAgentHostBackend } from '../host.js'
 import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
@@ -107,7 +108,35 @@ async function seedSampledTask(value, options = {}) {
     }],
   })
   const sampled = await sampleTools.sampleAgentDirections.execute({ taskId: analyzed.taskId, expectedRevision: confirmed.revision, productId: 'product-1' })
-  return { anchor, store, sampled, taskId: analyzed.taskId, workflow, workflowPath }
+  try {
+    const current = await store.load(analyzed.taskId)
+    // Exercise cloud-budget compatibility for a signed pre-Qwen task contract.
+    const legacyDelivery = buildAgentDeliveryContract({
+      createdAt: now,
+      groups: current.groups,
+      sourceImages: current.sourceImages,
+      productAnalyses: current.productAnalyses,
+      categoryProfile: current.categoryProfile,
+      selectedDirections: current.selectedDirections,
+      skuPlans: current.skuPlans,
+      productInputs: [{ productId: 'product-1' }],
+      directionCandidates: current.directionCandidates,
+    })
+    for (const product of legacyDelivery.products) {
+      for (const item of product.imagePlan.items) {
+        if (item.processingRoute === 'direct-reference-image') {
+          delete item.processingRoute
+          delete item.workflowId
+        }
+      }
+    }
+    const legacy = transitionAgentTask(current, { type: 'delivery-planned', delivery: legacyDelivery }, now, { storageKey: value.storageKey })
+    await store.save(legacy)
+    return { anchor, store, sampled: legacy, taskId: analyzed.taskId, workflow, workflowPath }
+  } catch (error) {
+    anchor.close()
+    throw error
+  }
 }
 
 function executionSettings(workflow, workflowPath, fallbackPolicy) {
@@ -133,6 +162,7 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
   let cloudCalls = 0
   let cloudConstructionCalls = 0
   let requestedDimensions
+  let promptIndex = 0
   let polishReviewCalls = 0
   let polishReviewRequestText = ''
   let definitions
@@ -157,7 +187,7 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
             assert.equal(request.privacy.allowUpload, true)
             requestedDimensions = { width: request.assetSpec.width, height: request.assetSpec.height }
             if (cloudFails) throw new Error('injected-cloud-failure')
-            const outputPath = join(outputDirectory, 'cloud.png')
+            const outputPath = join(outputDirectory, request.assetSpec.id + '.png')
             mkdirSync(outputDirectory, { recursive: true })
             writeFileSync(outputPath, await sharp({ create: { width: request.assetSpec.width, height: request.assetSpec.height, channels: 3, background: '#b8c4d8' } }).png().toBuffer())
             return { assetId: request.assetSpec.id, providerId: 'openai-compat', outputPaths: [outputPath], editableLayers: [], usage: { attempts: 1, successes: 1, cloudCalls: 1, ...(actualCostCny === undefined ? {} : { actualCostCny }) }, warnings: [], model: 'image-test-model' }
@@ -170,12 +200,33 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
       const url = new URL(String(input))
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
       if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
-      if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt' })
-      if (url.pathname === '/history/production-prompt') return Response.json({ 'production-prompt': { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
+      if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt-' + (++promptIndex) })
+      if (url.pathname.startsWith('/history/production-prompt-')) {
+        const promptId = url.pathname.slice('/history/'.length)
+        return Response.json({ [promptId]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: promptId + '.png', subfolder: '', type: 'output' }] } } } })
+      }
       if (url.pathname === '/view') return new Response(new Uint8Array(await sharp({ create: { width: requestedDimensions?.width || 1024, height: requestedDimensions?.height || 1024, channels: 3, background: '#b8c4d8' } }).png().toBuffer()), { headers: { 'content-type': 'image/png' } })
       throw new Error('Unexpected route: ' + url.pathname)
     }
-    const ctx = { userQuestions: { ask: async () => ({ answers: [] }) } }
+    const ctx = {
+      userQuestions: { ask: async () => ({ answers: [] }) },
+      attachments: { saveImage: async () => ({ attachmentId: 'mixed-source-attachment' }) },
+      llm: {
+        resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+        prepareCall: async () => ({
+          inputModalities: ['text', 'image'],
+          async *stream(request) {
+            yield { type: 'text-delta', text: JSON.stringify({
+              positivePrompt: '中文自然语言描述柔和光线与稳定构图。',
+              negativePrompt: '不得改变商品外形、比例、颜色、结构、配件和细节，不得添加文字、Logo、水印或额外商品。',
+              sceneBrief: '简洁商品页场景', lightingBrief: '柔和自然光', compositionBrief: '商品主体完整居中',
+              colorBrief: '保持原图颜色', controlHints: [], reasoningSummary: '保持商品真实性',
+            }) }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }),
+      },
+    }
     if (cancelDuringPrompt) {
       ctx.llm = {
         resolveModelInfo: async () => ({ inputModalities: ['text'] }),
@@ -186,18 +237,29 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
       }
     }
     if (polish) {
-      ctx.attachments = { saveImage: async () => ({ id: 'polish-image' }) }
+      ctx.attachments = { saveImage: async () => ({ attachmentId: 'polish-image' }) }
       ctx.llm = {
         resolveModelInfo: async () => ({ inputModalities: ['image', 'text'] }),
         prepareCall: async () => ({
+          inputModalities: ['image', 'text'],
           async stream(request) {
-            let reply = {}
-            const reviewText = request.messages[0].content.find((part) => part.type === 'text').text
-            if (reviewText.includes('请审这张商品页生成图')) {
-              polishReviewCalls += 1
-              polishReviewRequestText = reviewText
-              const assetId = reviewText.match(/资产：([^\n]+)/)?.[1]?.trim() ?? 'missing-asset-id'
-              reply = { findings: polishReviewCalls === 1 ? [{ assetId, issue: '背景干扰', instruction: 'clean the background' }] : [] }
+            let reply
+            if (request.purpose === 'qwen-image-2.1-visual-prompt') {
+              reply = {
+                positivePrompt: '中文自然语言描述柔和光线与稳定构图。',
+                negativePrompt: '不得改变商品外形、比例、颜色、结构、配件和细节，不得添加文字、Logo、水印或额外商品。',
+                sceneBrief: '简洁商品页场景', lightingBrief: '柔和自然光', compositionBrief: '商品主体完整居中',
+                colorBrief: '保持原图颜色', controlHints: [], reasoningSummary: '保持商品真实性',
+              }
+            } else {
+              reply = {}
+              const reviewText = request.messages[0].content.find((part) => part.type === 'text').text
+              if (reviewText.includes('请审这张商品页生成图')) {
+                polishReviewCalls += 1
+                polishReviewRequestText = reviewText
+                const assetId = reviewText.match(/^资产：([^\r\n]+)$/m)?.[1]?.trim() ?? 'missing-asset-id'
+                reply = { findings: polishReviewCalls === 1 ? [{ assetId, issue: '背景干扰', instruction: 'clean the background' }] : [] }
+              }
             }
             return (async function * () {
               yield { type: 'text-delta', text: JSON.stringify(reply) }
@@ -207,7 +269,7 @@ async function completeWithCloud({ value, seeded, fallbackPolicy, cloudFails, cl
         }),
       }
     }
-    definitions = createAgentHostTools(ctx, { ...value, workflowPath: seeded.workflowPath, getGuiService: () => guiService })
+    definitions = createAgentHostBackend(ctx, { ...value, workflowPath: seeded.workflowPath, getGuiService: () => guiService })
     const byName = new Map(definitions.map((definition) => [definition.name, definition]))
     const current = await seeded.store.load(seeded.taskId)
     const started = current.phase === 'production' ? current : await byName.get('start_agent_production').execute({ taskId: seeded.taskId, expectedRevision: current.revision }, {})
@@ -232,17 +294,21 @@ test('mixed production records cloud success and exact asset route evidence', as
     const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', cloudFails: false })
     assert.equal(outcome.error, undefined)
     assert.equal(outcome.result.phase, 'review')
-    assert.equal(outcome.cloudCalls, 1)
-    assert.equal(outcome.localCalls, 0)
     const execution = outcome.state.productionRun.execution
+    const cloudRoutes = execution.routes.filter((route) => route.attempts.includes('openai-compat'))
+    assert.equal(outcome.cloudCalls, cloudRoutes.length)
+    assert.ok(outcome.cloudCalls > 0)
+    assert.equal(outcome.localCalls, 0)
     assert.equal(execution.mode, 'mixed')
     assert.equal(execution.primaryProvider, 'openai-compat')
     assert.equal(execution.routes.length, outcome.state.productionRun.assets.length)
-    assert.deepEqual(execution.routes[0].attempts, ['openai-compat'])
-    assert.equal(execution.routes[0].providerId, 'openai-compat')
-    assert.equal(execution.routes[0].fallbackUsed, false)
-    assert.equal(execution.routes[0].cloudCalls, 1)
-    assert.equal(execution.routes[0].assetHash, outcome.state.productionRun.assets[0].hash)
+    for (const route of cloudRoutes) {
+      assert.deepEqual(route.attempts, ['openai-compat'])
+      assert.equal(route.providerId, 'openai-compat')
+      assert.equal(route.fallbackUsed, false)
+      assert.equal(route.cloudCalls, 1)
+      assert.equal(route.assetHash, outcome.state.productionRun.assets.find((asset) => asset.assetId === route.assetId).hash)
+    }
     assert.equal(readdirSync(value.outputDirectory).some((name) => name.startsWith('.agent-production-staging-')), false)
   } finally {
     seeded?.anchor.close()
@@ -263,9 +329,12 @@ test('mixed settings never call the cloud without the user authorizing it', asyn
     assert.equal(outcome.cloudConstructionCalls, 0, 'an unauthorized task must not construct a cloud provider')
     assert.equal(outcome.state.productionRun.execution.mode, 'local')
     assert.equal(outcome.state.productionRun.execution.primaryProvider, 'comfyui')
+    assert.equal(outcome.state.productionRun.execution.routes.length, outcome.state.productionRun.assets.length)
     for (const route of outcome.state.productionRun.execution.routes) {
-      assert.deepEqual(route.attempts, ['comfyui'])
+      assert.deepEqual(route.attempts, [route.providerId])
+      assert.ok(['comfyui', 'sharp'].includes(route.providerId))
       assert.equal(route.cloudCalls, 0)
+      assert.equal(route.assetHash, outcome.state.productionRun.assets.find((asset) => asset.assetId === route.assetId).hash)
     }
   } finally {
     seeded?.anchor.close()
@@ -299,15 +368,28 @@ test('mixed production records an authorized local fallback after cloud failure'
     const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'local', cloudFails: true })
     assert.equal(outcome.error, undefined)
     assert.equal(outcome.result.phase, 'review')
-    assert.equal(outcome.cloudCalls, 1)
     assert.ok(outcome.localCalls > 0)
     const execution = outcome.state.productionRun.execution
-    const route = execution.routes[0]
-    assert.deepEqual(route.attempts, ['openai-compat', 'comfyui'])
-    assert.equal(route.providerId, 'comfyui')
-    assert.equal(route.fallbackUsed, true)
-    assert.equal(route.cloudCalls, 1)
-    assert.equal(route.assetHash, outcome.state.productionRun.assets[0].hash)
+    const cloudRoutes = execution.routes.filter((route) => route.attempts.includes('openai-compat'))
+    assert.equal(outcome.cloudCalls, cloudRoutes.length)
+    assert.ok(cloudRoutes.length > 0)
+    assert.ok(outcome.localCalls > 0)
+    assert.equal(execution.routes.length, outcome.state.productionRun.assets.length)
+    for (const route of execution.routes) {
+      const asset = outcome.state.productionRun.assets.find((item) => item.assetId === route.assetId)
+      assert.ok(asset)
+      assert.equal(route.assetHash, asset.hash)
+      if (route.providerId === 'sharp') {
+        assert.deepEqual(route.attempts, ['sharp'])
+        assert.equal(route.cloudCalls, 0)
+        assert.equal(route.fallbackUsed, false)
+        continue
+      }
+      assert.deepEqual(route.attempts, ['openai-compat', 'comfyui'])
+      assert.equal(route.providerId, 'comfyui')
+      assert.equal(route.fallbackUsed, true)
+      assert.equal(route.cloudCalls, 1)
+    }
   } finally {
     seeded?.anchor.close()
     rmSync(root, { recursive: true, force: true })
@@ -443,11 +525,13 @@ test('verified failure before a cloud request releases its reservation and recor
     assert.ok(outcome.localCalls > 0)
     assert.equal(outcome.state.productionRun.execution.mode, 'local')
     assert.deepEqual(outcome.state.productionRun.execution.routes[0].attempts, ['comfyui'])
+    const routes = outcome.state.productionRun.execution.routes
+    const preflightFallbackRoutes = routes.filter((route) => route.fallbackReason === 'Cloud provider failed before any generation request')
+    assert.ok(preflightFallbackRoutes.length > 0)
     const ledgerName = readdirSync(value.stateDirectory).find((name) => name.startsWith('cloud-budget-'))
     const ledger = JSON.parse(readFileSync(join(value.stateDirectory, ledgerName), 'utf8')).payload
-    assert.equal(ledger.reservations.length, 1)
-    assert.equal(ledger.reservations[0].status, 'settled')
-    assert.equal(ledger.reservations[0].chargedMicros, '0')
+    assert.equal(ledger.reservations.length, preflightFallbackRoutes.length)
+    assert.ok(ledger.reservations.every((entry) => entry.status === 'settled' && entry.chargedMicros === '0'))
   } finally {
     seeded?.anchor.close()
     rmSync(root, { recursive: true, force: true })
@@ -458,15 +542,15 @@ test('polish regeneration uses reconciled actual CNY costs from the task ledger'
   const { root, value } = config()
   let seeded
   try {
-    seeded = await seedSampledTask(value, { authorization: { cloudProcessing: true, budgetCny: 1.5, privacyAcknowledged: true } })
+    seeded = await seedSampledTask(value, { authorization: { cloudProcessing: true, budgetCny: 2.5, privacyAcknowledged: true } })
     const outcome = await completeWithCloud({ value, seeded, fallbackPolicy: 'pause', actualCostCny: 0.4, polish: true })
     assert.equal(outcome.error, undefined)
-    assert.equal(outcome.cloudCalls, 2)
+    assert.equal(outcome.cloudCalls, 3, 'two base asset requests and one targeted polish request should reconcile at actual cost')
     assert.equal(outcome.localCalls, 0)
     assert.equal(outcome.state.polish.polishRounds, 2)
     const ledgerName = readdirSync(value.stateDirectory).find((name) => name.startsWith('cloud-budget-'))
     const ledger = JSON.parse(readFileSync(join(value.stateDirectory, ledgerName), 'utf8')).payload
-    assert.equal(ledger.reservations.length, 2)
+    assert.equal(ledger.reservations.length, outcome.cloudCalls)
     assert.ok(ledger.reservations.every((entry) => entry.status === 'settled' && entry.chargedMicros === '400000'))
   } finally {
     seeded?.anchor.close()

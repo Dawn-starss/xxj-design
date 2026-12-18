@@ -1,6 +1,15 @@
+import { userContextRequest } from './user-context.js'
 import { HostToolError } from './errors.js'
 import { resolveSelection } from './vision-understanding.js'
-import { appearanceDirectionConstraints, listStyles } from 'dsh-xxj-design'
+import {
+  AGENT_DIRECTION_MIN_FIDELITY,
+  AGENT_DIRECTION_MIN_SCORE,
+  AGENT_DIRECTION_SAMPLE_ROUND_LIMIT,
+  appearanceDirectionConstraints,
+  getAgentDirectionSampleRoundHistory,
+  getDirectionSampleDimensionFailures,
+  listStyles,
+} from 'dsh-xxj-design'
 
 /**
  * Adaptive direction planner backed by the current DSH session model.
@@ -28,6 +37,7 @@ const SYSTEM_INSTRUCTION = [
   '6. 不得要求生成文字、字母、数字、Logo、水印或价格；文字层由本地排版完成。',
   '7. 描述使用中文；positiveHint 与 negativeHint 也使用中文。',
   '8. 必须避开输入列出的常见 AI 默认外观；三个方向不得落在同一族默认外观里。',
+  '9. 若输入包含上一轮失败维度或重采反馈，必须针对失败维度修改构图、光线、背景或配色等方向描述，不得重复上一轮失败的方向组合；仍不得降低商品保真或编造事实。',
 ].join('\n')
 
 function adapterError(code, message) {
@@ -86,6 +96,7 @@ export function buildDirectionPlanRequest(input) {
   ].slice(0, 20)
   return [
     '请为下面这个商品规划 3 个真正不同的商品页视觉方向。',
+    userContextRequest(input),
     '',
     '平台：' + (requirements.platform ?? '未指定'),
     '品牌调性：' + (requirements.brandTone ?? '未指定'),
@@ -103,9 +114,77 @@ export function buildDirectionPlanRequest(input) {
     prohibited.length > 0 ? '禁用宣称：' + prohibited.join('、') : '',
     appearance.length > 0 ? '必须避开的常见 AI 默认外观（三个方向不得落在同一族）：\n' + appearance.map((line) => '- ' + line).join('\n') : '',
     uncertainties.length > 0 ? '未确认项（不得写成事实）：' + uncertainties.join('；') : '',
+    ...directionRetryRequestLines(input.directionRetry),
     '',
     '请只输出 JSON。',
   ].filter((line, index, all) => !(line === '' && all[index - 1] === '')).join('\n')
+}
+
+/**
+ * Extracts one product's current verified blocked-round evidence for the direction
+ * planner. Other products' reviews and uncommitted model text never enter the request.
+ */
+export function buildDirectionRetryFeedback(state, productId) {
+  if (typeof productId !== 'string' || !productId) return undefined
+  if (state?.selectedDirections?.[productId]?.status !== 'blocked') return undefined
+  const reviews = state.directionReviews?.[productId]
+  if (!Array.isArray(reviews) || reviews.length === 0) return undefined
+  const candidates = Array.isArray(state.directionCandidates?.[productId])
+    ? state.directionCandidates[productId].map((candidate) => ({
+        id: candidate.id,
+        directionId: candidate.directionId,
+        name: candidate.name,
+      }))
+    : []
+  const roundHistory = Array.isArray(state.transitions) && Array.isArray(state.groups)
+    ? getAgentDirectionSampleRoundHistory(state, productId)
+    : { rounds: 0, legacyAmbiguous: false }
+  return {
+    round: roundHistory.rounds,
+    remainingRounds: Math.max(0, AGENT_DIRECTION_SAMPLE_ROUND_LIMIT - roundHistory.rounds),
+    ...(roundHistory.legacyAmbiguous ? { legacyAmbiguous: true } : {}),
+    candidates,
+    reviews: reviews.map((review) => ({
+      candidateId: review.candidateId,
+      scores: Object.fromEntries(
+        Object.entries(review.scores ?? {}).filter(([, value]) => typeof value === 'number'),
+      ),
+      issues: Array.isArray(review.issues) ? [...review.issues] : [],
+      failedDimensions: getDirectionSampleDimensionFailures(review.scores ?? {}),
+    })),
+  }
+}
+
+function directionRetryRequestLines(retry) {
+  if (!retry || !Array.isArray(retry.reviews) || retry.reviews.length === 0) return []
+  const candidates = new Map((Array.isArray(retry.candidates) ? retry.candidates : [])
+    .map((candidate) => [candidate.id, candidate]))
+  const lines = [
+    '',
+    '上一轮方向样张未通过硬门槛，本次重规划必须针对失败维度调整方向：',
+  ]
+  if (Number.isInteger(retry.round) && Number.isInteger(retry.remainingRounds)) {
+    lines.push('已完成采样轮次：' + retry.round + '/' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT
+      + '；剩余重采轮次：' + retry.remainingRounds + '。')
+  }
+  for (const review of retry.reviews) {
+    const candidate = candidates.get(review.candidateId)
+    const label = candidate?.directionId
+      ? (candidate.name ? candidate.name + '（' + candidate.directionId + '，' + review.candidateId + '）' : candidate.directionId + '（' + review.candidateId + '）')
+      : String(review.candidateId)
+    const failures = Array.isArray(review.failedDimensions) && review.failedDimensions.length > 0
+      ? review.failedDimensions
+      : getDirectionSampleDimensionFailures(review.scores ?? {})
+    const failureText = failures.length > 0
+      ? failures.map((failure) => failure.dimension + ' ' + failure.score + ' < ' + failure.threshold).join('、')
+      : '未列出失败维度'
+    const issueText = Array.isArray(review.issues) && review.issues.length > 0 ? review.issues.join('；') : '无'
+    lines.push('- ' + label + '：失败维度 ' + failureText + '；评分 issues：' + issueText)
+  }
+  lines.push('硬门槛：商品保真 ≥ ' + AGENT_DIRECTION_MIN_FIDELITY
+    + '，品牌匹配、平台可读性、构图、差异化每项 ≥ ' + AGENT_DIRECTION_MIN_SCORE + '。')
+  lines.push('必须针对失败维度修改构图、光线、背景、配色或风格组合，避免重复上一轮同样失败的方向；不得降低商品保真或编造事实。')
+  return lines
 }
 
 /**

@@ -204,12 +204,22 @@ interface PlannedAssetIdentity {
 
 function rolePlan(
   productId: string,
-  sourceImageId: string,
+  primaryImageId: string,
+  sourceImageIds: readonly string[],
   profile: CategoryProfile,
   strategy: SalesStrategy,
   identity: PlannedAssetIdentity,
   platform?: PlatformProfile | undefined,
 ): AssetSpec[] {
+  const groupSourceIds = [...new Set(sourceImageIds)]
+  if (groupSourceIds.length === 0 || !groupSourceIds.includes(primaryImageId)) {
+    throw new Error('Delivery primary image must belong to its product group: ' + productId)
+  }
+  // The understood primary image represents the main visual; other verified group views
+  // remain available for detail slots instead of being forced into main images.
+  const supplementarySourceIds = groupSourceIds.filter((id) => id !== primaryImageId)
+  const detailSourceIds = supplementarySourceIds.length > 0 ? supplementarySourceIds : [primaryImageId]
+  let detailCursor = 0
   const confirmedKeys = [...new Set(strategy.factsUsed.map((fact) => fact.key))]
   const requiredFacts = confirmedKeys.length > 0 ? confirmedKeys : ['image.width', 'image.height']
   const requiredRoles = new Set(profile.publishSchema.requiredAssetRoles)
@@ -253,6 +263,9 @@ function rolePlan(
   const items = allRoles.map((item, index) => {
     const slotId = item.kind + '-' + String(index + 1).padStart(2, '0') + '-' + item.role
     const sceneVariant: SceneVariant | undefined = undefined
+    const sourceImageId = item.kind === 'detail'
+      ? detailSourceIds[detailCursor++ % detailSourceIds.length]!
+      : primaryImageId
     const size = item.role === 'white-background'
       ? { width: whiteEdge, height: whiteEdge }
       : item.kind === 'detail'
@@ -298,6 +311,7 @@ function matrixPlan(input: {
   confirmedFactKeys: readonly string[]
   seed?: number | undefined
   moduleOutline?: readonly ModuleOutlineSlot[] | undefined
+  primaryImageId?: string | undefined
 }): AssetSpec[] {
   if (input.config.sellingPoint > input.strategy.sellingPointCandidates.length) {
     throw new Error('Selling-point slots exceed the generated selling-point candidates')
@@ -309,6 +323,7 @@ function matrixPlan(input: {
     confirmedFactKeys: [...new Set(input.confirmedFactKeys)],
     ...(input.seed === undefined ? {} : { seed: input.seed }),
     ...(input.moduleOutline ? { moduleOutline: input.moduleOutline } : {}),
+    ...(input.primaryImageId === undefined ? {} : { primaryImageId: input.primaryImageId }),
   })
   const confirmedKeys = [...new Set(input.strategy.factsUsed.map((fact) => fact.key))]
   const requiredFacts = confirmedKeys.length > 0 ? confirmedKeys : ['image.width', 'image.height']
@@ -323,7 +338,7 @@ function matrixPlan(input: {
     category: role === 'white-background' ? 'white-background' as const : 'other' as const,
     moduleId: MODULE_FOR_REQUIRED_ROLE[role] ?? 'hero' as const,
     assetRole: role,
-    sourceImageId: matrix.slots[0]?.sourceImageId ?? '',
+    sourceImageId: input.primaryImageId ?? matrix.slots[0]?.sourceImageId ?? '',
     layoutId: resolveDetailModule(MODULE_FOR_REQUIRED_ROLE[role] ?? 'hero').defaultLayoutId,
     rationale: '平台必需素材角色：' + role,
   }))
@@ -460,6 +475,7 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
     const facts = mergeDeliveryFacts(analysis.facts, userFacts)
     const groupImages = group.sourceImageIds.map((id) => input.sourceImages.find((image) => image.id === id))
     if (groupImages.some((image) => !image)) throw new Error('Delivery source image does not belong to product group: ' + group.productId)
+    if (!group.sourceImageIds.includes(group.primaryImageId)) throw new Error('Delivery primary image does not belong to product group: ' + group.productId)
     const skuPlan = input.skuPlans?.[group.productId]
     let skus: SkuMetadata[]
     let classifications: SkuClassification[]
@@ -517,11 +533,11 @@ export function buildAgentDeliveryContract(input: BuildAgentDeliveryInput): Agen
         ...skus.flatMap((sku) => Object.keys(sku.specs)),
       ],
       ...(input.seed === undefined ? {} : { seed: input.seed }),
-
-        ...(input.modulePlans?.[group.productId] ? { moduleOutline: input.modulePlans[group.productId] } : {}),
-      })
+      ...(input.modulePlans?.[group.productId] ? { moduleOutline: input.modulePlans[group.productId] } : {}),
+      primaryImageId: group.primaryImageId,
+    })
     } else {
-      items = rolePlan(group.productId, group.primaryImageId, input.categoryProfile, strategy, identity, input.platform)
+      items = rolePlan(group.productId, group.primaryImageId, group.sourceImageIds, input.categoryProfile, strategy, identity, input.platform)
     }
     const checks = baseChecks({
       profile: input.categoryProfile, strategy, selectedTitleCandidateId: productInput.selectedTitleCandidateId,

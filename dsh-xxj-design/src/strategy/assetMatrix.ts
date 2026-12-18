@@ -57,6 +57,11 @@ export interface AssetMatrixInput {
   readonly seed?: number | undefined
   /** Validated AI outline; when present it replaces the deterministic slot assignment. */
   readonly moduleOutline?: readonly ModuleOutlineSlot[] | undefined
+  /**
+   * Understood primary image id. When supplied, main-visual categories use it while
+   * detail categories draw from the other verified views; explicit outline choices win.
+   */
+  readonly primaryImageId?: string | undefined
 }
 
 const DEFAULT_CONFIG: AssetMatrixConfig = {
@@ -132,6 +137,17 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
   }
 
   const sourceById = new Map(input.sources.map((source) => [source.id, source]))
+  let primarySource: AssetMatrixSource | undefined
+  if (input.primaryImageId !== undefined) {
+    if (typeof input.primaryImageId !== 'string' || input.primaryImageId.trim().length === 0 || input.primaryImageId !== input.primaryImageId.trim()) {
+      throw new Error('Asset matrix primaryImageId must be a non-empty verified source image id')
+    }
+    primarySource = sourceById.get(input.primaryImageId)
+    if (!primarySource) throw new Error('Asset matrix primaryImageId references an unknown or foreign source image: ' + input.primaryImageId)
+  }
+  const supplementarySources = primarySource && input.sources.length > 1
+    ? input.sources.filter((source) => source.id !== primarySource.id)
+    : []
   const resolveOutlineSource = (sourceImageId: unknown): AssetMatrixSource => {
     if (typeof sourceImageId !== 'string' || sourceImageId.trim().length === 0 || sourceImageId !== sourceImageId.trim()) {
       throw new Error('Module outline sourceImageId must be a non-empty verified source image id')
@@ -144,7 +160,15 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
   const notes: string[] = []
   const slots: AssetMatrixSlot[] = []
   let cursor = 0
-  const nextSource = (): AssetMatrixSource => {
+  const nextSource = (category: AssetCategory): AssetMatrixSource => {
+    if (primarySource && input.sources.length > 1) {
+      if (category === 'white-background' || category === 'selling-point') return primarySource
+      // Other views stay supplementary for detail slots; without them details fall back to primary.
+      const detailSources = supplementarySources.length > 0 ? supplementarySources : [primarySource]
+      const source = detailSources[cursor % detailSources.length]!
+      cursor += 1
+      return source
+    }
     const source = input.sources[cursor % input.sources.length]!
     cursor += 1
     return source
@@ -163,9 +187,10 @@ export function planAssetMatrix(input: AssetMatrixInput): AssetMatrixPlan {
       const readiness = checkModuleReadiness(module, input.confirmedFactKeys)
       if (readiness.status === 'blocked') throw new Error('Asset matrix module cannot run: ' + readiness.reason)
     }
-    // Absent an explicit AI choice, keep the exact existing round-robin sequence over
-    // the slots that still rely on the matrix default.
-    const source = explicitSource ?? nextSource()
+    // Absent an explicit AI choice, use the primary view for main visuals and cycle
+    // supplementary views through detail slots; legacy callers without a primary keep
+    // the exact existing round-robin sequence.
+    const source = explicitSource ?? nextSource(category)
     slots.push({
       index: slots.length + 1,
       category,

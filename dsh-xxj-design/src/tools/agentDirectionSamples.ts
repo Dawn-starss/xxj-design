@@ -4,7 +4,7 @@ import { lstat, mkdtemp, mkdir, open, readFile, rename, rm, unlink } from 'node:
 import { basename, dirname, join, resolve } from 'node:path'
 import { z } from 'zod'
 import { sha256 } from '../core/hash.ts'
-import type { ImageProvider } from '../core/types.ts'
+import type { ImageProcessingRoute, ImageProvider } from '../core/types.ts'
 import {
   produceVerifiedAgentDirectionSampleSet,
   type AgentDirectionSampleReviewer,
@@ -40,6 +40,8 @@ export interface AgentDirectionSampleToolHostOptions {
   readonly anchor: AgentTaskStateAnchor
   readonly provider: ImageProvider
   readonly workflowPath: string | (() => Promise<string> | string)
+  readonly processingRoute?: ImageProcessingRoute | undefined
+  readonly workflowId?: string | undefined
   readonly execution?: AgentDirectionExecutionSettings | (() => Promise<AgentDirectionExecutionSettings> | AgentDirectionExecutionSettings)
   readonly outputDirectory: string
   readonly providerOutputRoot: string
@@ -548,6 +550,8 @@ export function createAgentDirectionSampleTools(options: AgentDirectionSampleToo
             outputDirectory: stagedOutputDirectory,
             providerOutputRoot: options.providerOutputRoot,
             workflowPath: options.workflowPath,
+            processingRoute: options.processingRoute,
+            workflowId: options.workflowId,
             execution: options.execution,
             reviewer: verifiedReviewer,
             learningContext,

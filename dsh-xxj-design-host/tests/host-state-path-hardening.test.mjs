@@ -34,7 +34,7 @@ import {
   tools as agentTools,
   transitionAgentTask,
 } from 'dsh-xxj-design'
-import { assertHostProductionAttempt, createAgentHostTools } from '../host.js'
+import { assertHostProductionAttempt, createAgentHostBackend } from '../host.js'
 import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
@@ -243,7 +243,7 @@ test('host creates and reuses a private regular storage-key file on normal paths
     delete process.env.DSH_XXJ_DESIGN_STORAGE_KEY
     const value = fixtureConfig(root)
     delete value.storageKey
-    definitions = createAgentHostTools({}, value)
+    definitions = createAgentHostBackend({}, value)
     const keyPath = join(value.stateDirectory, 'storage-key')
     const first = readFileSync(keyPath, 'utf8').trim()
     const info = lstatSync(keyPath)
@@ -253,7 +253,7 @@ test('host creates and reuses a private regular storage-key file on normal paths
     assert.match(first, /^[a-f0-9]{64}$/)
     assert.equal(readFileSync(keyPath, 'utf8'), first + '\n')
     definitions.close()
-    definitions = createAgentHostTools({}, value)
+    definitions = createAgentHostBackend({}, value)
     assert.equal(readFileSync(keyPath, 'utf8').trim(), first)
     assert.ok(definitions.taskStore)
   } finally {
@@ -272,7 +272,7 @@ test('host rejects a state directory reached through a junction before creating 
   makeDirectoryJunction(outside, junction)
   try {
     const value = fixtureConfig(root, { stateDirectory: join(junction, 'nested', 'state') })
-    assert.throws(() => createAgentHostTools({}, value), /symbolic link or junction/)
+    assert.throws(() => createAgentHostBackend({}, value), /symbolic link or junction/)
     assert.equal(existsSync(join(outside, 'nested')), false)
   } finally {
     removeDirectoryLink(junction)
@@ -288,7 +288,7 @@ test('host rejects an output directory reached through a junction before creatin
   makeDirectoryJunction(outside, junction)
   try {
     const value = fixtureConfig(root, { outputDirectory: join(junction, 'nested', 'output') })
-    assert.throws(() => createAgentHostTools({}, value), /symbolic link or junction/)
+    assert.throws(() => createAgentHostBackend({}, value), /symbolic link or junction/)
     assert.equal(existsSync(join(outside, 'nested')), false)
   } finally {
     removeDirectoryLink(junction)
@@ -302,7 +302,7 @@ test('host rejects non-directory state and output paths', () => {
     const path = join(root, field)
     writeFileSync(path, 'not a directory')
     try {
-      assert.throws(() => createAgentHostTools({}, fixtureConfig(root, { [field]: path })), /must be a real directory/)
+      assert.throws(() => createAgentHostBackend({}, fixtureConfig(root, { [field]: path })), /must be a real directory/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
@@ -332,7 +332,7 @@ test('host rejects a linked storage-key path without disclosing the target secre
     }
     let message = ''
     try {
-      createAgentHostTools({}, value)
+      createAgentHostBackend({}, value)
     } catch (error) {
       message = error instanceof Error ? error.message : String(error)
     }
@@ -357,7 +357,7 @@ test('host rejects a hard-linked storage-key file', () => {
   try {
     let message = ''
     try {
-      createAgentHostTools({}, value)
+      createAgentHostBackend({}, value)
     } catch (error) {
       message = error instanceof Error ? error.message : String(error)
     }
@@ -375,7 +375,7 @@ test('host rejects a directory at the storage-key path', () => {
   delete value.storageKey
   mkdirSync(join(value.stateDirectory, 'storage-key'), { recursive: true })
   try {
-    assert.throws(() => createAgentHostTools({}, value), /must be a regular file/)
+    assert.throws(() => createAgentHostBackend({}, value), /must be a regular file/)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
@@ -585,7 +585,7 @@ test('GUI taskStore and package tool share the completed learning guard', async 
     learningStore.close()
     for (const suffix of ['', '-wal', '-shm']) rmSync(learningDatabasePath + suffix, { force: true })
 
-    definitions = createAgentHostTools({}, value)
+    definitions = createAgentHostBackend({}, value)
     const expectedLearningFailure = /Completed agent task is missing an applied learning receipt|learning evidence is missing or not applied/
     await assert.rejects(definitions.taskStore.peek(analyzed.taskId), expectedLearningFailure)
     await assert.rejects(definitions.taskStore.load(analyzed.taskId), expectedLearningFailure)
@@ -609,7 +609,7 @@ test('publication rollback uses token-bound cleanup on normal paths', async () =
   const fixture = await pendingPublicationFixture(root)
   let definitions
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     mockPendingProductionState(definitions, fixture)
     await triggerPendingPublicationRollback(definitions, fixture.taskId, fixture.initial.revision)
     assert.equal(existsSync(fixture.assetPath), false)
@@ -630,7 +630,7 @@ test('publication rollback refuses cleanup after the task parent chain is replac
   let definitions
   let parentReplaced = false
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     mockPendingProductionState(definitions, fixture)
     mkdirSync(dirname(outsideSentinel), { recursive: true })
     writeFileSync(outsideSentinel, 'outside sentinel')
@@ -659,7 +659,7 @@ test('publication rollback preserves a replacement assets directory with a diffe
   const replacementSentinel = join(fixture.directory, 'replacement.txt')
   let definitions
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     mockPendingProductionState(definitions, fixture)
     renameSync(fixture.directory, originalAssets)
     mkdirSync(fixture.directory, { recursive: true })
@@ -686,7 +686,7 @@ test('publication rollback fails closed for a legacy receipt without a cleanup t
   try {
     delete fixture.receipt.cleanupToken
     writeFileSync(fixture.receiptPath, JSON.stringify(fixture.receipt, null, 2) + '\n')
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     mockPendingProductionState(definitions, fixture)
     const tool = definitions.find((definition) => definition.name === 'complete_agent_production')
     assert.ok(tool)
@@ -708,7 +708,7 @@ test('publication rollback preserves a pending receipt when the task completes i
   let definitions
   let rollbackCalls = 0
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -740,7 +740,7 @@ test('publication rollback preserves assets and receipt when completed ownership
   let definitions
   let rollbackCalls = 0
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -778,7 +778,7 @@ test('stale publication rollback serializes against a concurrent commit attempt'
   let concurrentEnteredDuringRollback = false
   let concurrentAttempt
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async (directory) => {
         rollbackCalls += 1
@@ -837,7 +837,7 @@ test('pending publication reads reject a replaced directory before accessing out
   makeDirectoryJunction(outsideDirectory, pendingDirectory)
   try {
     assert.throws(
-      () => createAgentHostTools({}, fixture.value),
+      () => createAgentHostBackend({}, fixture.value),
       (error) => {
         assert.ok(errorMessages(error).some((message) => /Pending publication directory/.test(message)))
         return true
@@ -860,7 +860,7 @@ test('pending publication writes reject a replaced directory before creating out
   let restoreFetch
   mkdirSync(outsideDirectory, { recursive: true })
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     const start = definitions.find((definition) => definition.name === 'start_agent_production')
     assert.ok(start)
     await start.execute({ taskId: fixture.taskId, expectedRevision: fixture.sampled.revision }, {})
@@ -895,7 +895,7 @@ test('pending publication deletion refuses a replaced directory and preserves ou
   const outsideReceipt = join(outsideDirectory, fixture.taskId + '.json')
   let definitions
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     mockPendingProductionState(definitions, fixture)
     mkdirSync(outsideDirectory, { recursive: true })
   writeFileSync(outsideReceipt, JSON.stringify(fixture.receipt, null, 2) + '\n')
@@ -928,7 +928,7 @@ test('production refuses a replaced output root before creating staging director
   let definitions
   mkdirSync(outsideOutput, { recursive: true })
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     const start = definitions.find((definition) => definition.name === 'start_agent_production')
     assert.ok(start)
     await start.execute({ taskId: fixture.taskId, expectedRevision: fixture.sampled.revision }, {})
@@ -969,7 +969,7 @@ test('host accepts an attempt-scoped publication receipt without touching preser
   const fixture = await pendingPublicationFixture(root, 2)
   let definitions
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     assert.equal(fixture.receipt.productionAttempt, 2)
     assert.equal(existsSync(fixture.assetPath), true)
     assert.equal(existsSync(fixture.receiptPath), true)
@@ -987,7 +987,7 @@ test('host rejects an attempt receipt that points at the first-attempt directory
   fixture.receipt.assets[0].path = join(oldDirectory, 'hero.png')
   writeFileSync(fixture.receiptPath, JSON.stringify(fixture.receipt, null, 2) + '\n')
   try {
-    assert.throws(() => createAgentHostTools({}, fixture.value), /attempt directory mismatch/)
+    assert.throws(() => createAgentHostBackend({}, fixture.value), /attempt directory mismatch/)
     assert.equal(existsSync(fixture.assetPath), true)
     assert.equal(existsSync(fixture.receiptPath), true)
   } finally {
@@ -1003,7 +1003,7 @@ test('host rejects an attempt receipt whose directory names a different attempt'
   fixture.receipt.assets[0].path = join(wrongDirectory, 'hero.png')
   writeFileSync(fixture.receiptPath, JSON.stringify(fixture.receipt, null, 2) + '\n')
   try {
-    assert.throws(() => createAgentHostTools({}, fixture.value), /unsafe asset directory/)
+    assert.throws(() => createAgentHostBackend({}, fixture.value), /unsafe asset directory/)
     assert.equal(existsSync(fixture.assetPath), true)
     assert.equal(existsSync(fixture.receiptPath), true)
   } finally {
@@ -1016,7 +1016,7 @@ test('host refuses to start or restart production while an attempt publication i
   const fixture = await pendingPublicationFixture(root, 2)
   let definitions
   try {
-    definitions = createAgentHostTools({}, fixture.value)
+    definitions = createAgentHostBackend({}, fixture.value)
     const start = definitions.find((definition) => definition.name === 'start_agent_production')
     assert.ok(start)
     await assert.rejects(
@@ -1037,7 +1037,7 @@ test('host preserves an earlier-attempt receipt when completion observes a newer
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1063,7 +1063,7 @@ test('host rollback rejects an earlier attempt after the lease observes a newer 
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1090,7 +1090,7 @@ test('host rollback rejects a later attempt observed inside the lease', async ()
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1121,7 +1121,7 @@ test('host same-attempt rollback removes only the current attempt and preserves 
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async (directory) => {
         rollbackCalls += 1
@@ -1152,7 +1152,7 @@ test('host rejects stale completion before rolling back a same-attempt publicati
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1183,7 +1183,7 @@ test('host publishAssets preserves a pending receipt from a different attempt', 
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1213,7 +1213,7 @@ test('host preserves a same-attempt publication when revision changes inside the
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1250,7 +1250,7 @@ test('host preserves a same-attempt publication when phase changes inside the ro
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1287,7 +1287,7 @@ test('host preserves a later-attempt receipt when completion observes an earlier
   let rollbackCalls = 0
   let definitions
   try {
-    definitions = createAgentHostTools({}, {
+    definitions = createAgentHostBackend({}, {
       ...fixture.value,
       rollbackPublishedAssets: async () => { rollbackCalls += 1 },
     })
@@ -1318,7 +1318,7 @@ test('host rejects a publication receipt with an invalid attempt number', async 
   fixture.receipt.productionAttempt = 0
   writeFileSync(fixture.receiptPath, JSON.stringify(fixture.receipt, null, 2) + '\n')
   try {
-    assert.throws(() => createAgentHostTools({}, fixture.value), /invalid production attempt/)
+    assert.throws(() => createAgentHostBackend({}, fixture.value), /invalid production attempt/)
     assert.equal(existsSync(fixture.assetPath), true)
     assert.equal(existsSync(fixture.receiptPath), true)
   } finally {
@@ -1332,7 +1332,7 @@ test('host rejects an attempt directory when the receipt still names the first a
   fixture.receipt.productionAttempt = 1
   writeFileSync(fixture.receiptPath, JSON.stringify(fixture.receipt, null, 2) + '\n')
   try {
-    assert.throws(() => createAgentHostTools({}, fixture.value), /unsafe asset directory/)
+    assert.throws(() => createAgentHostBackend({}, fixture.value), /unsafe asset directory/)
     assert.equal(existsSync(fixture.assetPath), true)
     assert.equal(existsSync(fixture.receiptPath), true)
   } finally {

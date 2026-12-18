@@ -20,6 +20,7 @@ import {
 import {
   defaultUserRequirements,
   normalizeProductUnderstanding,
+  productFactsFromUnderstanding,
   productUnderstandingCandidateSchema,
   productUnderstandingCandidateJsonSchema,
   productUnderstandingHash,
@@ -28,7 +29,6 @@ import {
 import { createAgentRequirementsTools } from '../src/tools/agentRequirements.ts'
 import { createAgentIntakeTools } from '../src/tools/agentIntake.ts'
 import { analyzeAgentProductsInputSchema, createAgentAnalysisTools } from '../src/tools/agentAnalysis.ts'
-import { createAgentQuestionTools } from '../src/tools/agentQuestions.ts'
 import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
 
 const now = '2026-12-07T12:00:00.000Z'
@@ -245,6 +245,94 @@ test('understanding analysis binds evidence and immutable history to signed stat
   assert.notEqual(productUnderstandingHash(tampered.understandingHistory[0]), productUnderstandingHash(analyzed.understanding!))
 })
 
+test('understanding grouping primaryImageId updates verified groups in both paths without reordering members or changing hashes', async () => {
+  const back = imageFor('primary-order-back')
+  const front = imageFor('primary-order-front')
+  const requirements = defaultUserRequirements()
+  requirements.authorization = { cloudProcessing: true, budgetCny: 10, privacyAcknowledged: true }
+  const build = async (uploads: AgentSourceImage[], primaryImageId: string) => {
+    const initial = await createAgentTaskState({ sourceImages: uploads, now, storageKey: key })
+    const groupedState = transitionAgentTask(initial, {
+      type: 'products-grouped',
+      groups: [{
+        id: 'group-primary-order', productId: 'product-primary-order',
+        sourceImageIds: uploads.map((source) => source.id), primaryImageId: uploads[0]!.id, status: 'grouped',
+      }],
+    }, now, { storageKey: key })
+    const withRequirements = transitionAgentTask(groupedState, { type: 'requirements-updated', requirements }, now, { storageKey: key })
+    const value: ProductUnderstanding = {
+      requirements,
+      observations: [{
+        productId: 'product-primary-order', productType: '发夹', quantity: 1,
+        colors: [], materialClues: [], structuralFeatures: [], accessories: [], packaging: [], skuRelations: [],
+        observations: uploads.map((source) => ({
+          text: source.id === primaryImageId ? '正面展示主体与夹扣' : '补充视角展示背面细节',
+          evidenceRefs: ['source:' + source.id],
+        })),
+        uncertainties: [],
+      }],
+      facts: [],
+      grouping: [{ productId: 'product-primary-order', sourceImageIds: uploads.map((source) => source.id), primaryImageId }],
+      conflicts: [],
+      questions: [],
+      model: 'test-vision', source: 'ai' as const,
+      analyzedSourceHashes: Object.fromEntries(uploads.map((source) => [source.id, source.hash])),
+      answersRevision: 0,
+    }
+    const productAnalyses = productFactsFromUnderstanding(value, {
+      groups: withRequirements.groups,
+      sourceImages: await verifySourceImages([...withRequirements.sourceImages]),
+    })
+    return { withRequirements, value, productAnalyses }
+  }
+
+  for (const uploads of [[back, front], [front, back]] as AgentSourceImage[][]) {
+    const { withRequirements, value, productAnalyses } = await build(uploads, front.id)
+    const analyzed = transitionAgentTask(withRequirements, {
+      type: 'analysis-completed',
+      categoryProfile: getCategoryProfile('accessory'),
+      productAnalyses,
+      understanding: value,
+      requirements,
+    }, now, { storageKey: key })
+    const group = analyzed.groups[0]!
+    assert.equal(group.primaryImageId, front.id, 'AI primary must win regardless of upload order')
+    assert.equal(group.id, 'group-primary-order')
+    assert.equal(group.status, 'grouped')
+    assert.deepEqual(group.sourceImageIds, uploads.map((source) => source.id), 'member order must stay intact')
+    assert.deepEqual(analyzed.sourceImages, withRequirements.sourceImages, 'source paths and hashes must stay intact')
+    assert.deepEqual(analyzed.productAnalyses[0]?.sourceImages.map((source) => source.id), uploads.map((source) => source.id))
+    assert.equal(analyzed.phase, 'sku-confirmation')
+
+    const blocking = await build(uploads, front.id)
+    blocking.value.questions = [{ code: 'confirm-view', kind: 'product-identity', question: '确认正面视角吗？', required: true, choices: ['是'] }]
+    const recorded = transitionAgentTask(blocking.withRequirements, {
+      type: 'understanding-recorded',
+      understanding: blocking.value,
+    }, now, { storageKey: key })
+    assert.equal(recorded.phase, 'analysis')
+    assert.equal(recorded.groups[0]?.primaryImageId, front.id)
+    assert.equal(recorded.groups[0]?.id, 'group-primary-order')
+    assert.equal(recorded.groups[0]?.status, 'grouped')
+    assert.deepEqual(recorded.groups[0]?.sourceImageIds, uploads.map((source) => source.id))
+    assert.deepEqual(recorded.sourceImages, blocking.withRequirements.sourceImages)
+  }
+
+  const { withRequirements, value, productAnalyses } = await build([back, front], front.id)
+  const foreignPrimary = {
+    ...value,
+    grouping: [{ ...value.grouping[0]!, primaryImageId: 'foreign-image' }],
+  }
+  const rejected = transitionAgentTask(withRequirements, {
+    type: 'analysis-completed',
+    categoryProfile: getCategoryProfile('accessory'),
+    productAnalyses,
+    understanding: foreignPrimary,
+    requirements,
+  }, now, { storageKey: key })
+  assert.equal(rejected.groups[0]?.primaryImageId, back.id, 'foreign primary must not replace the verified intake primary')
+})
+
 test('understanding rejects missing authorization, cross-group evidence and unconfirmed facts', async () => {
   const state = await grouped('understanding-invalid')
   const unauthorized = understood(state)
@@ -370,65 +458,38 @@ test('requirements tool enforces revision conflicts and preserves prior revision
   )
 })
 
-test('blocking understanding questions require one explicit reanalysis before completion', async () => {
+test('blocking understanding questions remain suggestions while analysis completes', async () => {
   const initial = await createAgentTaskState({ sourceImages: [imageFor('understanding-question-loop')], now, storageKey: key })
   const state = transitionAgentTask(initial, {
     type: 'products-grouped',
     groups: [{ id: 'group-loop', productId: 'product-loop', sourceImageIds: [initial.sourceImages[0]!.id], primaryImageId: initial.sourceImages[0]!.id, status: 'grouped' }],
   }, now, { storageKey: key })
   const anchor = new MemoryAgentTaskStateAnchor()
-  const store = new FileAgentTaskStateStore({ directory: join(directory, 'question-loop'), storageKey: key, anchor })
+  const stateDirectory = join(directory, 'question-loop')
+  const store = new FileAgentTaskStateStore({ directory: stateDirectory, storageKey: key, anchor })
   await store.save(initial)
   await store.save(state)
   const requirements = defaultUserRequirements()
   requirements.authorization = { cloudProcessing: true, budgetCny: 10, privacyAcknowledged: true }
-  const requirementTools = createAgentRequirementsTools({ stateDirectory: join(directory, 'question-loop'), storageKey: key, anchor, now: () => now })
+  const requirementTools = createAgentRequirementsTools({ stateDirectory, storageKey: key, anchor, now: () => now })
   const withRequirements = await requirementTools.updateAgentRequirements.execute({ taskId: state.taskId, expectedRevision: state.revision, requirements })
   const first = understood(state)
   first.questions = [{ code: 'identity', kind: 'product-identity', question: '请确认商品类型', required: true }]
   const analysis = createAgentAnalysisTools({
-    stateDirectory: join(directory, 'question-loop'), storageKey: key, anchor, categoryProfile: getCategoryProfile('accessory'),
+    stateDirectory, storageKey: key, anchor, categoryProfile: getCategoryProfile('accessory'),
     analyzer: () => { throw new Error('legacy analyzer must not run') }, understand: async () => first,
   })
   const analyzed = await analysis.analyzeAgentProducts.execute({ taskId: state.taskId, expectedRevision: withRequirements.revision })
-  assert.equal(analyzed.phase, 'analysis')
+  assert.equal(analyzed.phase, 'sku-confirmation')
   assert.equal(analyzed.blockingQuestions?.length, 1)
-  assert.equal(Object.hasOwn(analyzed, 'categoryProfile'), false, 'pre-SKU blocking output must be lossless JSON without an undefined profile')
+  assert.equal(Object.hasOwn(analyzed, 'categoryProfile'), true)
   assert.doesNotThrow(() => JSON.parse(JSON.stringify(analyzed)))
-  const questionTools = createAgentQuestionTools({ stateDirectory: join(directory, 'question-loop'), storageKey: key, anchor, now: () => now })
-  const asked = await questionTools.askAgentUserOnce.execute({ taskId: state.taskId, expectedRevision: analyzed.revision, questions: analyzed.blockingQuestions! })
-  assert.equal(asked.phase, 'awaiting-user')
-  const answered = await questionTools.submitAgentUserAnswers.execute({ taskId: state.taskId, expectedRevision: asked.revision, answers: { [asked.blockingQuestions[0]!.id]: '发夹' } })
-  assert.equal(answered.phase, 'analysis')
-  assert.equal(answered.nextAction, 'reanalyze-product-groups')
-  const answeredState = await store.load(state.taskId)
-  const requested = await analysis.analyzeAgentProducts.execute({ taskId: state.taskId, expectedRevision: answered.revision })
-  assert.equal(requested.nextAction, 'analyze-product-groups')
-  assert.equal(requested.revision, answered.revision + 1)
-  const finalUnderstanding = understood(state, 1)
-  finalUnderstanding.facts.push({ key: 'product_identity', value: '发夹', source: 'user', confidence: 'high', evidenceRefs: ['answer:' + asked.blockingQuestions[0]!.id], requiresUserConfirmation: false })
-  const reanalysis = createAgentAnalysisTools({
-    stateDirectory: join(directory, 'question-loop'), storageKey: key, anchor, categoryProfile: getCategoryProfile('accessory'),
-    analyzer: () => { throw new Error('legacy analyzer must not run') }, understand: async () => finalUnderstanding,
-  })
-  const completed = await reanalysis.analyzeAgentProducts.execute({ taskId: state.taskId, expectedRevision: requested.revision })
-  assert.equal(completed.phase, 'sku-confirmation')
-  assert.equal(completed.understandingRevision, 2)
   const loaded = await store.load(state.taskId)
-  assert.equal(loaded.understandingHistory.length, 2)
-  assert.equal(loaded.understandingHistory[0]?.answersRevision, 0)
-  assert.equal(loaded.understandingHistory[1]?.answersRevision, 1)
-  await assert.rejects(
-    questionTools.submitAgentUserAnswers.execute({ taskId: state.taskId, expectedRevision: asked.revision, answers: { [asked.blockingQuestions[0]!.id]: '发夹' } }),
-    /revision conflict/,
-  )
-  await assert.rejects(
-    analyzeAgentProductGroups(answeredState, () => [], getCategoryProfile('accessory'), now, { storageKey: key, understand: async () => understood(state, 1) }),
-    (error: unknown) => error instanceof AgentProductAnalysisError && error.code === 'invalid-phase',
-  )
+  assert.equal(loaded.phase, 'sku-confirmation')
+  assert.deepEqual(loaded.blockingQuestions, [])
 })
 
-test('user-sourced facts require a matching explicit answer', async () => {
+test('conversation facts bind to product sources and legacy answer evidence remains readable', async () => {
   const state = await grouped('user-fact-answer')
   const requirements = understood(state).requirements
   const withRequirements = transitionAgentTask(state, { type: 'requirements-updated', requirements }, now, { storageKey: key })
@@ -441,7 +502,11 @@ test('user-sourced facts require a matching explicit answer', async () => {
   }
   const value = understood(withRequirements, 0)
   value.facts.push({ key: 'material', value: '布面', source: 'user', confidence: 'high', evidenceRefs: [], requiresUserConfirmation: false })
-  assert.throws(() => normalizeProductUnderstanding(value, context, {}), /explicit submitted answer/)
+  value.facts[1]!.evidenceRefs = ['source:' + state.sourceImages[0]!.id]
+  const normalized = normalizeProductUnderstanding(value, context, {})
+  const products = productFactsFromUnderstanding(normalized, context)
+  assert.equal(products[0]!.facts.find((fact) => fact.key === 'material')?.value, '布面')
+  assert.equal(products[0]!.facts.find((fact) => fact.key === 'material')?.source, 'user')
 
   value.answersRevision = 1
   value.facts[1]!.evidenceRefs = ['answer:material']

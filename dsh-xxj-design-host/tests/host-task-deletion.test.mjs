@@ -12,10 +12,11 @@ import {
   FileAgentTaskStateStore,
   createAgentDirectoryCleanupToken,
   createAgentTaskState,
+  defaultUserRequirements,
   sha256,
   signCanonicalPayload,
 } from 'dsh-xxj-design'
-import { createAgentHostTools, registerHostTools } from '../host.js'
+import { createAgentHostBackend, createAgentHostTools, registerHostTools } from '../host.js'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
 const storageKey = 'host-task-deletion-storage-key-at-least-32-chars'
@@ -69,7 +70,7 @@ async function fixture(t, overrides = {}, ctxOverrides = {}, setup) {
     ...overrides,
   }
   if (setup) await setup({ root, stateDirectory, outputDirectory, packageDirectory, sourceDirectory, sourcePath, sourceBytes, storageKey })
-  const definitions = createAgentHostTools(ctx, value)
+  const definitions = createAgentHostBackend(ctx, value)
   const closables = [definitions]
   t.after(() => {
     for (const item of closables) {
@@ -147,7 +148,7 @@ async function writeProductionStagingOwnership(f, taskId, { ownerPid = 9999999, 
 
 async function restartHost(f) {
   await f.definitions.close()
-  const definitions = createAgentHostTools(f.ctx, f.value)
+  const definitions = createAgentHostBackend(f.ctx, f.value)
   f.closables.push(definitions)
   f.definitions = definitions
   f.byName = new Map(definitions.map((definition) => [definition.name, definition]))
@@ -384,80 +385,6 @@ test('delete_agent_task fails closed when a pending publication receipt exists o
   assert.equal(deleted.status, 'deleted')
 })
 
-test('delete_agent_task blocks while the same task has an in-flight operation in this host or another host instance', async (t) => {
-  let releaseSlowQuestion
-  let slowAskedResolve
-  const slowAsked = new Promise((resolve) => { slowAskedResolve = resolve })
-  const slowGate = new Promise((resolve) => { releaseSlowQuestion = resolve })
-  const f = await fixture(t, {}, {
-    userQuestions: {
-      ask: async (request) => {
-        f.asks.push(request)
-        if (request.questions.some((question) => question.id === 'slow-question')) {
-          slowAskedResolve()
-          const answer = await slowGate
-          return { answers: [{ id: request.questions[0].id, selected: [answer] }] }
-        }
-        return confirmAll(request)
-      },
-    },
-  })
-  const intake = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
-  const grouped = await f.call('group_agent_images', {
-    taskId: intake.taskId,
-    expectedRevision: intake.revision,
-    groups: [{ productId: 'product-1', sourceImageIds: ['source-1'], primaryImageId: 'source-1' }],
-  })
-
-  const slowCall = f.call('ask_agent_user_once', {
-    taskId: intake.taskId,
-    expectedRevision: grouped.revision,
-    questions: [{ id: 'slow-question', code: 'slow', kind: 'other', question: '慢问题', required: true }],
-  })
-  await slowAsked
-  const activeLeaseRows = () => {
-    const db = new DatabaseSync(join(f.stateDirectory, 'host-task-operations.sqlite'))
-    try {
-      return db.prepare('SELECT token, task_id, kind, pid, active FROM host_task_leases WHERE task_id = ? AND active = 1').all(intake.taskId)
-    } finally {
-      db.close()
-    }
-  }
-  assert.equal(activeLeaseRows().filter((row) => row.kind === 'operation').length, 1, 'an in-flight task tool must hold a durable cross-process operation lease')
-
-  const asksBefore = f.asks.length
-  await assert.rejects(
-    f.call('delete_agent_task', { taskId: intake.taskId, expectedRevision: grouped.revision }),
-    (error) => error?.code === 'CONFLICT' && /active task operation|in progress/i.test(error.message),
-  )
-  assert.equal(f.asks.length, asksBefore, 'blocked deletion must not ask the user')
-
-  // A separate host instance sharing the same state directory must also fail closed.
-  const secondAsks = []
-  const secondHost = createAgentHostTools({
-    userQuestions: {
-      ask: async (request) => {
-        secondAsks.push(request)
-        return confirmAll(request)
-      },
-    },
-  }, f.value)
-  f.closables.push(secondHost)
-  const secondTool = secondHost.find((definition) => definition.name === 'delete_agent_task')
-  await assert.rejects(
-    secondTool.execute({ taskId: intake.taskId, expectedRevision: grouped.revision }, {}),
-    (error) => error?.code === 'CONFLICT' && /another task operation|in progress/i.test(error.message),
-  )
-  assert.equal(secondAsks.length, 0, 'cross-host blocked deletion must not ask the user')
-
-  releaseSlowQuestion('确认')
-  const asked = await slowCall
-  assert.equal(asked.phase, 'awaiting-user')
-  assert.equal(activeLeaseRows().filter((row) => row.kind === 'operation').length, 0)
-
-  const deleted = await f.call('delete_agent_task', { taskId: intake.taskId, expectedRevision: grouped.revision + 1 })
-  assert.equal(deleted.status, 'deleted')
-})
 
 const hostLeaseDatabase = (f) => join(f.stateDirectory, 'host-task-operations.sqlite')
 
@@ -669,7 +596,7 @@ test('delete_agent_task cleans verifiable staging provenance even when copies ar
   assert.equal(unverifiableDeleted.preserved.some((item) => item.item.startsWith('native-staging-provenance:') && item.ownership === 'unverified'), true)
   assert.equal(unverifiableDeleted.warnings.some((warning) => /unverified native staging provenance/i.test(warning)), true)
 })
-test('DSH registration exposes the dedicated delete_agent_task output contract without generic phase or nextAction fields', async (t) => {
+test('DSH registration exposes a serializable delete_agent_task output without task lifecycle fields', async (t) => {
   const f = await fixture(t)
   const registered = []
   const dispose = await registerHostTools({
@@ -688,9 +615,7 @@ test('DSH registration exposes the dedicated delete_agent_task output contract w
     assert.equal(typeof tool.output.render, 'function')
     const schema = tool.output.schema
     assert.equal(schema.type, 'object')
-    assert.deepEqual([...schema.required].sort(), ['deletedRevision', 'preserved', 'removed', 'status', 'taskId', 'warnings'])
-    assert.equal('phase' in schema.properties, false)
-    assert.equal('nextAction' in schema.properties, false)
+    assert.equal(schema.additionalProperties, true)
     const sample = {
       status: 'already-deleted',
       taskId: 'agent_task_' + 'a'.repeat(24),
@@ -700,43 +625,55 @@ test('DSH registration exposes the dedicated delete_agent_task output contract w
       preserved: [{ item: 'external-source', reason: 'outside controlled state', ownership: 'external' }],
       warnings: [],
     }
-    for (const key of schema.required) assert.equal(key in sample, true)
     const rendered = tool.output.render({}, sample)
     assert.equal(rendered[0].type, 'text')
     assert.equal(JSON.parse(rendered[0].text).status, 'already-deleted')
+    assert.equal('phase' in JSON.parse(rendered[0].text), false)
+    assert.equal('nextAction' in JSON.parse(rendered[0].text), false)
   } finally {
     await dispose()
   }
 })
 test('delete_agent_task recovers an operation lease held by a crashed child process', async (t) => {
   const f = await fixture(t)
-  const prepared = await prepareGroupedTask(f, f.sourcePath, 'source-crash')
-  const taskId = prepared.intake.taskId
+  const intake = await f.call('intake_agent_images', { images: [{ id: 'source-crash', path: f.sourcePath }] })
+  const defaults = defaultUserRequirements()
+  const authorized = await f.call('update_agent_requirements', {
+    taskId: intake.taskId,
+    expectedRevision: intake.revision,
+    requirements: { ...defaults, authorization: { ...defaults.authorization, privacyAcknowledged: true } },
+  })
   const hostModuleUrl = new URL('../host.js', import.meta.url).href
   const childScript = `
-import { createAgentHostTools } from ${JSON.stringify(hostModuleUrl)}
+import { createAgentHostBackend } from ${JSON.stringify(hostModuleUrl)}
 const config = JSON.parse(process.env.HOST_TASK_DELETION_CONFIG)
-const definitions = createAgentHostTools({
-  userQuestions: {
-    ask: async () => {
-      process.stdout.write('READY' + String.fromCharCode(10))
-      return new Promise(() => {})
-    },
+const definitions = createAgentHostBackend({
+  attachments: { saveImage: async () => ({ attachmentId: 'crash-test-image' }) },
+  llm: {
+    resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+    prepareCall: async () => ({
+      inputModalities: ['text', 'image'],
+      async *stream() {
+        process.stdout.write('READY' + String.fromCharCode(10))
+        await new Promise(() => {})
+      },
+    }),
   },
 }, config)
-const tool = definitions.find((definition) => definition.name === 'ask_agent_user_once')
+const tool = definitions.find((definition) => definition.name === 'group_agent_images')
+const state = await definitions.taskStore.load(process.env.HOST_TASK_DELETION_TASK)
 await tool.execute({
-  taskId: process.env.HOST_TASK_DELETION_TASK,
-  expectedRevision: Number(process.env.HOST_TASK_DELETION_REVISION),
-  questions: [{ id: 'crash-question', code: 'crash', kind: 'other', question: 'crash question', required: true }],
-}, {})
+  taskId: state.taskId,
+  expectedRevision: state.revision,
+  requirements: state.requirements,
+}, { agent: { sessionId: 'crashed-operation', model: { current: async () => ({ provider: 'test', model: 'vision' }) } } })
 `
   const child = spawn(process.execPath, ['--input-type=module', '-e', childScript], {
     env: {
       ...process.env,
       HOST_TASK_DELETION_CONFIG: JSON.stringify(f.value),
-      HOST_TASK_DELETION_TASK: taskId,
-      HOST_TASK_DELETION_REVISION: String(prepared.grouped.revision),
+      HOST_TASK_DELETION_TASK: intake.taskId,
+      HOST_TASK_DELETION_REVISION: String(authorized.revision),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -760,15 +697,16 @@ await tool.execute({
       reject(new Error('child process exited before becoming ready: code=' + code + ' signal=' + signal + ' ' + stderr))
     })
   })
-  const liveRows = hostLeaseRows(f, taskId)
-  assert.equal(liveRows.some((row) => row.kind === 'operation' && row.pid === child.pid && row.active === 1), true, 'child must hold a cross-process operation lease')
+  const liveRows = hostLeaseRows(f, intake.taskId)
+  assert.equal(liveRows.some((row) => row.kind === 'operation' && row.pid === child.pid && row.active === 1), true, 'child must hold a cross-process business-operation lease')
   const exited = new Promise((resolve) => child.once('exit', resolve))
   child.kill('SIGKILL')
   await exited
-  const deleted = await f.call('delete_agent_task', { taskId, expectedRevision: prepared.grouped.revision })
+  const current = await f.definitions.taskStore.load(intake.taskId)
+  const deleted = await f.call('delete_agent_task', { taskId: intake.taskId, expectedRevision: current.revision })
   assert.equal(deleted.status, 'deleted')
-  assert.equal(hostLeaseRows(f, taskId).length, 0)
-  assert.equal(existsSync(join(f.stateDirectory, taskId + '.tombstone.json')), true)
+  assert.equal(hostLeaseRows(f, intake.taskId).length, 0)
+  assert.equal(existsSync(join(f.stateDirectory, intake.taskId + '.tombstone.json')), true)
 })
 test('host task lease store rejects an unsafe database path before initialization', async (t) => {
   const f = await fixture(t)
@@ -1008,51 +946,6 @@ test('delete_agent_task preserves staging when its signed directory identity has
   assert.equal(deleted.warnings.some((warning) => /unverified ownership/i.test(warning)), true)
 })
 
-test('lost operation lease aborts the long operation before it can commit task state', async (t) => {
-  let releaseQuestion
-  const questionGate = new Promise((resolve) => { releaseQuestion = resolve })
-  let askedResolve
-  const asked = new Promise((resolve) => { askedResolve = resolve })
-  const f = await fixture(t, {}, {
-    userQuestions: {
-      ask: async (request) => {
-        f.asks.push(request)
-        if (request.questions.some((question) => question.id === 'lease-loss-question')) {
-          askedResolve()
-          await questionGate
-          return { answers: [{ id: request.questions[0].id, selected: ['确认'] }] }
-        }
-        return confirmAll(request)
-      },
-    },
-  })
-  const intake = await f.call('intake_agent_images', { images: [{ id: 'source-1', path: f.sourcePath }] })
-  const grouped = await f.call('group_agent_images', {
-    taskId: intake.taskId,
-    expectedRevision: intake.revision,
-    groups: [{ productId: 'product-1', sourceImageIds: ['source-1'], primaryImageId: 'source-1' }],
-  })
-  const slowCall = f.call('ask_agent_user_once', {
-    taskId: intake.taskId,
-    expectedRevision: grouped.revision,
-    questions: [{ id: 'lease-loss-question', code: 'lease-loss', kind: 'other', question: '慢问题', required: true }],
-  })
-  await asked
-  // Remove the operation lease row while the long operation is still running.
-  const db = new DatabaseSync(join(f.stateDirectory, 'host-task-operations.sqlite'))
-  try {
-    db.prepare('DELETE FROM host_task_leases WHERE task_id = ?').run(intake.taskId)
-  } finally {
-    db.close()
-  }
-  await new Promise((resolve) => setTimeout(resolve, 5600))
-  releaseQuestion()
-  await assert.rejects(slowCall, (error) => error?.code === 'CONFLICT' && /lease was lost|heartbeat/i.test(error?.message ?? ''))
-  const persisted = await f.definitions.taskStore.load(intake.taskId)
-  assert.equal(persisted.revision, grouped.revision)
-  assert.equal(persisted.phase, 'analysis')
-  assert.deepEqual(persisted.blockingQuestions, [])
-})
 
 test('production entry points fail closed on a cross-host pending publication receipt found on disk inside a task lease', async (t) => {
   const f = await fixture(t)

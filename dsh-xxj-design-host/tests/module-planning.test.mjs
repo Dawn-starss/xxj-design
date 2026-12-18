@@ -170,6 +170,45 @@ test('buildModulePlanRequest falls back to committed observedVisuals when per-im
   assert.match(request, /一对发夹正面与背面/)
 })
 
+test('buildModulePlanRequest marks the recommended primary and keeps all per-image evidence', () => {
+  const request = buildModulePlanRequest({
+    ...INPUT,
+    primaryImageId: 'source-b',
+    facts: {
+      ...INPUT.facts,
+      sourceImages: [
+        { id: 'source-a', path: '/private/source-a.png', hash: 'a'.repeat(64), width: 800, height: 800 },
+        { id: 'source-b', path: '/private/source-b.png', hash: 'b'.repeat(64), width: 1200, height: 1600 },
+      ],
+    },
+    observations: [{
+      productId: 'p1',
+      observations: [
+        { text: '正面展示发夹主体', evidenceRefs: ['source:source-b'] },
+        { text: '背面展示金属夹扣', evidenceRefs: ['source:source-a'] },
+      ],
+    }],
+  })
+  assert.match(request, /source-b｜1200×1600｜推荐主图/)
+  assert.doesNotMatch(request, /source-a｜800×800｜推荐主图/)
+  assert.match(request, /推荐主图：source-b/)
+  assert.match(request, /其他源图只作为补充视角/)
+  assert.match(request, /source-b：正面展示发夹主体/)
+  assert.match(request, /source-a：背面展示金属夹扣/)
+  assert.match(request, /不得仅凭位置臆测视角/)
+  assert.doesNotMatch(request, /private\/source/)
+
+  const unmarked = buildModulePlanRequest({
+    ...INPUT,
+    primaryImageId: 'foreign-source',
+    facts: { ...INPUT.facts, sourceImages: [{ id: 'source-a', width: 800, height: 800 }] },
+    observations: [{ sourceImageId: 'source-a', text: '仅可见正面' }],
+  })
+  assert.doesNotMatch(unmarked, /｜推荐主图/)
+  assert.match(unmarked, /未确认推荐主图/)
+  assert.match(unmarked, /不得仅凭上传顺序或数组位置臆测正面\/背面\/结构/)
+})
+
 test('adapter is absent without a session model and streams a parsed plan with one', async () => {
   assert.equal(createSessionModulePlanningAdapter({ ctx: {} }), undefined)
   const ctx = {

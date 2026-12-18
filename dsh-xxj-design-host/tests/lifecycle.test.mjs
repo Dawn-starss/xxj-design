@@ -51,22 +51,20 @@ test('ordinary asynchronous disposers are still awaited', async () => {
   assert.deepEqual(events, ['async-disposed'])
 })
 
-test('skill registration keeps every Cordis effect active until explicit teardown', async () => {
+test('skill registration keeps provider and prompt effects active until explicit teardown', async () => {
   const events = []
   const provider = cordisDisposer(events, 'provider')
   const prompt = cordisDisposer(events, 'prompt')
-  const tool = cordisDisposer(events, 'tool')
   const ctx = {
     skills: { registerProvider: () => provider },
     systemPrompt: { section: () => prompt },
-    tools: { register: () => tool },
   }
   const dispose = await registerProductPageSkill(ctx)
   assert.deepEqual(events, [])
   await dispose()
-  assert.deepEqual(events, ['tool', 'prompt', 'provider'])
+  assert.deepEqual(events, ['prompt', 'provider'])
   await dispose()
-  assert.deepEqual(events, ['tool', 'prompt', 'provider'])
+  assert.deepEqual(events, ['prompt', 'provider'])
 })
 
 test('real Cordis 4.1.0 effect disposers remain registered until owner teardown', { skip: !hasRealCordis }, async () => {
@@ -87,13 +85,12 @@ test('real Cordis 4.1.0 effect disposers remain registered until owner teardown'
   assert.deepEqual(events, ['registered', 'disposed'])
 })
 
-test('skill registration failure rolls back Cordis effects without thenable deadlock', async () => {
+test('skill registration failure rolls back provider effects without thenable deadlock', async () => {
   const events = []
   const ctx = {
     skills: { registerProvider: () => cordisDisposer(events, 'provider') },
-    systemPrompt: { section: () => cordisDisposer(events, 'prompt') },
-    tools: { register: () => { throw new Error('injected-registration-failure') } },
+    systemPrompt: { section: () => { throw new Error('injected-registration-failure') } },
   }
   await assert.rejects(() => registerProductPageSkill(ctx), /injected-registration-failure/)
-  assert.deepEqual(events, ['prompt', 'provider'])
+  assert.deepEqual(events, ['provider'])
 })

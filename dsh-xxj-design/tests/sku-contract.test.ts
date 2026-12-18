@@ -91,6 +91,30 @@ test('proposal creates one low-confidence pending candidate per distinct source 
   assert.equal(plan.proposedHash, proposeSkuPlan({ productId: 'product-a', categoryProfile: profile(), sourceImages: [...sources].reverse() }).proposedHash)
 })
 
+test('primaryImageId orders candidates first without changing proposedHash or identities', () => {
+  const sources = [image('source-back'), image('source-front')]
+  const baseline = proposeSkuPlan({ productId: 'product-a', categoryProfile: profile(), sourceImages: sources })
+  const primary = proposeSkuPlan({
+    productId: 'product-a', categoryProfile: profile(), sourceImages: sources, primaryImageId: 'source-front',
+  })
+  const reversed = proposeSkuPlan({
+    productId: 'product-a', categoryProfile: profile(), sourceImages: [...sources].reverse(), primaryImageId: 'source-front',
+  })
+  assert.equal(primary.status, 'pending')
+  assert.deepEqual(primary.candidates.map((candidate) => candidate.proposedSourceImageIds[0]), ['source-front', 'source-back'])
+  assert.deepEqual(reversed.candidates.map((candidate) => candidate.proposedSourceImageIds[0]), ['source-front', 'source-back'])
+  assert.deepEqual(primary.candidates, reversed.candidates)
+  assert.equal(primary.proposedHash, baseline.proposedHash, 'candidate display order must not change proposedHash')
+  assert.equal(primary.proposedHash, reversed.proposedHash)
+
+  const unknown = proposeSkuPlan({
+    productId: 'product-a', categoryProfile: profile(), sourceImages: sources, primaryImageId: 'source-missing',
+  })
+  assert.equal(unknown.status, 'failed')
+  assert.ok(unknown.conflicts.some((conflict) => conflict.code === 'primary-image-not-found'))
+  assert.equal(unknown.proposedHash, baseline.proposedHash, 'an invalid primary must not alter the source snapshot hash')
+})
+
 test('duplicate source hash and duplicate exact source identity fail closed', () => {
   const plan = proposeSkuPlan({
     productId: 'product-a', categoryProfile: profile(),

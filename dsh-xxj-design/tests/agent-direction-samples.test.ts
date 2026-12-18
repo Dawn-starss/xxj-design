@@ -104,7 +104,7 @@ const reviewer = async (input: AgentDirectionSampleReviewInput) => scoreAgentDir
   imageHash: input.imageHash, width: input.width, height: input.height,
 })
 
-function fakeProvider(options: { id?: string; localOnly?: boolean; maxBatch?: number; cloudCalls?: number; endpointOrigin?: string; requestHash?: string; inputHashes?: string[]; duplicatePixels?: boolean; whiteProducts?: boolean; outputRoot?: string; healthcheck?: ImageProvider['healthcheck']; onGenerate?: (request: GenerationRequest) => Promise<void> | void } = {}) {
+function fakeProvider(options: { id?: string; localOnly?: boolean; maxBatch?: number; cloudCalls?: number; endpointOrigin?: string; requestHash?: string; inputHashes?: string[]; duplicatePixels?: boolean; whiteProducts?: boolean; blockedProducts?: boolean; outputRoot?: string; healthcheck?: ImageProvider['healthcheck']; onGenerate?: (request: GenerationRequest) => Promise<void> | void } = {}) {
   const calls: GenerationRequest[] = []
   const contexts: ProviderContext[] = []
   const outputs: string[] = []
@@ -121,7 +121,10 @@ function fakeProvider(options: { id?: string; localOnly?: boolean; maxBatch?: nu
       sequence += 1
       const outputPath = join(options.outputRoot ?? fixtureDir, 'sample-output-' + sequence + '-' + Math.random().toString(16).slice(2) + '.png')
       const background = options.duplicatePixels ? '#c8a97e' : ['#d8c3a5', '#eeeeee', '#c7d3cc'][(sequence - 1) % 3] ?? '#c7d3cc'
-      const bytes = options.whiteProducts
+      const blockedBackground = ['#1c1c1c', '#3a3a3a', '#565656'][(sequence - 1) % 3] ?? '#1c1c1c'
+      const bytes = options.blockedProducts
+        ? await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="${blockedBackground}"/><circle cx="${4 + (sequence % 5) * 8}" cy="${6 + (sequence % 4) * 9}" r="1.5" fill="#ffffff"/></svg>`)).removeAlpha().png().toBuffer()
+        : options.whiteProducts
         ? await sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="${background}"/><path d="M0 ${sequence * 3} L48 ${sequence * 3 + 5}" stroke="#202124" stroke-width="2"/><circle cx="${sequence * 7}" cy="7" r="3" fill="#ffffff"/><rect x="12" y="10" width="24" height="28" fill="#ffffff"/></svg>`)).flatten({ background }).removeAlpha().png().toBuffer()
         : await sharp({ create: { width: 48, height: 48, channels: 3, background } })
           .png(options.duplicatePixels ? { compressionLevel: sequence } : {}).toBuffer()
@@ -1162,6 +1165,52 @@ test('blocked sample retries use the next product round and preserve the prior p
   assert.ok(learningEvents.some((event) => event.payload.evidence.sampleSetId === second.sampleSetId))
   t.after(() => learningStore.close())
   t.after(() => rmSync(directory, { recursive: true, force: true }))
+})
+
+test('blocked samples expose recovery guidance and fail clearly after the round limit', async (t) => {
+  const { initial, grouped, state } = await samplingStateChain()
+  const anchor = new MemoryAgentTaskStateAnchor()
+  const directory = join(fixtureDir, 'blocked-limit-state')
+  const store = new FileAgentTaskStateStore({ directory, storageKey, anchor })
+  await store.save(initial)
+  await store.save(grouped)
+  await saveAnalysisForTest(store, state)
+  const outputDirectory = join(fixtureDir, 'blocked-limit-output')
+  const { provider } = fakeProvider({ blockedProducts: true })
+  const tools = createAgentDirectionSampleTools({
+    stateDirectory: directory, storageKey, anchor, provider, providerOutputRoot: fixtureDir,
+    workflowPath, outputDirectory, now: () => now,
+  })
+  interface BlockedDirectionView { readonly status: string; readonly reason: string }
+  let expectedRevision = state.revision
+  for (let round = 1; round <= 2; round += 1) {
+    const result = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision, productId: 'product-1' })
+    assert.equal(result.phase, 'direction-selection')
+    assert.equal(result.nextAction, 'resample-direction-samples')
+    const selected = result.selectedDirection as BlockedDirectionView
+    assert.equal(selected.status, 'blocked')
+    assert.match(selected.reason, /Failed dimensions:/)
+    assert.match(selected.reason, new RegExp('Sampling round ' + round + '/3'))
+    assert.match(selected.reason, new RegExp((3 - round) + ' resampling round'))
+    expectedRevision = result.revision
+  }
+  const third = await tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision, productId: 'product-1' })
+  assert.equal(third.phase, 'failed')
+  assert.equal(third.nextAction, 'direction-samples-exhausted')
+  const exhausted = third.selectedDirection as BlockedDirectionView
+  assert.equal(exhausted.status, 'blocked')
+  assert.match(exhausted.reason, /no resampling rounds remain/)
+  const committed = await store.load(state.taskId)
+  assert.equal(committed.phase, 'failed')
+  assert.equal(committed.failure?.code, 'direction-blocked')
+  assert.match(committed.failure?.message ?? '', /after 3 sampling rounds/)
+  assert.match(committed.failure?.message ?? '', /Failed dimensions:/)
+  await assert.rejects(
+    tools.sampleAgentDirections.execute({ taskId: state.taskId, expectedRevision: third.revision, productId: 'product-1' }),
+    /3 rounds|terminal|Directions can only/,
+  )
+  t.after(() => rmSync(directory, { recursive: true, force: true }))
+  t.after(() => rmSync(outputDirectory, { recursive: true, force: true }))
 })
 
 test('four products each receive an independent first sampling round', async (t) => {

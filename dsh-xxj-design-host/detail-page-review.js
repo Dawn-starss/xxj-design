@@ -1,3 +1,4 @@
+import { userContextRequest } from './user-context.js'
 import { HostToolError } from './errors.js'
 import { collectResponse, readVerifiedImage, resolveSelection } from './vision-understanding.js'
 
@@ -141,6 +142,7 @@ function buildReviewRequest({ state, page }) {
   const layout = page.layout && typeof page.layout === 'object' ? page.layout : undefined
   return [
     '任务：' + state.taskId,
+    userContextRequest({ ...state, productId: page.productId }),
     '产品：' + page.productId,
     '平台：' + page.platform + '；地区：' + page.region + '；语言：' + page.language,
     '页面尺寸：' + page.width + '×' + page.height,

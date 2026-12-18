@@ -7,7 +7,8 @@ import { isConfirmedFact } from '../core/facts.ts'
 import { sha256 } from '../core/hash.ts'
 import { stableJson } from '../core/ids.ts'
 import { inspectImageBytes } from '../image-runtime/index.ts'
-import type { AssetSpec, GenerationRequest, ImageProvider, ProviderContext } from '../core/types.ts'
+import type { AssetSpec, GenerationRequest, ImageProcessingRoute, ImageProvider, ProviderContext } from '../core/types.ts'
+import { assertAssetProcessingRoute, assertProcessingRouteWorkflow } from '../core/processingRoute.ts'
 import { buildStructuredPrompt } from '../prompt/builder.ts'
 import { validatePromptFacts } from '../prompt/validation.ts'
 import { loadComfyWorkflow, type ComfyWorkflowDefinition } from '../providers/comfyWorkflow.ts'
@@ -45,15 +46,21 @@ export type AgentDirectionSampleReviewer = (
 ) => Promise<{ scores: z.infer<typeof directionScoresSchema>; issues: string[]; scorer: z.infer<typeof directionSampleScorerMetadataSchema> }> | { scores: z.infer<typeof directionScoresSchema>; issues: string[]; scorer: z.infer<typeof directionSampleScorerMetadataSchema> }
 
 export interface AgentDirectionExecutionSettings {
-  readonly workflow: ComfyWorkflowDefinition
+  readonly workflow?: ComfyWorkflowDefinition | undefined
   readonly workflowPath?: string | undefined
   readonly comfyBaseUrl?: string | undefined
+  /** Explicit route/workflow contract when the caller wants route validation instead of legacy inference. */
+  readonly processingRoute?: ImageProcessingRoute | undefined
+  readonly workflowId?: string | undefined
 }
 
 export interface ProduceAgentDirectionSamplesOptions {
   readonly outputDirectory: string
   readonly providerOutputRoot: string
   readonly workflowPath: string | (() => Promise<string> | string)
+  /** Explicit route/workflow contract for the generated direction samples. */
+  readonly processingRoute?: ImageProcessingRoute | undefined
+  readonly workflowId?: string | undefined
   readonly execution?: AgentDirectionExecutionSettings | (() => Promise<AgentDirectionExecutionSettings> | AgentDirectionExecutionSettings) | undefined
   readonly reviewer: AgentDirectionSampleReviewer
   readonly learningContext?: ReturnType<LearningStore['getAgentLearningContext']> | undefined
@@ -209,12 +216,52 @@ export async function produceVerifiedAgentDirectionSampleSet(
     throw new Error('Direction samples require the local ComfyUI provider with single-image batches')
   }
   const execution = typeof options.execution === 'function' ? await options.execution() : options.execution
+  if (options.processingRoute !== undefined && execution?.processingRoute !== undefined && options.processingRoute !== execution.processingRoute) {
+    throw new Error('Direction sample execution route conflicts with the explicit processingRoute contract')
+  }
+  if (options.workflowId !== undefined && execution?.workflowId !== undefined && options.workflowId !== execution.workflowId) {
+    throw new Error('Direction sample execution workflowId conflicts with the explicit workflowId contract')
+  }
+  const explicitProcessingRoute = options.processingRoute ?? execution?.processingRoute
+  const explicitWorkflowId = options.workflowId ?? execution?.workflowId
   const workflowPath = execution?.workflowPath ?? (typeof options.workflowPath === 'function' ? await options.workflowPath() : options.workflowPath)
   const workflow = execution?.workflow ?? await loadComfyWorkflow(workflowPath)
-  const usesSceneWorkflow = workflow.meta.id === 'product-scene-variants-v1' || workflow.meta.id === 'product-scene-variants-v2'
-  const processingRoute: NonNullable<AssetSpec['processingRoute']> = usesSceneWorkflow
-    ? 'mask-composite'
-    : workflow.meta.family === 'qwen-image-2.1' ? 'direct-reference-image' : 'source-preserving-img2img'
+  let processingRoute: NonNullable<AssetSpec['processingRoute']>
+  let usesSceneWorkflow = false
+  if (explicitProcessingRoute !== undefined || explicitWorkflowId !== undefined) {
+    if (explicitProcessingRoute === undefined || explicitWorkflowId === undefined) {
+      throw new Error('Direction sample explicit route contract requires both processingRoute and workflowId')
+    }
+    if (workflow.meta.id !== explicitWorkflowId) {
+      throw new Error('Direction sample workflow contract does not match the loaded workflow: ' + explicitWorkflowId + ' vs ' + workflow.meta.id)
+    }
+    const contractAsset = {
+      role: 'direction-sample',
+      workflowId: explicitWorkflowId,
+      processingRoute: explicitProcessingRoute,
+    } as const
+    assertAssetProcessingRoute(contractAsset, explicitWorkflowId)
+    assertProcessingRouteWorkflow(contractAsset, {
+      id: workflow.meta.id,
+      family: workflow.meta.family,
+      nodeClasses: Object.values(workflow.prompt).map((node) => node.class_type),
+    })
+    if (explicitProcessingRoute === 'direct-reference-image') {
+      if (workflow.meta.family !== 'qwen-image-2.1') throw new Error('direction-sample direct-reference-image requires the validated Qwen image workflow')
+      usesSceneWorkflow = false
+    } else if (explicitProcessingRoute === 'mask-composite') {
+      usesSceneWorkflow = true
+    }
+    processingRoute = explicitProcessingRoute
+  } else {
+    usesSceneWorkflow = workflow.meta.id === 'product-scene-variants-v1' || workflow.meta.id === 'product-scene-variants-v2'
+    processingRoute = usesSceneWorkflow
+      ? 'mask-composite'
+      : workflow.meta.family === 'qwen-image-2.1' ? 'direct-reference-image' : 'source-preserving-img2img'
+  }
+  if (usesSceneWorkflow && workflow.meta.family === 'qwen-image-2.1') {
+    throw new Error('Qwen direct workflow cannot be combined with a scene/mask direction sample')
+  }
   const workflowHash = sha256(stableJson(workflow))
   const healthcheckTimeoutMs = options.healthcheckTimeoutMs ?? 10_000
   if (!Number.isSafeInteger(healthcheckTimeoutMs) || healthcheckTimeoutMs <= 0) {
@@ -300,6 +347,7 @@ export async function produceVerifiedAgentDirectionSampleSet(
         ...(usesSceneWorkflow ? { sceneVariant: sceneVariantForCandidate(candidate) } : {}),
         priority: index + 1,
       }
+      assertAssetProcessingRoute(assetSpec, workflow.meta.id)
       const budget = { allowCloud: false, maxCloudCalls: 0, maxTotalCalls: 1 }
       const prompt = buildStructuredPrompt(assetSpec, analysis, profile, {
         directionId: candidate.directionId,

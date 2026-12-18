@@ -225,6 +225,81 @@ test('an AI module outline controls slot order, modules and layouts in the matri
   assert.deepEqual(items.map((item) => item.salesTask), ['白底合规主图', '日常佩戴场景', '参数核对', '细节放大', '平台必需素材角色：main-square'])
 })
 
+test('role-plan fallback sends primary visuals to main slots and other views to details in either upload order', () => {
+  const back = { id: 'source-back', path: 'back.png', hash: 'b'.repeat(64), width: 800, height: 800 }
+  const front = { id: 'source-front', path: 'front.png', hash: 'c'.repeat(64), width: 800, height: 800 }
+  for (const uploads of [[back, front], [front, back]]) {
+    const delivery = buildAgentDeliveryContract(deliveryInput({
+      groups: [{ productId: 'product-1', sourceImageIds: uploads.map((item) => item.id), primaryImageId: front.id }],
+      sourceImages: uploads.map((item) => ({ ...item })),
+      productAnalyses: [{ ...facts, sourceImages: uploads.map((item) => ({ ...item })) }],
+    }))
+    const items = delivery.products[0]!.imagePlan.items
+    const mainItems = items.filter((item) => item.kind === 'main')
+    const detailItems = items.filter((item) => item.kind === 'detail')
+    assert.ok(mainItems.length > 0)
+    assert.ok(detailItems.length > 0)
+    assert.ok(mainItems.every((item) => item.sourceImageId === front.id), 'main visuals must use the understood primary')
+    assert.ok(detailItems.every((item) => item.sourceImageId === back.id), 'detail slots must use the other verified view')
+  }
+  assert.throws(() => buildAgentDeliveryContract(deliveryInput({
+    groups: [{ productId: 'product-1', sourceImageIds: ['source-1'], primaryImageId: 'source-foreign' }],
+  })), /primary image does not belong to product group/)
+})
+
+test('asset matrix delivery assigns primary to main slots and other views to detail slots', () => {
+  const platform = resolvePlatformProfile({ platform: 'taobao' })
+  const back = { id: 'source-back', path: 'back.png', hash: 'b'.repeat(64), width: 800, height: 800 }
+  const front = { id: 'source-front', path: 'front.png', hash: 'c'.repeat(64), width: 800, height: 800 }
+  for (const uploads of [[back, front], [front, back]]) {
+    const delivery = buildAgentDeliveryContract(deliveryInput({
+      groups: [{ productId: 'product-1', sourceImageIds: uploads.map((item) => item.id), primaryImageId: front.id }],
+      sourceImages: uploads.map((item) => ({ ...item })),
+      productAnalyses: [{ ...facts, sourceImages: uploads.map((item) => ({ ...item })) }],
+      assetMatrix: { whiteBackground: 1, sellingPoint: 1, scene: 1, other: 1, generateListingCopy: true },
+      platform,
+    }))
+    const items = delivery.products[0]!.imagePlan.items
+    assert.ok(items.some((item) => item.kind === 'detail'))
+    for (const item of items) {
+      if (item.kind === 'main') assert.equal(item.sourceImageId, front.id, item.role + ' must use the primary view')
+      else assert.equal(item.sourceImageId, back.id, item.role + ' must use the supplementary view')
+    }
+  }
+})
+
+test('explicit AI module slot sources win over primary/supplementary defaults', () => {
+  const platform = resolvePlatformProfile({ platform: 'taobao' })
+  const back = { id: 'source-back', path: 'back.png', hash: 'b'.repeat(64), width: 800, height: 800 }
+  const front = { id: 'source-front', path: 'front.png', hash: 'c'.repeat(64), width: 800, height: 800 }
+  const outline = [
+    { category: 'white-background' as const, moduleId: 'hero' as const, layoutId: 'hero-centered', assetRole: 'main-square', rationale: '白底合规主图', sourceImageId: back.id },
+    { category: 'selling-point' as const, moduleId: 'selling-points' as const, layoutId: 'point-left-copy', assetRole: 'selling-point', rationale: '首屏卖点' },
+    { category: 'scene' as const, moduleId: 'usage-scene' as const, layoutId: 'scene-full-bleed', assetRole: 'detail-story', rationale: '使用场景' },
+    { category: 'other' as const, moduleId: 'product-detail' as const, layoutId: 'detail-callout', assetRole: 'detail-facts', rationale: '细节放大', sourceImageId: front.id },
+  ]
+  const delivery = buildAgentDeliveryContract(deliveryInput({
+    groups: [{ productId: 'product-1', sourceImageIds: [back.id, front.id], primaryImageId: front.id }],
+    sourceImages: [back, front],
+    productAnalyses: [{
+      ...facts,
+      sourceImages: [back, front],
+      facts: [...facts.facts, {
+        key: 'size', value: '约 8 cm', source: 'user', confidence: 'high', evidenceRefs: ['answer:q2'], requiresUserConfirmation: false,
+      }],
+    }],
+    assetMatrix: { whiteBackground: 1, sellingPoint: 1, scene: 1, other: 1, generateListingCopy: true },
+    platform,
+    modulePlans: { 'product-1': outline },
+  }))
+  const items = delivery.products[0]!.imagePlan.items
+  assert.equal(items.find((item) => item.role === 'white-background')?.sourceImageId, back.id, 'explicit AI source must win')
+  assert.equal(items.find((item) => item.role === 'selling-point')?.sourceImageId, front.id, 'omitted main slot uses primary')
+  assert.equal(items.find((item) => item.role === 'detail-story')?.sourceImageId, back.id, 'omitted detail slot uses supplementary view')
+  assert.equal(items.find((item) => item.role === 'detail-facts')?.sourceImageId, front.id, 'explicit AI detail source must win')
+  assert.equal(items.find((item) => item.role === 'main-square')?.sourceImageId, front.id, 'required main role uses primary')
+})
+
 test('the selected direction reaches the prompt and changes the prompt input hash', async () => {
   const assetSpec: AssetSpec = {
     id: 'asset_1', kind: 'main', role: 'main-square', salesTask: '识别商品', width: 1440, height: 1440,

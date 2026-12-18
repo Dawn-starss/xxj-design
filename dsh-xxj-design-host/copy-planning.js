@@ -1,3 +1,4 @@
+import { userContextRequest } from './user-context.js'
 import { HostToolError } from './errors.js'
 import { resolveSelection } from './vision-understanding.js'
 
@@ -107,6 +108,7 @@ export function buildCopyPlanRequest(input) {
   const constraints = (input.profile?.platformConstraints ?? []).slice(0, 10)
   return [
     '请为下面这个商品写商品页文案：4 个标题和 1 到 8 条卖点。',
+    userContextRequest(input),
     '',
     '平台：' + (requirements.platform ?? '未指定'),
     '品牌调性：' + (requirements.brandTone ?? '未指定'),

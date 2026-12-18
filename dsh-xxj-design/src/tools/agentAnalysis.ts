@@ -35,6 +35,7 @@ export interface AgentAnalysisToolHostOptions {
   readonly understand?: (input: {
     requirements: NonNullable<AgentProductAnalysisContext['requirements']>
     images: readonly { id: string; path: string; hash: string; mimeType: string }[]
+    userInput?: AgentProductAnalysisContext['userInput']
     answers: Readonly<Record<string, string>>
     previous?: AgentProductAnalysisContext['previousUnderstanding']
   }, options: { signal?: AbortSignal; agent?: unknown }) => Promise<unknown>
@@ -100,7 +101,7 @@ export function createAgentAnalysisTools(options: AgentAnalysisToolHostOptions) 
     sideEffects: 'local-write',
     execute: async (input, context) => {
       const parsed = analyzeAgentProductsInputSchema.parse(input)
-      const state = await store.load(parsed.taskId)
+      let state = await store.load(parsed.taskId)
       if (state.revision !== parsed.expectedRevision) {
         throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
       }
@@ -110,26 +111,9 @@ export function createAgentAnalysisTools(options: AgentAnalysisToolHostOptions) 
       if ((options.understand || parsed.candidate !== undefined) && !state.requirements) {
         throw new Error('Record user requirements with update_agent_requirements before AI product analysis')
       }
-      if (parsed.candidate === undefined && state.understanding && state.understanding.answersRevision !== Object.keys(state.answers).length
-        && state.reanalysisRequestedForRevision !== state.revision) {
-        const requested = transitionAgentTask(state, {
-          type: 'reanalysis-requested',
-          expectedUnderstandingHash: productUnderstandingHash(state.understanding),
-        }, options.now?.(), { storageKey: options.storageKey })
-        await store.save(requested)
-        return deepFreeze({
-          taskId: requested.taskId,
-          revision: requested.revision,
-          phase: requested.phase,
-          nextAction: getNextAgentTaskAction(requested),
-          analyzedProductIds: requested.analyzedProductIds,
-          productAnalyses: requested.productAnalyses,
-          ...(requested.categoryProfile ? { categoryProfile: requested.categoryProfile } : {}),
-          learningContext: options.learningStore?.getAgentLearningContext(options.categoryProfile.categoryId, requested.groups.map((group) => group.productId)) ?? learningStore.getAgentLearningContext(options.categoryProfile.categoryId, requested.groups.map((group) => group.productId)),
-          ...(requested.requirements ? { requirements: requested.requirements } : {}),
-          ...(requested.understanding ? { understanding: requested.understanding, understandingRevision: requested.understandingRevision } : {}),
-          blockingQuestions: [],
-        })
+      if (state.understanding && state.phase === 'analysis') {
+        state = transitionAgentTask(state, { type: 'task-inputs-updated', invalidate: 'analysis', reason: 'Product understanding updated' }, options.now?.(), { storageKey: options.storageKey })
+        await store.save(state)
       }
       const learningContext = learningStore.getAgentLearningContext(
         options.categoryProfile.categoryId,
@@ -157,6 +141,7 @@ export function createAgentAnalysisTools(options: AgentAnalysisToolHostOptions) 
                 hash: image.hash,
                 mimeType: 'image/png',
               })),
+              ...(analysisContext.userInput ? { userInput: analysisContext.userInput } : {}),
               answers: analysisContext.answers ?? {},
               ...(analysisContext.previousUnderstanding ? { previous: analysisContext.previousUnderstanding } : {}),
             }, {

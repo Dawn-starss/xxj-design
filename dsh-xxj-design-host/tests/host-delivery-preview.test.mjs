@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { getCategoryProfile, sha256 } from 'dsh-xxj-design'
-import { createAgentHostTools } from '../host.js'
+import { createAgentHostBackend } from '../host.js'
 import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 import { createSkillContext } from './test-skill-context.mjs'
 
@@ -37,7 +37,7 @@ function copyPlan(label) {
   }
 }
 
-test('delivery planning keeps the candidates a preview showed across the user question in between', async (t) => {
+test('delivery planning keeps preview candidates when signing directly with ordinary decisions', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-xxj-host-delivery-preview-'))
   const value = {
     stateDirectory: join(root, 'state'),
@@ -102,7 +102,7 @@ test('delivery planning keeps the candidates a preview showed across the user qu
     },
     get: () => undefined,
   }
-  definitions = createAgentHostTools(ctx, value)
+  definitions = createAgentHostBackend(ctx, value)
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
   const plan = byName.get('plan_agent_delivery')
   assert.deepEqual(plan.parameters.required, ['taskId', 'expectedRevision', 'products'])
@@ -139,7 +139,7 @@ test('delivery planning keeps the candidates a preview showed across the user qu
       return Response.json({ prompt_id: 'host-delivery-preview-' + promptIndex })
     }
     if (url.pathname.startsWith('/history/host-delivery-preview-')) {
-      return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'direction.png', subfolder: '', type: 'output' }] } } } })
+      return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '10': { images: [{ filename: 'direction.png', subfolder: '', type: 'output' }] } } } })
     }
     if (url.pathname === '/view') {
       return new Response(new Uint8Array(directionOutputs[Math.min(directionViewIndex++, directionOutputs.length - 1)]), { headers: { 'content-type': 'image/png' } })
@@ -170,19 +170,9 @@ test('delivery planning keeps the candidates a preview showed across the user qu
     /Delivery plan cannot be signed while checks still need a person: .*title\.selected.*attribute\.material.*logistics\.dispatchTime/s,
   )
 
-  // 3. Asking the user moves the revision; the title the preview showed must still be selectable.
-  const asked = await byName.get('ask_agent_user_once').execute({
-    taskId: intake.taskId, expectedRevision: sampled.revision,
-    questions: [{ id: 'title', code: 'title', kind: 'brand-direction', question: '选哪个标题？', required: true, choices: product.titleCandidates.map((candidate) => candidate.text) }],
-  }, exec)
-  assert.equal(asked.phase, 'awaiting-user')
-  assert.deepEqual(asked.answersToSubmit, { title: product.titleCandidates[0].text }, 'the tool hands back the exact map the user chose')
-  const answered = await byName.get('submit_agent_user_answers').execute({
-    taskId: intake.taskId, expectedRevision: asked.revision, answers: asked.answersToSubmit,
-  }, exec)
-  assert.equal(answered.phase, 'direction-selection')
+  // 3. The preview candidate remains selectable when the model submits ordinary decisions directly.
   const signed = await plan.execute({
-    taskId: intake.taskId, expectedRevision: answered.revision,
+    taskId: intake.taskId, expectedRevision: sampled.revision,
     products: [{
       productId: 'product-1',
       selectedTitleCandidateId: shownTitle.id,
@@ -247,7 +237,7 @@ test('signing retries copy planning when user facts change after a fallback prev
     } }) },
     tools: { register: () => () => {} }, get: () => undefined,
   }
-  definitions = createAgentHostTools(ctx, value)
+  definitions = createAgentHostBackend(ctx, value)
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
   const exec = { agent: ctx.agent }
   const intake = await byName.get('intake_agent_images').execute({ images: [{ id: 'source', path: sourcePath }] }, exec)
@@ -270,7 +260,7 @@ test('signing retries copy planning when user facts change after a fallback prev
     }
     if (url.pathname.startsWith('/history/copy-retry-prompt-')) {
       const promptId = url.pathname.slice('/history/'.length)
-      return Response.json({ [promptId]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: promptId + '.png', subfolder: '', type: 'output' }] } } } })
+      return Response.json({ [promptId]: { status: { status_str: 'success' }, outputs: { '10': { images: [{ filename: promptId + '.png', subfolder: '', type: 'output' }] } } } })
     }
     if (url.pathname === '/view') return new Response(new Uint8Array(directionOutputs[Math.min(directionViewIndex++, directionOutputs.length - 1)]), { headers: { 'content-type': 'image/png' } })
     throw new Error('Unexpected route: ' + url.pathname)

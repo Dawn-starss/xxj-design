@@ -29,6 +29,7 @@ export interface AgentIntakeToolHostOptions {
     taskId: string
     sourceImages: AgentTaskState['sourceImages']
     requirements: UserRequirements
+    userInput?: AgentTaskState['userInput']
   }, options: { signal?: AbortSignal; agent?: unknown }) => Promise<unknown>
 }
 
@@ -162,6 +163,7 @@ export function createAgentIntakeTools(options: AgentIntakeToolHostOptions): Age
           taskId: current.taskId,
           sourceImages: current.sourceImages,
           requirements: current.requirements,
+          ...(current.userInput ? { userInput: current.userInput } : {}),
         }, {
           ...(context?.signal ? { signal: context.signal } : {}),
           ...(context?.agent !== undefined ? { agent: context.agent } : {}),

@@ -1,3 +1,4 @@
+import { userContextRequest } from './user-context.js'
 import { HostToolError } from './errors.js'
 import { collectResponse, readVerifiedImage, resolveSelection } from './vision-understanding.js'
 import { appearanceDirectionConstraints } from 'dsh-xxj-design'
@@ -92,6 +93,7 @@ export function buildPolishReviewRequest(input) {
   const direction = input.direction ?? {}
   return [
     '请审这张商品页生成图，最多给出 3 个最伤的问题。',
+    userContextRequest(input),
     '',
     '资产：' + input.asset.assetId,
     '角色：' + input.assetSpec.role,

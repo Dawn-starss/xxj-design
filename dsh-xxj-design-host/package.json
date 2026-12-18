@@ -17,6 +17,8 @@
   "files": [
     "index.js",
     "host.js",
+    "agent-business-tools.js",
+    "user-context.js",
     "cloud-budget.js",
     "prompt-adapter.js",
     "polish-review.js",

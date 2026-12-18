@@ -9,6 +9,7 @@ import {
   FileAgentTaskStateAnchor,
   FileAgentTaskStateStore,
   createAgentTaskState,
+  defaultUserRequirements,
   getCategoryProfile,
   loadComfyWorkflow,
   sha256,
@@ -16,7 +17,7 @@ import {
   tools as agentTools,
   transitionAgentTask,
 } from 'dsh-xxj-design'
-import { createAgentHostTools } from '../host.js'
+import { createAgentHostBackend } from '../host.js'
 import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 
 const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))('sharp')
@@ -102,9 +103,12 @@ test('host production isolates assets per task and preserves completed tasks aft
       const source = { id: sourceId, path: sourcePath, hash: sha256(sourceBytes), width: 32, height: 32 }
       const initial = await createAgentTaskState({ sourceImages: [source], now, storageKey: value.storageKey })
       const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [{ id: 'group-' + sourceId, productId, sourceImageIds: [sourceId], primaryImageId: sourceId, status: 'grouped' }] }, now, { storageKey: value.storageKey })
-      const analyzed = transitionAgentTask(grouped, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [{ productId, sourceImages: [source], facts: [{ key: 'product_type', value: '发夹', source: 'image', confidence: 'high', evidenceRefs: ['source:' + sourceId], requiresUserConfirmation: false }], observedVisuals: [], uncertainties: [], forbiddenClaims: [], skuMetadata: [] }] }, now, { storageKey: value.storageKey })
+      const defaults = defaultUserRequirements()
+      const authorized = transitionAgentTask(grouped, { type: 'requirements-updated', requirements: { ...defaults, authorization: { ...defaults.authorization, privacyAcknowledged: true } } }, now, { storageKey: value.storageKey })
+      const analyzed = transitionAgentTask(authorized, { type: 'analysis-completed', categoryProfile: getCategoryProfile('accessory'), productAnalyses: [{ productId, sourceImages: [source], facts: [{ key: 'product_type', value: '发夹', source: 'image', confidence: 'high', evidenceRefs: ['source:' + sourceId], requiresUserConfirmation: false }], observedVisuals: [], uncertainties: [], forbiddenClaims: [], skuMetadata: [] }] }, now, { storageKey: value.storageKey })
       await store.save(initial)
       await store.save(grouped)
+      await store.save(authorized)
       await store.save(analyzed)
       const skuTools = agentTools.createAgentSkuTools({ stateDirectory: value.stateDirectory, storageKey: value.storageKey, anchor, now: () => now })
       const proposed = await skuTools.proposeAgentSkus.execute({ taskId: analyzed.taskId, expectedRevision: analyzed.revision, productId })
@@ -130,7 +134,21 @@ test('host production isolates assets per task and preserves completed tasks aft
     const first = await prepare('product-1', 'source-1')
     const second = await prepare('product-2', 'source-2')
     const third = await prepare('product-3', 'source-3')
-    definitions = createAgentHostTools({ userQuestions: { ask: async () => ({ answers: [] }) } }, { ...value, workflowPath })
+    const productionContext = {
+      userQuestions: { ask: async () => ({ answers: [] }) },
+      attachments: { saveImage: async () => ({ attachmentId: 'production-source' }) },
+      llm: {
+        resolveModelInfo: async () => ({ inputModalities: ['text', 'image'] }),
+        prepareCall: async () => ({
+          inputModalities: ['text', 'image'],
+          async *stream() {
+            yield { type: 'text-delta', text: JSON.stringify({ positivePrompt: '中文自然语言描述柔和光线与稳定构图。', negativePrompt: '不得改变商品外形、比例、颜色、结构、配件和细节，不得添加文字、Logo、水印或额外商品。', sceneBrief: '简洁商品页场景', lightingBrief: '柔和自然光', compositionBrief: '商品主体完整居中', colorBrief: '保持原图颜色', controlHints: [], reasoningSummary: '保持商品真实性' }) }
+            yield { type: 'finish', reason: { kind: 'stop' } }
+          },
+        }),
+      },
+    }
+    definitions = createAgentHostBackend(productionContext, { ...value, workflowPath })
     const byName = new Map(definitions.map((definition) => [definition.name, definition]))
     const startedFirst = await byName.get('start_agent_production').execute({ taskId: first.taskId, expectedRevision: first.sampled.revision }, {})
     const startedSecond = await byName.get('start_agent_production').execute({ taskId: second.taskId, expectedRevision: second.sampled.revision }, {})
@@ -143,7 +161,7 @@ test('host production isolates assets per task and preserves completed tasks aft
       if (url.pathname === '/upload/image') return Response.json({ name: 'uploaded.png', subfolder: 'products', type: 'input' })
       if (url.pathname === '/object_info') return Response.json(permissiveObjectInfo())
       if (url.pathname === '/prompt') return Response.json({ prompt_id: 'production-prompt-' + (++promptIndex) })
-      if (url.pathname.startsWith('/history/production-prompt-')) return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '7': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
+      if (url.pathname.startsWith('/history/production-prompt-')) return Response.json({ [url.pathname.slice('/history/'.length)]: { status: { status_str: 'success' }, outputs: { '10': { images: [{ filename: 'scene.png', subfolder: '', type: 'output' }] } } } })
       if (url.pathname === '/view') {
         if (failThird) {
           failThird = false
@@ -154,8 +172,9 @@ test('host production isolates assets per task and preserves completed tasks aft
       }
       throw new Error('Unexpected route: ' + url.pathname)
     }
-    const completedFirst = await byName.get('complete_agent_production').execute({ taskId: first.taskId, expectedRevision: startedFirst.revision }, {})
-    const completedSecond = await byName.get('complete_agent_production').execute({ taskId: second.taskId, expectedRevision: startedSecond.revision }, {})
+    const productionAgent = { sessionId: 'isolation-test', model: { current: async () => ({ provider: 'test', model: 'vision' }) } }
+    const completedFirst = await byName.get('complete_agent_production').execute({ taskId: first.taskId, expectedRevision: startedFirst.revision }, { agent: productionAgent })
+    const completedSecond = await byName.get('complete_agent_production').execute({ taskId: second.taskId, expectedRevision: startedSecond.revision }, { agent: productionAgent })
     assert.equal(completedFirst.phase, 'review')
     assert.equal(completedSecond.phase, 'review')
     const firstDirectory = join(value.outputDirectory, 'production', first.taskId, 'assets')
@@ -168,7 +187,7 @@ test('host production isolates assets per task and preserves completed tasks aft
     const secondHash = sha256(readFileSync(secondFile))
     assert.notEqual(firstFile, secondFile)
     failThird = true
-    await assert.rejects(byName.get('complete_agent_production').execute({ taskId: third.taskId, expectedRevision: startedThird.revision }, {}), /changed while production assets were generated/)
+    await assert.rejects(byName.get('complete_agent_production').execute({ taskId: third.taskId, expectedRevision: startedThird.revision }, { agent: productionAgent }), /changed while production assets were generated/)
     assert.equal(sha256(readFileSync(firstFile)), firstHash, 'later failure must not alter the first task asset')
     assert.equal(sha256(readFileSync(secondFile)), secondHash, 'later failure must not alter the second task asset')
     assert.equal(existsSync(join(value.outputDirectory, 'production', third.taskId, 'assets')), false, 'failed third task must not leave published assets')

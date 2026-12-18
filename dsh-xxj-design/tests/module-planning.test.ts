@@ -204,3 +204,35 @@ test('the asset matrix rejects a tampered or foreign outline sourceImageId', () 
   const valid = planAssetMatrix({ config, sources: matrixSources, platform, moduleOutline: outline })
   assert.equal(valid.slots[0]!.sourceImageId, 'source-1')
 })
+
+test('asset matrix uses the primary image for main categories and supplementary views for details in either order', () => {
+  const back = { id: 'source-back', width: 800, height: 800 }
+  const front = { id: 'source-front', width: 1200, height: 1600 }
+  for (const ordered of [[back, front], [front, back]]) {
+    const matrix = planAssetMatrix({ config, sources: ordered, platform, primaryImageId: front.id })
+    const mainSlots = matrix.slots.filter((slot) => slot.category === 'white-background' || slot.category === 'selling-point')
+    const detailSlots = matrix.slots.filter((slot) => slot.category === 'scene' || slot.category === 'other')
+    assert.ok(mainSlots.length > 0 && detailSlots.length > 0)
+    assert.ok(mainSlots.every((slot) => slot.sourceImageId === front.id), 'main categories must use the primary')
+    assert.ok(detailSlots.every((slot) => slot.sourceImageId === back.id), 'detail categories must use the other view')
+  }
+  const single = planAssetMatrix({ config, sources: [front], platform, primaryImageId: front.id })
+  assert.ok(single.slots.every((slot) => slot.sourceImageId === front.id))
+  assert.throws(() => planAssetMatrix({ config, sources: matrixSources, platform, primaryImageId: 'source-foreign' }), /unknown or foreign source image/i)
+  assert.throws(() => planAssetMatrix({ config, sources: matrixSources, platform, primaryImageId: ' source-1 ' }), /verified source image id/i)
+})
+
+test('module outline explicit sources win while omitted slots follow primary and supplementary defaults', () => {
+  const plan = validPlan()
+  plan.slots[0]!.sourceImageId = 'source-3'
+  plan.slots[3]!.sourceImageId = 'source-2'
+  const outline = planModuleOutline({ config, facts: factsWithSources, profile, plan }).outline!
+  const matrix = planAssetMatrix({
+    config,
+    sources: matrixSources,
+    platform,
+    moduleOutline: outline,
+    primaryImageId: 'source-2',
+  })
+  assert.deepEqual(matrix.slots.map((slot) => slot.sourceImageId), ['source-3', 'source-2', 'source-1', 'source-2', 'source-3'])
+})

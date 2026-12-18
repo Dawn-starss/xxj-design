@@ -5,8 +5,9 @@ import { invokeDisposer, invokeRegistration, resolveDisposer } from './lifecycle
 import { createDshProductGroupingAdapter, createDshProductUnderstandingAdapter, readVerifiedImage } from './vision-understanding.js'
 import { createSessionDetailPageReviewAdapter } from './detail-page-review.js'
 import { createNativeSessionSourceImageTools } from './native-session-tools.js'
+import { createAgentBusinessTools } from './agent-business-tools.js'
 import { createSessionPromptAdapter } from './prompt-adapter.js'
-import { createSessionDirectionPlanningAdapter } from './direction-planning.js'
+import { buildDirectionRetryFeedback, createSessionDirectionPlanningAdapter } from './direction-planning.js'
 import { createSessionCopyPlanningAdapter } from './copy-planning.js'
 import { createSessionModulePlanningAdapter } from './module-planning.js'
 import { createSessionPolishReviewAdapter } from './polish-review.js'
@@ -1767,57 +1768,6 @@ function wrapTool(name, description, parameters, timeoutMs, tool, options = {}) 
   }
 }
 
-function canonicalOfferedChoice(returnedLabel, choices) {
-  if (choices.includes(returnedLabel)) return returnedLabel
-  const suffix = /\s*(?:\((?:recommended|推荐)\)|（(?:recommended|推荐)）)\s*$/i
-  const matches = choices.filter((choice) => choice.replace(suffix, '') === returnedLabel)
-  return matches.length === 1 ? matches[0] : undefined
-}
-
-/** Renders the answers a real user gave into the id -> text map the state machine stores. */
-function expectedAnswersFromAsk(userAnswers) {
-  const answers = {}
-  for (const answer of userAnswers) {
-    if (typeof answer.id !== 'string' || !answer.id) continue
-    const value = answer.custom !== undefined && answer.custom.trim() ? answer.custom : answer.selected.join('、')
-    if (value.trim()) Object.defineProperty(answers, answer.id, { value, enumerable: true, configurable: true, writable: true })
-  }
-  return answers
-}
-
-/**
- * Rejects a submission that does not reproduce the answers returned by
- * ask_agent_user_once. Without this a model can invent user answers (for example
- * "未知，不作材质声明") and skip asking anyone.
- */
-function checkSubmittedAnswersMatchAsk(pendingUserAnswers, args) {
-  const pending = pendingUserAnswers.get(args.taskId)
-  if (!pending) {
-    throw new Error('submit_agent_user_answers requires a prior ask_agent_user_once for this task; answers must come from the user')
-  }
-  if (pending.taskId !== undefined && pending.taskId !== args.taskId) {
-    throw new Error('submit_agent_user_answers must answer the questions asked for this task')
-  }
-  if (args.expectedRevision !== pending.expectedRevision) {
-    throw new Error('submit_agent_user_answers must answer the questions asked at revision ' + pending.askedRevision)
-  }
-  const expected = pending.answers
-  const submitted = args.answers ?? {}
-  const expectedKeys = Object.keys(expected).sort()
-  const submittedKeys = Object.keys(submitted).sort()
-  if (expectedKeys.length !== submittedKeys.length || expectedKeys.some((key, index) => key !== submittedKeys[index])) {
-    throw new Error('answers must cover exactly the questions that were asked: ' + expectedKeys.join(', '))
-  }
-  for (const key of expectedKeys) {
-    const submittedValue = Object.hasOwn(submitted, key) && typeof submitted[key] === 'string' ? submitted[key].trim() : undefined
-    const expectedValue = Object.hasOwn(expected, key) && typeof expected[key] === 'string' ? expected[key] : undefined
-    if (expectedValue === undefined || submittedValue !== expectedValue.trim()) {
-      throw new Error('answer for ' + key + ' must be exactly the value the user provided: ' + expectedValue)
-    }
-  }
-  return { args, pending }
-}
-
 function assertNotCancelled(signal, error) {
   signal?.throwIfAborted()
   if (error?.name === 'AbortError' || error?.name === 'TimeoutError' || error?.code === 'ABORTED') throw error
@@ -1829,6 +1779,7 @@ function plannedSpecs(facts, profile, direction) {
     detailCount: 0,
     includeWhiteBackground: false,
     preferredStyleDirectionId: direction,
+    processingRoute: 'direct-reference-image',
   })
 }
 
@@ -1884,7 +1835,7 @@ async function verifyQwenVisionSource({ persisted, context, facts, spec, source 
   }
 }
 
-export function createAgentHostTools(ctx, config = {}) {
+export function createAgentHostBackend(ctx, config = {}) {
   const resolved = resolveConfig(config)
   const imageRuntimeLease = retainImageRuntime({ dataRoot: config.imageRuntimeDirectory })
   const learningStore = openEphemeralLearningStore({ databasePath: resolved.learningDatabasePath })
@@ -2197,6 +2148,9 @@ export function createAgentHostTools(ctx, config = {}) {
           const promptAdapter = createSessionPromptAdapter({
             ctx,
             agent: sessionAgent,
+            userRequirements: persisted.requirements,
+            userInput: persisted.userInput,
+            answers: persisted.answers,
             ...(qwenDirect ? {
               taskId: context.taskId,
               visionImage: { taskId: context.taskId, id: source.id, path: source.path, hash: source.hash },
@@ -2411,6 +2365,9 @@ export function createAgentHostTools(ctx, config = {}) {
           return reviewAdapter.build({
             asset,
             assetSpec: spec,
+            requirements: persisted.requirements,
+            userInput: persisted.userInput,
+            answers: persisted.answers,
             facts,
             ...(direction ? { direction } : {}),
           }, { signal: executionContext.getStore()?.signal })
@@ -2671,8 +2628,13 @@ export function createAgentHostTools(ctx, config = {}) {
     storageKey: resolved.storageKey,
     anchor,
     provider: sampleProvider,
-    workflowPath: resolved.workflowPath,
-    execution: resolved.getGuiService ? async () => resolved.getGuiService().getExecutionSettings() : undefined,
+    workflowPath: resolved.qwenWorkflowPath,
+    processingRoute: 'direct-reference-image',
+    workflowId: 'qwen-image-2.1-direct-v1',
+    execution: resolved.getGuiService ? async () => {
+      const settings = await resolved.getGuiService().getExecutionSettings()
+      return typeof settings?.comfyBaseUrl === 'string' ? { comfyBaseUrl: settings.comfyBaseUrl } : undefined
+    } : undefined,
     outputDirectory: join(resolved.outputDirectory, 'samples'),
     providerOutputRoot: join(resolved.outputDirectory, 'samples'),
     requireDelivery: resolved.requireDelivery,
@@ -2694,14 +2656,6 @@ export function createAgentHostTools(ctx, config = {}) {
     storageKey: resolved.storageKey,
     anchor,
   })
-  const questions = agentTools.createAgentQuestionTools({
-    stateDirectory: resolved.stateDirectory,
-    storageKey: resolved.storageKey,
-    anchor,
-  })
-  // Answers returned by ask_agent_user_once, keyed by task, so submission cannot
-  // commit text the user never provided.
-  const pendingUserAnswers = new Map()
   // Copy and module plans shown by a plan_agent_delivery preview, keyed by task and
   // revision. The session model generates them non-deterministically, and the ids a
   // preview lists must still exist when the model signs the plan with its selections.
@@ -2843,7 +2797,6 @@ export function createAgentHostTools(ctx, config = {}) {
       await assertOwnership()
     }
 
-    pendingUserAnswers.delete(taskId)
     deliveryPlanningPins.delete(taskId)
 
     const pending = pendingPublicationForTask(taskId)
@@ -3893,7 +3846,7 @@ export function createAgentHostTools(ctx, config = {}) {
   const hostWrapTool = (name, description, parameters, timeoutMs, tool, options = {}) =>
     wrapTool(name, description, parameters, timeoutMs, tool, { ...options, taskOperations })
 
-  const definitions = [
+  const operations = [
     ...(nativeSessionTools ? [hostWrapTool('get_agent_source_images', '读取当前任务的已验证源图，并把原生DSH图片附件展示给会话模型。', {
       type: 'object', additionalProperties: false,
       properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema },
@@ -4208,10 +4161,14 @@ export function createAgentHostTools(ctx, config = {}) {
         const adapter = createSessionDirectionPlanningAdapter({ ctx, agent: exec.agent, signal: exec.signal })
         if (!facts || !profile || !adapter) return { args }
         try {
+          const directionRetry = buildDirectionRetryFeedback(state, args.productId)
           const plan = await adapter.build({
             facts,
             profile,
             requirements: state.requirements,
+            userInput: state.userInput,
+            answers: state.answers,
+            ...(directionRetry ? { directionRetry } : {}),
           }, { signal: exec.signal })
           return { args: { ...args, directionPlan: plan } }
         } catch {
@@ -4220,13 +4177,13 @@ export function createAgentHostTools(ctx, config = {}) {
         }
       },
     }),
-    hostWrapTool('plan_agent_delivery', '生成并签署完整商品页交付计划：动态主图/详情图、标题、卖点、规格、SKU源图映射和发布检查。签署后不可修改，所以分两步：先传 preview:true 预览（不签署），拿到标题/卖点候选、需用户确认的属性和必填物流字段；用 ask_agent_user_once 把这些决定一次问完用户；再不带 preview 提交，并在同一次调用里传入用户的选择。仍有待人工决定的检查项时拒绝签署。可选传入资产矩阵槽位数与平台，由矩阵决定槽位。', {
+    hostWrapTool('plan_agent_delivery', '规划或更新完整商品页交付计划，保存动态主图与详情图、标题、卖点、规格、SKU 来源和发布检查。preview 可按需比较候选，普通决定可直接提交。未决发布检查保留待补，最终打包仍须通过就绪检查。', {
       type: 'object', additionalProperties: false,
       properties: {
         taskId: taskIdSchema, expectedRevision: expectedRevisionSchema,
         preview: {
           type: 'boolean',
-          description: 'true：只构建不签署，返回 products[].titleCandidates、sellingPointCandidates、attributes、requiredLogisticsFields、unresolvedChecks，任务状态不变。首次规划必须先预览。',
+          description: 'true 时仅预览，返回标题、卖点、属性、必填物流字段与未决检查，任务状态不变。需要比较候选时使用。',
         },
         acceptUnresolvedChecks: {
           type: 'boolean',
@@ -4309,6 +4266,8 @@ export function createAgentHostTools(ctx, config = {}) {
           userFacts: args.products.map((product) => [product.productId, product.userFacts ?? []]),
           profile: profile.version,
           requirements: state.requirements,
+            userInput: state.userInput,
+            answers: state.answers,
           understandingObservations: state.understanding?.observations ?? [],
           directions: state.groups.map((group) => {
             const candidateId = state.selectedDirections?.[group.productId]?.candidateId
@@ -4343,6 +4302,8 @@ export function createAgentHostTools(ctx, config = {}) {
                 facts,
                 profile,
                 requirements: state.requirements,
+            userInput: state.userInput,
+            answers: state.answers,
                 ...(direction ? { direction } : {}),
               }, { signal: exec.signal })
             } catch (error) {
@@ -4379,9 +4340,12 @@ export function createAgentHostTools(ctx, config = {}) {
                 config: args.assetMatrix,
                 facts,
                 requirements: state.requirements,
+            userInput: state.userInput,
+            answers: state.answers,
                 ...(direction ? { direction } : {}),
                 ...(verifiedGroupSources.length > 0 ? { sourceImages: verifiedGroupSources } : {}),
                 ...(committedObservations.length > 0 ? { observations: committedObservations } : {}),
+                ...(group?.primaryImageId ? { primaryImageId: group.primaryImageId } : {}),
               }, { signal: exec.signal })
             } catch {
               // The core tool falls back per product and reports source=fallback with a reason.
@@ -4426,130 +4390,6 @@ export function createAgentHostTools(ctx, config = {}) {
         } catch {
           return value
         }
-      },
-    }),
-    hostWrapTool('ask_agent_user_once', '把当前需要用户决定的问题一次性提交给用户；必须使用此工具而非通用ask_user_question。传了 choices 的问题会向用户展示这些选项，用户也可以自行填写答案。返回的 answersToSubmit 必须原样作为 submit_agent_user_answers 的 answers 传入。', {
-      type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, questions: { type: 'array', items: questionInputSchema } }, required: ['taskId', 'expectedRevision', 'questions'],
-    }, 1_800_000, questions.askAgentUserOnce, {
-      beforeExecute: async (args, exec) => {
-        const parsed = agentTools.askAgentUserOnceInputSchema.parse(args)
-        const state = await loadTaskForTool(parsed.taskId)
-        if (state.revision !== parsed.expectedRevision) {
-          throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
-        }
-        // Validate against the analysis understanding and canonicalize choices before
-        // opening the native UI. The same canonical questions are offered and persisted.
-        let resolvedQuestions
-        try {
-          resolvedQuestions = agentTools.resolveAgentUserQuestions(state, parsed.questions)
-        } catch (error) {
-          throw new HostToolError('INVALID_INPUT', error instanceof Error ? error.message : String(error))
-        }
-        const asked = await ctx.userQuestions.ask({
-          questions: resolvedQuestions.map((question) => ({
-            id: question.id,
-            question: question.question,
-            header: question.kind,
-            ...(question.choices ? { options: question.choices.map((label) => ({ label })) } : {}),
-            multiSelect: false,
-          })),
-          ...(exec.agent !== undefined ? { agent: exec.agent } : {}),
-          signal: exec.signal,
-        })
-        if (!asked || !Array.isArray(asked.answers)) {
-          throw new HostToolError('INVALID_INPUT', 'User question service returned an invalid answer list')
-        }
-        const userAnswers = asked.answers.map((answer) => {
-          if (!answer || typeof answer !== 'object' || typeof answer.id !== 'string' || !answer.id
-            || !Array.isArray(answer.selected) || answer.selected.some((value) => typeof value !== 'string')
-            || (answer.custom !== undefined && typeof answer.custom !== 'string')) {
-            throw new HostToolError('INVALID_INPUT', 'User question service returned answers that do not match the asked question IDs')
-          }
-          return {
-            id: answer.id,
-            selected: [...answer.selected],
-            ...(answer.custom !== undefined ? { custom: answer.custom } : {}),
-          }
-        })
-        const askedIds = new Set(resolvedQuestions.map((question) => question.id))
-        const seenAnswerIds = new Set()
-        for (const answer of userAnswers) {
-          if (!askedIds.has(answer.id) || seenAnswerIds.has(answer.id)) {
-            throw new HostToolError('INVALID_INPUT', 'User question service returned answers that do not match the asked question IDs')
-          }
-          seenAnswerIds.add(answer.id)
-          const question = resolvedQuestions.find((item) => item.id === answer.id)
-          if (question?.choices) {
-            answer.selected = answer.selected.map((label) => {
-              const canonicalChoice = canonicalOfferedChoice(label, question.choices)
-              if (canonicalChoice === undefined) {
-                throw new HostToolError('INVALID_INPUT', 'User question service returned an option that was not offered for question: ' + answer.id)
-              }
-              return canonicalChoice
-            })
-          }
-        }
-        const expectedAnswers = expectedAnswersFromAsk(userAnswers)
-        // Only a custom value the native UI returned for a canonical choice question is
-        // trusted; model-supplied question.answer fields never grant custom authorization.
-        const customAnswers = {}
-        for (const answer of userAnswers) {
-          const question = resolvedQuestions.find((item) => item.id === answer.id)
-          if (question?.choices && answer.selected.some((choice) => !question.choices.includes(choice))) {
-            throw new HostToolError('INVALID_INPUT', 'User question service returned an option that was not offered for question: ' + answer.id)
-          }
-          if (typeof answer.custom !== 'string' || !answer.custom.trim()) continue
-          const value = Object.hasOwn(expectedAnswers, answer.id) ? expectedAnswers[answer.id] : undefined
-          if (value === undefined) continue
-          if (question?.choices && !question.choices.includes(value.trim())) {
-            Object.defineProperty(customAnswers, answer.id, { value, enumerable: true, configurable: true, writable: true })
-          }
-        }
-        for (const question of resolvedQuestions) {
-          if (question.required && !Object.hasOwn(expectedAnswers, question.id)) {
-            throw new HostToolError('INVALID_INPUT', 'User question service did not answer required question: ' + question.id)
-          }
-        }
-        // The exact answers and revision are bound only after the state transition succeeds.
-        return {
-          args: { ...parsed, questions: resolvedQuestions },
-          userAnswers,
-          expectedAnswers,
-          customAnswers,
-          askedRevision: parsed.expectedRevision,
-        }
-      },
-      transform: (value, args, _exec, prepared) => {
-        pendingUserAnswers.set(args.taskId, {
-          taskId: args.taskId,
-          askedRevision: prepared.askedRevision,
-          expectedRevision: value.revision,
-          answers: prepared.expectedAnswers,
-          customAnswers: prepared.customAnswers,
-        })
-        return {
-          ...value,
-          userAnswers: prepared.userAnswers,
-          // The exact id -> text map submit_agent_user_answers accepts, so the model does not
-          // have to convert the answer list itself and cannot reword what the user chose.
-          answersToSubmit: prepared.expectedAnswers,
-        }
-      },
-    }),
-    hostWrapTool('submit_agent_user_answers', '提交用户明确答案并恢复此前阶段；answers 必须与 ask_agent_user_once 返回的 answersToSubmit 完全一致，不会自动重新分析商品。', {
-      type: 'object', additionalProperties: false, properties: { taskId: taskIdSchema, expectedRevision: expectedRevisionSchema, answers: { type: 'object', additionalProperties: true } }, required: ['taskId', 'expectedRevision', 'answers'],
-    }, 120_000, questions.submitAgentUserAnswers, {
-      beforeExecute: async (args) => {
-        const { pending } = checkSubmittedAnswersMatchAsk(pendingUserAnswers, args)
-        return {
-          args,
-          pending,
-          toolContext: { trustedHostCustomAnswers: pending.customAnswers ?? {} },
-        }
-      },
-      transform: (value, args, _exec, prepared) => {
-        if (pendingUserAnswers.get(args.taskId) === prepared.pending) pendingUserAnswers.delete(args.taskId)
-        return value
       },
     }),
     hostWrapTool('start_agent_production', '仅在全部商品已有通过门禁的选定方向时启动生产；审稿失败后可在无未决发布回执时显式重启新尝试。', mutationParameters, 120_000, production.startAgentProduction, {
@@ -4634,6 +4474,7 @@ export function createAgentHostTools(ctx, config = {}) {
     hostWrapTool('evaluate_agent_publish_readiness', '综合交付检查、类目预检与审核证据，生成签署的draft或publish-ready门禁。', mutationParameters, 120_000, readiness),
     hostWrapTool('package_agent_assets', '仅在发布就绪门禁通过后生成完整商品素材包（含各产品详情长图及其哈希证据），并完成任务。', mutationParameters, 120_000, production.packageAgentAssets),
   ]
+  const definitions = operations
   Object.defineProperty(definitions, 'close', {
     value: close,
     enumerable: false,
@@ -4676,6 +4517,34 @@ export function createAgentHostTools(ctx, config = {}) {
   }
 }
 
+
+export function createAgentHostTools(ctx, config = {}) {
+  const backend = createAgentHostBackend(ctx, config)
+  try {
+    const definitions = createAgentBusinessTools({ operations: backend, store: backend.taskStore, storageKey: backend.resolvedConfig.storageKey, ctx, stateDirectory: backend.resolvedConfig.stateDirectory, loadTask: backend.loadTaskForTool })
+    const byName = new Map(definitions.map((definition) => [definition.name, definition]))
+    const service = Object.freeze({
+      listTools: () => definitions.map(({ name, description, timeoutMs }) => Object.freeze({ name, description, timeoutMs })),
+      getTool: (name) => {
+        const value = byName.get(name)
+        return value ? Object.freeze({ name: value.name, description: value.description, timeoutMs: value.timeoutMs }) : undefined
+      },
+      execute: async (name, args, exec = {}) => {
+        const value = byName.get(name)
+        if (!value) throw new HostToolError('UNKNOWN_TOOL', 'Unknown xxj-design tool: ' + name)
+        return value.execute(args, exec)
+      },
+      getTask: backend.service.getTask,
+      getConfig: backend.service.getConfig,
+    })
+    for (const key of ['close', 'taskStore', 'loadTaskForTool', 'publishAssets', 'resolvedConfig']) Object.defineProperty(definitions, key, { value: backend[key], enumerable: false })
+    Object.defineProperty(definitions, 'service', { value: service, enumerable: false })
+    return definitions
+  } catch (error) {
+    backend.close()
+    throw error
+  }
+}
 
 export async function registerHostTools(ctx, config = {}) {
   const definitions = createAgentHostTools(ctx, { ...config, requireDelivery: true })

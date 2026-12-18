@@ -103,6 +103,11 @@ export interface ProposeSkuPlanInput {
   categoryProfile: CategoryProfile
   sourceImages: ProductSourceImage[]
   learningContext?: SkuLearningContext | undefined
+  /**
+   * Understood primary source image id. Only orders the pending candidates so the
+   * primary image is offered first; identities and proposedHash stay order-insensitive.
+   */
+  readonly primaryImageId?: string | undefined
 }
 
 export interface ConfirmSkuPlanInput {
@@ -279,9 +284,18 @@ function validateCategoryValues(
 
 export function proposeSkuPlan(input: ProposeSkuPlanInput): SkuPlan {
   const conflicts = sourceCollectionConflicts(input.sourceImages)
+  let orderedImages: readonly ProductSourceImage[] = input.sourceImages
+  if (input.primaryImageId !== undefined) {
+    const primary = input.sourceImages.find((image) => image.id === input.primaryImageId)
+    if (!primary) {
+      conflicts.push(conflict('primary-image-not-found', '推荐主图不在当前 sourceImages 集合内', { field: 'primaryImageId' }))
+    } else {
+      orderedImages = [primary, ...input.sourceImages.filter((image) => image !== primary)]
+    }
+  }
   const candidates: SkuCandidate[] = []
   const seenCandidateKeys = new Set<string>()
-  for (const image of input.sourceImages) {
+  for (const image of orderedImages) {
     const identity = sourceIdentity(image)
     const key = candidateKey(input.productId, identity)
     if (seenCandidateKeys.has(key)) {

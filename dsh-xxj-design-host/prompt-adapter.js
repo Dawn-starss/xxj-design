@@ -1,3 +1,4 @@
+import { userContextRequest } from './user-context.js'
 import { isQwenImageDirectWorkflow, qwenNaturalPromptIssue } from 'dsh-xxj-design'
 import { HostToolError } from './errors.js'
 import { readVerifiedImage, resolveSelection } from './vision-understanding.js'
@@ -114,6 +115,7 @@ export function buildPromptRequest(input) {
     : ''
   const request = [
     '请为下面这个商品页资产撰写生图提示词。',
+    userContextRequest(input),
     '',
     '资产角色：' + input.assetSpec.role,
     '资产用途：' + (input.assetSpec.salesTask ?? '商品页素材'),
@@ -151,7 +153,7 @@ export function buildPromptRequest(input) {
  * Returns undefined when the session model service is unavailable, so the caller
  * keeps the documented local-rules fallback instead of failing production.
  */
-export function createSessionPromptAdapter({ ctx, agent, signal, purpose = 'product-page-prompt', taskId, visionImage, visionAuthorization, allowVisionInput = false } = {}) {
+export function createSessionPromptAdapter({ ctx, agent, signal, purpose = 'product-page-prompt', taskId, userRequirements, userInput, answers, visionImage, visionAuthorization, allowVisionInput = false } = {}) {
   const llm = ctx?.llm
   if (typeof llm?.prepareCall !== 'function' || typeof llm?.resolveModelInfo !== 'function') return undefined
   return {
@@ -197,7 +199,7 @@ export function createSessionPromptAdapter({ ctx, agent, signal, purpose = 'prod
           throw adapterError('ATTACHMENT_ERROR', 'The verified source image failed magic, size or hash verification: ' + (error instanceof Error ? error.message : String(error)))
         }
       }
-      const requestText = buildPromptRequest({ ...input, ...(qwenDirect ? { visualSourceImage: visionImage } : {}) })
+      const requestText = buildPromptRequest({ ...input, requirements: userRequirements, userInput, answers, ...(qwenDirect ? { visualSourceImage: visionImage } : {}) })
       const selection = await resolveSelection(ctx, agent)
       if (!selection) throw adapterError('MODEL_UNAVAILABLE', 'No current-session language model selection is available')
       let prepared

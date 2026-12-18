@@ -19,7 +19,7 @@ import {
   tools as agentTools,
   transitionAgentTask,
 } from 'dsh-xxj-design'
-import { createAgentHostTools } from '../host.js'
+import { createAgentHostBackend } from '../host.js'
 import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 import { createSkillContext } from './test-skill-context.mjs'
 
@@ -27,6 +27,7 @@ const sharp = createRequire(import.meta.resolve('dsh-xxj-design/package.json'))(
 const now = '2026-12-17T00:00:00.000Z'
 const fidelityWorkflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfyui/product-fidelity-v1.json', import.meta.url))
 const qwenWorkflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfyui/qwen-image-2.1-direct-v1.json', import.meta.url))
+const sceneWorkflowPath = fileURLToPath(new URL('../../dsh-xxj-design/workflows/comfyui/product-scene-variants-v2.json', import.meta.url))
 
 const QWEN_POSITIVE = '  以原图为唯一参考，保留商品  细节不变，在 柔和 自然光 下构图。 '
 const QWEN_NEGATIVE = '  不要改变商品；不要添加文字、水印  或额外商品！ '
@@ -109,7 +110,7 @@ function makeModelContext({ promptOutput = () => qwenPromptPatch(), promptError,
   return { ctx, calls, agent }
 }
 
-async function seedQwenTask(t, { authorization = { cloudProcessing: false, budgetCny: 0, privacyAcknowledged: true }, understanding, deliver = true } = {}) {
+async function seedQwenTask(t, { authorization = { cloudProcessing: false, budgetCny: 0, privacyAcknowledged: true }, understanding, deliver = true, sampleDirections = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-xxj-qwen-production-'))
   const value = {
     stateDirectory: join(root, 'state'),
@@ -225,6 +226,9 @@ async function seedQwenTask(t, { authorization = { cloudProcessing: false, budge
       attributeValues: { color: '黑色', size: '均码' },
     }],
   })
+  if (!sampleDirections) {
+    return { root, value, anchor, store, taskId: analyzed.taskId, sourcePath, sourceBytes, source, confirmed }
+  }
   await sampleTools.sampleAgentDirections.execute({ taskId: analyzed.taskId, expectedRevision: confirmed.revision, productId: 'product-1' })
   const sampled = await store.load(analyzed.taskId)
   if (!deliver) {
@@ -248,18 +252,24 @@ async function seedQwenTask(t, { authorization = { cloudProcessing: false, budge
 
 function installComfyFetch(t, { onPrompt } = {}) {
   const nativeFetch = globalThis.fetch
-  const calls = { requests: [], prompts: [], uploads: 0, objectInfo: 0, histories: 0, views: 0 }
+  const calls = { requests: [], prompts: [], uploads: 0, uploadedImages: [], objectInfo: 0, histories: 0, views: 0 }
   let promptSequence = 0
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input))
     assert.equal(url.origin, 'http://127.0.0.1:8188', 'tests must never submit to a non-loopback or external service')
     calls.requests.push({ method: init?.method ?? 'GET', path: url.pathname })
+    if (url.pathname === '/system_stats') return Response.json({ devices: [] })
     if (url.pathname === '/object_info') {
       calls.objectInfo += 1
       return Response.json(permissiveObjectInfo())
     }
     if (url.pathname === '/upload/image') {
+      const form = init?.body
+      const uploaded = form instanceof FormData ? form.get('image') : undefined
       calls.uploads += 1
+      if (uploaded && typeof uploaded.arrayBuffer === 'function') {
+        calls.uploadedImages.push({ name: uploaded.name, bytes: Buffer.from(await uploaded.arrayBuffer()) })
+      }
       return Response.json({ name: 'qwen-upload-' + calls.uploads + '.png', subfolder: '', type: 'input' })
     }
     if (url.pathname === '/prompt') {
@@ -279,7 +289,8 @@ function installComfyFetch(t, { onPrompt } = {}) {
     }
     if (url.pathname === '/view') {
       calls.views += 1
-      const scene = await sharp({ create: { width: 64, height: 64, channels: 3, background: '#b8c4d8' } }).png().toBuffer()
+      const backgrounds = ['#b8c4d8', '#d8c3a5', '#c7d3cc']
+      const scene = await sharp({ create: { width: 64, height: 64, channels: 3, background: backgrounds[(calls.views - 1) % backgrounds.length] } }).png().toBuffer()
       return new Response(new Uint8Array(scene), { headers: { 'content-type': 'image/png' } })
     }
     throw new Error('Unexpected route during mocked ComfyUI test: ' + url.pathname)
@@ -294,7 +305,7 @@ async function startHostProduction(seeded, model, options = {}) {
     requireDelivery: true,
     ...(options.guiService ? { getGuiService: () => options.guiService } : {}),
   }
-  const definitions = createAgentHostTools(model.ctx, config)
+  const definitions = createAgentHostBackend(model.ctx, config)
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
   const exec = { agent: model.agent }
   const started = await byName.get('start_agent_production').execute({
@@ -349,6 +360,54 @@ test('host Qwen production sends exact spaced Chinese positive/negative to node 
     seeded.anchor.close()
   }
 })
+
+test('host direction samples stay on Qwen direct when GUI execution settings select a scene-mask workflow', async (t) => {
+  const seeded = await seedQwenTask(t, { deliver: false, sampleDirections: false })
+  const model = makeModelContext()
+  const fetch = installComfyFetch(t)
+  const guiService = {
+    getExecutionSettings: async () => ({
+      mode: 'local',
+      comfyBaseUrl: 'http://127.0.0.1:8188',
+      workflowPath: sceneWorkflowPath,
+      workflow: await loadComfyWorkflow(sceneWorkflowPath),
+      workflowId: 'product-scene-variants-v2',
+    }),
+  }
+  const definitions = createAgentHostBackend(model.ctx, {
+    ...seeded.value,
+    requireDelivery: true,
+    getGuiService: () => guiService,
+  })
+  const byName = new Map(definitions.map((definition) => [definition.name, definition]))
+  const exec = { agent: model.agent }
+  try {
+    const result = await byName.get('sample_agent_directions').execute({
+      taskId: seeded.taskId,
+      expectedRevision: seeded.confirmed.revision,
+      productId: 'product-1',
+      sourceImageId: 'source-1',
+    }, exec)
+    assert.equal(result.reviews.length, 3)
+    assert.equal(fetch.calls.prompts.length, 3, 'the registered host tool must submit exactly three direct Qwen prompts')
+    assert.equal(fetch.calls.uploads, 3, 'direct samples upload only the selected original image once per candidate')
+    assert.equal(fetch.calls.uploadedImages.every((image) => Buffer.compare(image.bytes, seeded.sourceBytes) === 0), true)
+    for (const queued of fetch.calls.prompts) {
+      assert.equal(queued.prompt['24'].class_type, 'TextEncodeQwenImage21')
+      assert.equal(Object.values(queued.prompt).some((node) => /RMBG|Mask|Inpaint|ImageComposite/i.test(node.class_type)), false, 'direct route must not submit a mask or inpaint graph')
+      assert.equal(Object.values(queued.prompt).some((node) => node.class_type === 'CheckpointLoaderSimple'), false)
+    }
+    assert.equal(fetch.calls.histories, 3)
+    const evidence = (await seeded.store.load(seeded.taskId)).directionSampleEvidence['product-1']
+    assert.equal(evidence?.workflowId, 'qwen-image-2.1-direct-v1')
+    assert.equal(evidence?.sourceImageId, 'source-1')
+    assert.equal(evidence?.endpointOrigin, 'http://127.0.0.1:8188')
+  } finally {
+    definitions.close()
+    seeded.anchor.close()
+  }
+})
+
 
 test('host Qwen production fails closed on missing authorization before any model or ComfyUI call', async (t) => {
   const seeded = await seedQwenTask(t, {
@@ -488,7 +547,7 @@ test('host module planning prompt receives verified group sources and committed 
     userQuestions: { ask: async () => ({ answers: [] }) },
     get: () => undefined,
   }
-  const definitions = createAgentHostTools(ctx, { ...seeded.value, requireDelivery: true })
+  const definitions = createAgentHostBackend(ctx, { ...seeded.value, requireDelivery: true })
   try {
     const byName = new Map(definitions.map((definition) => [definition.name, definition]))
     const preview = await byName.get('plan_agent_delivery').execute({
@@ -534,7 +593,7 @@ test('host Qwen production reports a clear model error before any ComfyUI submis
 test('sample_agent_directions wrapper exposes optional sourceImageId for explicit source selection', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-xxj-sample-source-'))
   t.after(() => rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
-  const definitions = createAgentHostTools({ userQuestions: { ask: async () => ({ answers: [] }) } }, {
+  const definitions = createAgentHostBackend({ userQuestions: { ask: async () => ({ answers: [] }) } }, {
     stateDirectory: join(root, 'state'),
     outputDirectory: join(root, 'output'),
     packageDirectory: join(root, 'packages'),

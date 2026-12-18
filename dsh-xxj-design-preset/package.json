@@ -18,8 +18,7 @@
     "docs/DETAIL.md",
     "icon.svg",
     "locale/en.json",
-    "locale/zh.json",
-    "tests/preset-contract.test.mjs"
+    "locale/zh.json"
   ],
   "dsh": {
     "bundle": {

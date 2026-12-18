@@ -13,6 +13,8 @@ import sharp from 'sharp'
 import { createAgentZipPackage } from '../src/agent/packageZip.ts'
 import { buildStoredZip, packageAssetEntryName, parseStoredZip } from '../src/agent/packageArchive.ts'
 import {
+  AGENT_DIRECTION_MIN_FIDELITY,
+  AGENT_DIRECTION_MIN_SCORE,
   AGENT_DIRECTION_SAMPLE_COUNT,
   AGENT_TASK_SCHEMA_VERSION,
   agentTaskStateSchema,
@@ -22,6 +24,8 @@ import {
   computeAgentLearningReceiptHash,
   createAgentTaskId,
   createAgentTaskState,
+  formatDirectionSampleDimensionFailures,
+  getDirectionSampleDimensionFailures,
   legacyAgentTaskIdFromSourceIdentity,
   getNextAgentTaskAction,
   restoreAgentTaskState,
@@ -500,6 +504,71 @@ test('direction auto-selection enforces fidelity and all-dimension thresholds', 
   const blockedReviews = await reviewsFor(candidates, 'threshold-blocked', dir, '#ffffff')
   const blocked = selectDirectionFromRealSamples(candidates, blockedReviews)
   assert.equal(blocked.status, 'blocked')
+})
+
+test('direction failure guidance names the failed dimension without lowering hard gates', () => {
+  assert.equal(AGENT_DIRECTION_MIN_FIDELITY, 80)
+  assert.equal(AGENT_DIRECTION_MIN_SCORE, 70)
+  const userCase = {
+    productFidelity: 88.7,
+    brandFit: 84,
+    platformReadability: 82,
+    composition: 68.3,
+    differentiation: 76,
+    realism: 74,
+  }
+  assert.deepEqual(getDirectionSampleDimensionFailures(userCase), [
+    { dimension: 'composition', score: 68.3, threshold: 70 },
+  ])
+  assert.equal(formatDirectionSampleDimensionFailures(userCase), 'composition 68.3 < 70')
+  const boundary = { productFidelity: 80, brandFit: 70, platformReadability: 70, composition: 70, differentiation: 70 }
+  assert.deepEqual(getDirectionSampleDimensionFailures(boundary), [])
+})
+
+test('blocked direction draws retry from a signed state and fail clearly after the round limit', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-agent-direction-recovery-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const storageKey = 'test-storage-key-with-at-least-32-chars'
+  const { state: grouped, images } = await groupedState(1, storageKey)
+  let state = confirmAgentSkus(transitionAgentTask(grouped, analysisCompleted(grouped), now, { storageKey }), storageKey)
+  const candidates = candidatesFor([images[0]!])
+  const blockedEvent = async (current: AgentTaskState, round: number) => {
+    const reviews = await reviewsFor(candidates, 'blocked-recovery-' + round, dir, '#ffffff')
+    return await directionSamplesReviewed(current, 'product-1', candidates, reviews)
+  }
+
+  state = transitionAgentTask(state, await blockedEvent(state, 1), now, { storageKey })
+  assert.equal(state.phase, 'direction-selection')
+  assert.equal(state.selectedDirections['product-1']?.status, 'blocked')
+  assert.equal(getNextAgentTaskAction(state), 'resample-direction-samples')
+  assert.equal(getNextAgentTaskAction(state, true), 'resample-direction-samples')
+  assert.equal(canStartAgentProduction(state), false)
+  const firstReason = state.selectedDirections['product-1']?.reason ?? ''
+  assert.match(firstReason, /Failed dimensions: .+ < (?:70|80)/)
+  assert.match(firstReason, /Thresholds: productFidelity >= 80, brandFit >= 70, platformReadability >= 70, composition >= 70, differentiation >= 70/)
+  assert.match(firstReason, /Sampling round 1\/3 for product product-1; 2 resampling round\(s\) remain/)
+  assert.match(firstReason, /nextAction=resample-direction-samples/)
+
+  // A signed blocked task is recoverable under the existing retry contract, without editing state.
+  state = await restoreAgentTaskState(JSON.parse(JSON.stringify(state)), { storageKey, minimumRevision: state.revision })
+  assert.equal(getNextAgentTaskAction(state), 'resample-direction-samples')
+  state = transitionAgentTask(state, await blockedEvent(state, 2), now, { storageKey })
+  assert.equal(state.phase, 'direction-selection')
+  assert.equal(getNextAgentTaskAction(state), 'resample-direction-samples')
+  assert.match(state.selectedDirections['product-1']?.reason ?? '', /Sampling round 2\/3 for product product-1; 1 resampling round\(s\) remain/)
+
+  state = transitionAgentTask(state, await blockedEvent(state, 3), now, { storageKey })
+  assert.equal(state.phase, 'failed')
+  assert.equal(state.failure?.code, 'direction-blocked')
+  assert.match(state.failure?.message ?? '', /after 3 sampling rounds for product product-1/)
+  assert.match(state.failure?.message ?? '', /Failed dimensions:/)
+  assert.match(state.failure?.message ?? '', /Start a new task/)
+  assert.match(state.selectedDirections['product-1']?.reason ?? '', /Sampling round 3\/3 for product product-1; no resampling rounds remain/)
+  assert.equal(getNextAgentTaskAction(state), 'direction-samples-exhausted')
+  assert.equal(canStartAgentProduction(state), false)
+  assert.throws(() => transitionAgentTask(state, { type: 'production-started' }, now, { storageKey }), /terminal agent task/)
+  const fourthEvent = await blockedEvent(state, 4)
+  assert.throws(() => transitionAgentTask(state, fourthEvent, now, { storageKey }), /terminal agent task/)
 })
 
 test('multi-product flow samples every group before production and creates a package manifest', async (t) => {

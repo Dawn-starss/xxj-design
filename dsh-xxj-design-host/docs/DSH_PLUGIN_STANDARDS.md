@@ -1,6 +1,6 @@
 # DSH 官方插件开发规范（后端适用基线）
 
-适用版本：本机 DSH `0.2.2-rc.5` / Cordis `4.1.0`。依据：官方 Cordis 教程、本地 `dsh-plugin-handbook` 与已安装运行时源码。安装或运行时以 `cordis_inspect_query` 和 owning package README/source 为准。
+当前会话接口以 DSH `0.3.0-rc.4` 为基线。下列 bundle、配置、工具和生命周期约定沿用已核实的宿主契约，安装或运行时以官方插件管理器和当前 owning package 源码为准。
 
 ## 1. Bundle 与入口
 
@@ -24,7 +24,7 @@
 
 - 工具是模型接口，描述必须说明用途、时机、限制、输入边界和失败语义。
 - `defineTool` 使用参数 DSL；也可直接注册完整 `ToolDefinition` 与受支持的原始 JSON Schema。
-- DSH 0.2.2-rc.5 的受支持 Schema 关键字有限；`pattern`、`minimum`、`minItems`、`maxItems`、对象型 `additionalProperties` 不受支持。
+- Host 继续使用兼容的 JSON Schema 子集。正则、数值范围、数组长度和跨字段约束由 Zod 与业务执行层执行，注册测试覆盖当前公开工具的受支持 Schema。
 - 不受支持的约束必须保留在执行层，使用 Zod/业务校验；不得以删除校验换取注册成功。
 - 输出必须有 Schema 与 renderer；错误应使用声明的错误联合或稳定错误码，不泄露堆栈、秘密或内部路径。
 - `isConcurrencySafe` 未声明时按串行处理；只有证明无共享状态竞争的工具才允许并行。
@@ -48,7 +48,7 @@
 - `dsh-persona` 只在 preset/Agent scope 使用；`complete:true` 会屏蔽其他系统提示词，应谨慎。
 - Skill provider 使用 `ctx.skills.registerProvider()`；本地 skill 可由 `dsh-skill-filesystem` 发现。
 - 顶层 Host bundle 的 provider 注册进入全局层，所有 preset/Agent 自动继承；preset 内注册只在该 preset 生效。
-- 不重复全局注册通用 `skill` 工具与 preset 版本竞争；模式缺少加载工具时使用唯一命名 fallback，并通过 `ctx.skills.get(name, { cwd, signal, scope })` 读取。
+- 使用 DSH 原生 skill 入口，缺少该入口的模式通过 Host 系统提示提供必要指引。商品页插件不增加重复的技能加载工具。
 - Skill 文件为 `<root>/<name>/SKILL.md` 或 `<root>/<name>.md`，不递归发现嵌套 `SKILL.md`。
 - 名称使用 kebab-case，`description` 必填；正文按需加载。
 - Client UI 使用 Host 提供的 React、真实 Slot 与 `--dsw-alias-*` token；不使用 iframe、不直接 append DOM、不直接 import DSH Client npm 包。

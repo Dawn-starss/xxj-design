@@ -242,7 +242,10 @@ test('delivery plan gates production and packages copy, specifications, SKU sour
   assert.ok(delivery.products[0]!.imagePlan.items.some((item) => item.kind === 'main'))
   assert.ok(delivery.products[0]!.imagePlan.items.some((item) => item.kind === 'detail'))
   assert.equal(agentDeliveryHash(delivery), sha256(stableJson(delivery)))
-  await assert.rejects(deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: planned.revision, products }), /immutable|already/i)
+  const repeated = await deliveryTools.execute({ taskId: analyzed.taskId, expectedRevision: planned.revision, products, copyPlans: { 'product-1': aiCopyPlan }, platform: { platform: 'taobao' } })
+  if ('preview' in repeated) throw new Error('expected an idempotent signed delivery plan')
+  assert.equal(repeated.revision, planned.revision)
+  assert.deepEqual(repeated.delivery, planned.delivery)
   const richer = buildAgentDeliveryContract({ createdAt: now, groups: [group], sourceImages: [source], productAnalyses: analyzed.productAnalyses, categoryProfile: analyzed.categoryProfile!, selectedDirections: (await store.load(analyzed.taskId)).selectedDirections, skuPlans: analyzed.skuPlans, productInputs: [{ productId: 'product-1', userFacts: [...(products[0]!.userFacts ?? []), { key: 'material', value: '合金', source: 'user', confidence: 'high', evidenceRefs: ['user:delivery'], requiresUserConfirmation: false }, { key: 'color', value: '黑色', source: 'user', confidence: 'high', evidenceRefs: ['user:delivery'], requiresUserConfirmation: false }] }] })
   assert.ok(richer.products[0]!.imagePlan.items.length > delivery.products[0]!.imagePlan.items.length, 'more confirmed facts must dynamically expand the image plan')
   const productionTools = createAgentProductionTools({

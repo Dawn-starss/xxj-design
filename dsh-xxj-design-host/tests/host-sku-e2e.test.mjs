@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { getCategoryProfile, sha256 } from 'dsh-xxj-design'
-import { createAgentHostTools } from '../host.js'
+import { createAgentHostBackend } from '../host.js'
+import { createAgentBusinessTools } from '../agent-business-tools.js'
 import { permissiveObjectInfo } from './comfy-object-info-fixture.mjs'
 import { createSkillContext } from './test-skill-context.mjs'
 
@@ -27,8 +28,6 @@ const expectedNames = [
   'confirm_agent_skus',
   'sample_agent_directions',
   'plan_agent_delivery',
-  'ask_agent_user_once',
-  'submit_agent_user_answers',
   'start_agent_production',
   'complete_agent_production',
   'review_agent_assets',
@@ -216,9 +215,9 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   const guiService = {
     getExecutionSettings: async () => executionSettings,
   }
-  definitions = createAgentHostTools(model.ctx, { ...value, getGuiService: () => guiService })
+  definitions = createAgentHostBackend(model.ctx, { ...value, getGuiService: () => guiService })
   assert.deepEqual(definitions.map((definition) => definition.name), expectedNames)
-  assert.equal(definitions.length, 16)
+  assert.equal(definitions.length, expectedNames.length)
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
 
   const intake = await byName.get('intake_agent_images').execute({
@@ -316,7 +315,7 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
       const promptId = 'host-sku-e2e-' + promptIndex
       const isQwen = Object.values(body.prompt).some((node) => node?.class_type === 'TextEncodeQwenImage21')
       promptInfo.set(promptId, { isQwen })
-      if (isQwen) fetchCalls.qwenPrompts.push(body)
+      if (isQwen && fetchCalls.directionViews >= directionOutputs.length) fetchCalls.qwenPrompts.push(body)
       return Response.json({ prompt_id: promptId })
     }
     if (url.pathname.startsWith('/history/')) {
@@ -335,6 +334,10 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
       const filename = url.searchParams.get('filename') ?? ''
       const promptId = filename.replace(/\.png$/, '')
       const info = promptInfo.get(promptId) ?? { isQwen: false }
+      if (fetchCalls.directionViews < directionOutputs.length) {
+        const output = directionOutputs[fetchCalls.directionViews++]
+        return new Response(new Uint8Array(output), { headers: { 'content-type': 'image/png' } })
+      }
       if (info.isQwen) {
         fetchCalls.qwenViews += 1
         // The first real production asset is intentionally blank so the local
@@ -528,10 +531,34 @@ test('host review-revision E2E archives failed assets, restarts a new attempt, a
   assert.equal(completedPeek.phase, 'completed')
   assert.equal(completedPeek.learningReceipt.status, 'applied')
 
+  const business = createAgentBusinessTools({ operations: definitions, store: definitions.taskStore, storageKey: value.storageKey, ctx: model.ctx, stateDirectory: value.stateDirectory, loadTask: definitions.loadTaskForTool })
+  const call = (name, args) => business.find((tool) => tool.name === name).execute(args, exec)
+  const original = await definitions.taskStore.load(analyzed.taskId)
+  const manifestBytes = readFileSync(join(original.packagePath, 'package-contents.json'))
+  const requestCount = fetchCalls.qwenPrompts.length
+  assert.equal((await call('generate_agent_assets', { taskId: original.taskId })).revision, original.revision)
+  assert.equal((await call('package_agent_assets', { taskId: original.taskId })).revision, original.revision)
+  assert.equal(fetchCalls.qwenPrompts.length, requestCount)
+  const stateFiles = () => readdirSync(value.stateDirectory).filter((name) => /^agent_task_[a-f0-9]{24}\.json$/.test(name)).sort()
+  const beforeInvalidUpdate = stateFiles()
+  await assert.rejects(call('update_agent_task', { taskId: original.taskId, userInput: { facts: [{ productId: 'unknown', key: 'material', value: '棉' }] } }), /User facts/)
+  assert.deepEqual(stateFiles(), beforeInvalidUpdate, 'invalid successor input must not create an orphan task')
+  const updated = await call('update_agent_task', { taskId: original.taskId, requirements: { audience: '新的礼赠人群' }, userInput: { notes: ['保留原图，不加配件。'] } })
+  assert.notEqual(updated.taskId, original.taskId)
+  assert.equal(updated.predecessorTaskId, original.taskId)
+  assert.equal(updated.phase, 'analysis')
+  assert.equal(updated.requirements.audience, '新的礼赠人群')
+  assert.deepEqual(updated.sourceImages, original.sourceImages)
+  assert.deepEqual(updated.groups, original.groups)
+  assert.deepEqual(updated.assets, [])
+  assert.equal(updated.packagePath, undefined)
+  assert.deepEqual(await definitions.taskStore.load(original.taskId), original)
+  assert.deepEqual(readFileSync(join(original.packagePath, 'package-contents.json')), manifestBytes)
+
   definitions.close()
   definitions = undefined
   for (const suffix of ['', '-wal', '-shm']) rmSync(join(value.stateDirectory, 'agent-learning.sqlite') + suffix, { force: true })
-  definitions = createAgentHostTools({}, value)
+  definitions = createAgentHostBackend({}, value)
   await assert.rejects(
     definitions.taskStore.peek(analyzed.taskId),
     /Completed agent task is missing an applied learning receipt|learning evidence is missing or not applied/,
@@ -557,7 +584,7 @@ test('host SKU confirmation confirms the first candidate and explicitly rejects 
   const sourcePaths = ['source-a.png', 'source-b.png'].map((name) => join(value.allowedSourceRoots[0], name))
   const sourceBytes = await Promise.all([productPng(32, 32, '#ffffff'), productPng(32, 32, '#f4f5f6')])
   sourcePaths.forEach((path, index) => writeFileSync(path, sourceBytes[index]))
-  definitions = createAgentHostTools({ userQuestions: { ask: async () => ({ answers: [] }) } }, value)
+  definitions = createAgentHostBackend({ userQuestions: { ask: async () => ({ answers: [] }) } }, value)
   const byName = new Map(definitions.map((definition) => [definition.name, definition]))
   const intake = await byName.get('intake_agent_images').execute({
     images: [

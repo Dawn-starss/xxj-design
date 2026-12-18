@@ -1,4 +1,6 @@
 import { z } from 'zod'
+import { sha256 } from '../core/hash.ts'
+import { canonicalJson } from '../agent/stateSigning.ts'
 import {
   buildAgentDeliveryContract,
   mergeDeliveryFacts,
@@ -184,10 +186,11 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
     sideEffects: 'local-write',
     execute: async (input) => {
       const parsed = inputSchema.parse(input)
-      const state = await store.load(parsed.taskId)
-      if (state.phase !== 'direction-selection') throw new Error('Delivery planning requires completed direction selection')
+      let state = await store.load(parsed.taskId)
+      if (!['direction-selection', 'review', 'packaging', 'failed'].includes(state.phase)) throw new Error('Delivery planning requires completed direction selection')
       if (state.revision !== parsed.expectedRevision) throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
-      if (state.delivery) throw new Error('A signed delivery plan is immutable')
+      const requestHash = sha256(canonicalJson({ products: parsed.products, assetMatrix: parsed.assetMatrix, platform: parsed.platform, seed: parsed.seed }))
+      if (!parsed.preview && state.delivery && state.deliveryRequestHash === requestHash) return deepFreeze({ taskId: state.taskId, revision: state.revision, phase: state.phase, nextAction: getNextAgentTaskAction(state), delivery: state.delivery, deliverySummary: summarizeAgentDelivery(state.delivery)!, copySources: {} })
       const now = options.now?.() ?? new Date().toISOString()
       const platformId = parsed.platform?.platform ?? state.requirements?.platform
       const platform = platformId
@@ -284,7 +287,11 @@ export function createAgentDeliveryTool(options: AgentDeliveryToolHostOptions): 
         throw new Error('Delivery plan cannot be signed while checks still need a person: ' + describeUnresolvedChecks(unresolved)
           + '. Call plan_agent_delivery with preview: true to see the title candidates and the required attribute and logistics decisions, ask the user once, then submit them in the same call as the plan.')
       }
-      const planned = transitionAgentTask(state, { type: 'delivery-planned', delivery }, now, { storageKey: options.storageKey })
+      if (state.delivery || state.phase !== 'direction-selection') {
+        state = transitionAgentTask(state, { type: 'task-inputs-updated', invalidate: 'delivery', reason: 'Delivery plan updated' }, now, { storageKey: options.storageKey })
+        await store.save(state)
+      }
+      const planned = transitionAgentTask(state, { type: 'delivery-planned', delivery, requestHash }, now, { storageKey: options.storageKey })
       await store.save(planned)
       return deepFreeze({
         taskId: planned.taskId,

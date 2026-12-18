@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { CategoryProfile, ProductFacts } from '../core/types.ts'
+import type { AgentUserInput } from './taskInputs.ts'
 import {
   blockingQuestionsFromUnderstanding,
   normalizeProductUnderstanding,
@@ -31,6 +32,7 @@ export interface AgentProductAnalysisContext {
   readonly sourceImages: VerifiedAgentSourceImages
   readonly categoryProfile: CategoryProfile
   readonly requirements?: UserRequirements
+  readonly userInput?: AgentUserInput
   readonly answers?: Readonly<Record<string, string>>
   readonly previousUnderstandingHash?: string
   readonly previousUnderstanding?: ProductUnderstanding
@@ -136,6 +138,7 @@ export async function analyzeAgentProductGroups(
       sourceImages: snapshotSources,
       categoryProfile: boundProfile,
       ...(state.requirements ? { requirements: state.requirements } : {}),
+      ...(state.userInput ? { userInput: state.userInput } : {}),
       ...(Object.keys(state.answers).length > 0 ? { answers: state.answers } : {}),
       ...(state.understanding ? {
         previousUnderstanding: state.understanding,
@@ -213,6 +216,7 @@ export async function analyzeAgentProductGroups(
         analyses = productFactsFromUnderstanding(understanding, {
           groups: state.groups,
           sourceImages: verifiedSources,
+          ...(state.userInput ? { userInput: state.userInput } : {}),
         }, [], state.answers)
       } catch (error) {
         throw new AgentProductAnalysisError('invalid-analyzer-output', error instanceof Error ? error.message : String(error), error)
@@ -233,12 +237,6 @@ export async function analyzeAgentProductGroups(
       throw new AgentProductAnalysisError('invalid-analyzer-output', error instanceof Error ? error.message : String(error), error)
     }
     if (options.signal?.aborted) throw new AgentProductAnalysisError('analyzer-failed', 'Product understanding was cancelled')
-    if (understanding && blockingQuestionsFromUnderstanding(understanding).length > 0) {
-      return transitionAgentTask(state, {
-        type: 'understanding-recorded',
-        understanding,
-      }, now, options)
-    }
     return transitionAgentTask(state, {
       type: 'analysis-completed',
       categoryProfile: normalized.categoryProfile,

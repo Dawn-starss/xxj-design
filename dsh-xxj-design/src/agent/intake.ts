@@ -78,7 +78,7 @@ export async function createAgentTaskFromImages(input: CreateAgentTaskFromImages
   })
 }
 
-function normalizeProductGroups(
+export function normalizeProductGroups(
   drafts: readonly SemanticProductGroupInput[],
   sourceImages: readonly AgentSourceImage[],
 ): ProductGroup[] {

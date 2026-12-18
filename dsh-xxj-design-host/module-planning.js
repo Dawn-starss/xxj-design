@@ -1,3 +1,4 @@
+import { userContextRequest } from './user-context.js'
 import { HostToolError } from './errors.js'
 import { resolveSelection } from './vision-understanding.js'
 import {
@@ -30,7 +31,7 @@ const SYSTEM_INSTRUCTION = [
   '5. 顺序即详情页顺序：把最能降低购买疑虑的模块放在前面；不要连续堆叠同一种模块。',
   '6. rationale 用中文说明该模块为什么适合这个商品，不超过 240 字。',
   '7. 不得新增或改写任何商品事实；不得虚构材质、尺寸、功能、认证或功效。',
-  '8. 可选字段 sourceImageId：只能从输入列出的已校验源图 ID 中选择使用该源图的槽位，不得编造或引用列表外的 ID；省略时该槽位由本地矩阵按既有轮转分配源图。',
+  '8. 可选字段 sourceImageId：只能从输入列出的已校验源图 ID 中选择使用该源图的槽位，不得编造或引用列表外的 ID；主视觉/白底等槽位优先使用输入标记的推荐主图；其他已校验源图仅在逐图观察明确支持时用于适合的细节/场景槽位，不得仅凭上传顺序或数组位置臆测正面/背面/结构；省略时该槽位由本地矩阵按主视觉优先、补充视角用于细节的角色规则分配源图，未知视角保持未知。',
   '9. 可选字段 layoutId：只能从输入为对应模块列出的可选版式 ID 中选择；不得编造版式 ID，省略时使用该模块默认版式。',
   '10. 执行路线与工作流由任务签署的交付计划和本地执行设置固定，不可由 AI 覆盖；不得输出或修改 workflowId、processingRoute、workflowRoute 等字段，也不得新增 slots 之外的字段。',
 ].join('\n')
@@ -226,6 +227,10 @@ export function buildModulePlanRequest(input) {
   const evidence = confirmedEvidence(input.facts)
   const facts = evidence.facts
   const sources = verifiedSourceDescriptors(input)
+  const primaryImageId = typeof input.primaryImageId === 'string'
+    && sources.some((source) => source.id === input.primaryImageId)
+    ? input.primaryImageId
+    : undefined
   const observations = committedPerImageObservations(input)
   const visuals = observations.length > 0 ? [] : observedVisuals(input)
   const supporting = new Set(listSupportingModules())
@@ -243,6 +248,7 @@ export function buildModulePlanRequest(input) {
   const requirements = input.requirements ?? {}
   const request = [
     '请为下面这个商品规划详情页模块顺序。',
+    userContextRequest(input),
     '',
     '总槽位：' + total,
     'white-background：' + config.whiteBackground,
@@ -268,9 +274,13 @@ export function buildModulePlanRequest(input) {
       : '未确认（没有 skuMetadata；不得把 sku 或任一规格键当作已确认事实）'),
     '',
     sources.length > 0 ? [
-      '已校验的源图（sourceImageId 只能从这里选；省略则按本地矩阵轮转分配）：',
+      '已校验的源图（sourceImageId 只能从这里选；省略则按本地主视觉/细节角色规则分配）：',
       ...sources.map((source) => '- ' + source.id
-        + (source.width !== undefined && source.height !== undefined ? '｜' + source.width + '×' + source.height : '')),
+        + (source.width !== undefined && source.height !== undefined ? '｜' + source.width + '×' + source.height : '')
+        + (source.id === primaryImageId ? '｜推荐主图' : '')),
+      primaryImageId !== undefined
+        ? '推荐主图：' + primaryImageId + '（主视觉/白底等主图槽位优先使用该图；其他源图只作为补充视角，按逐图观察用于适合的细节/场景槽位；不得仅凭位置臆测视角，未知视角保持未知）'
+        : '未确认推荐主图：不得仅凭上传顺序或数组位置臆测正面/背面/结构；省略 sourceImageId 时由本地角色规则分配。',
     ].join('\n') : '',
     observations.length > 0 ? [
       '已提交的逐图观察（只用于理解画面，不得写成未确认事实）：',

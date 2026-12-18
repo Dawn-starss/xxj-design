@@ -21,7 +21,7 @@ export type ToolName =
   | 'select_workflow' | 'run_generation' | 'review_output' | 'build_attribute_candidates'
   | 'confirm_attributes' | 'classify_skus' | 'publish_preflight' | 'record_feedback' | 'collect_taobao'
   | 'intake_agent_images' | 'group_agent_images' | 'update_agent_requirements' | 'analyze_agent_products' | 'propose_agent_skus' | 'confirm_agent_skus' | 'sample_agent_directions'
-  | 'plan_agent_delivery' | 'ask_agent_user_once' | 'submit_agent_user_answers'
+  | 'plan_agent_delivery'
   | 'start_agent_production' | 'complete_agent_production' | 'review_agent_assets' | 'package_agent_assets'
   | 'evaluate_agent_publish_readiness'
 
@@ -29,8 +29,6 @@ export interface ToolExecutionContext {
   readonly signal?: AbortSignal | undefined
   /** Host execution identity; provider-neutral tools may ignore it. */
   readonly agent?: unknown
-  /** Host-only exact custom answers returned by the native question UI; never sourced from model tool arguments. */
-  readonly trustedHostCustomAnswers?: Readonly<Record<string, string>> | undefined
 }
 
 export interface ToolDefinition<I = unknown, O = unknown> {
@@ -286,12 +284,12 @@ const definitions: ToolDefinition[] = [
 export const TOOL_DEFINITIONS: readonly ToolDefinition[] = definitions
 export const TOOL_NAMES = Object.freeze(definitions.map((definition) => definition.name))
 
+export * from './agentTask.ts'
 export * from './agentIntake.ts'
 export * from './agentAnalysis.ts'
 export * from './agentRequirements.ts'
 export * from './agentDirectionSamples.ts'
 export * from './agentDelivery.ts'
-export * from './agentQuestions.ts'
 export * from './agentProduction.ts'
 export * from './agentReadiness.ts'
 export * from './agentSku.ts'

@@ -44,6 +44,13 @@ const confirmInputSchema = z.object({
 export type ProposeAgentSkusInput = z.infer<typeof proposeInputSchema>
 export type ConfirmAgentSkusInput = z.infer<typeof confirmInputSchema>
 
+export interface AgentSkuSourceEvidence {
+  readonly sourceImageId: string
+  readonly recommendedPrimary: boolean
+  /** Committed understanding observations explicitly citing this source image; empty when unknown. */
+  readonly observations: readonly string[]
+}
+
 export interface AgentSkuToolResult {
   readonly taskId: string
   readonly revision: number
@@ -52,6 +59,9 @@ export interface AgentSkuToolResult {
   readonly productId: string
   readonly plan: SkuPlan
   readonly learningContext: ReturnType<LearningStore['getAgentSkuLearningContext']>
+  readonly recommendedPrimarySourceImageId: string
+  /** All verified group sources, primary first, with their committed per-image observations. */
+  readonly sourceEvidence: readonly AgentSkuSourceEvidence[]
 }
 
 function deepFreeze<T>(value: T): T {
@@ -77,11 +87,48 @@ function assertSkuPhase(state: AgentTaskState): void {
   }
 }
 
+function orderedGroupSources(state: AgentTaskState, group: AgentTaskState['groups'][number]) {
+  const sources = state.sourceImages.filter((image) => group.sourceImageIds.includes(image.id))
+  const primaryIndex = sources.findIndex((image) => image.id === group.primaryImageId)
+  if (primaryIndex <= 0) return sources
+  return [sources[primaryIndex]!, ...sources.slice(0, primaryIndex), ...sources.slice(primaryIndex + 1)]
+}
+
+function sourceEvidenceFor(state: AgentTaskState, productId: string): AgentSkuSourceEvidence[] {
+  const group = state.groups.find((item) => item.productId === productId)
+  if (!group) throw new Error('SKU product does not belong to the task: ' + productId)
+  const observationsBySource = new Map<string, string[]>()
+  for (const entry of state.understanding?.observations ?? []) {
+    if (entry.productId !== productId) continue
+    for (const observation of entry.observations) {
+      const text = observation.text.trim()
+      if (!text) continue
+      for (const ref of observation.evidenceRefs) {
+        if (!ref.startsWith('source:')) continue
+        const sourceImageId = ref.slice('source:'.length)
+        if (!group.sourceImageIds.includes(sourceImageId)) continue
+        const texts = observationsBySource.get(sourceImageId) ?? []
+        if (!texts.includes(text)) {
+          texts.push(text)
+          observationsBySource.set(sourceImageId, texts)
+        }
+      }
+    }
+  }
+  return orderedGroupSources(state, group).map((source) => ({
+    sourceImageId: source.id,
+    recommendedPrimary: source.id === group.primaryImageId,
+    observations: observationsBySource.get(source.id) ?? [],
+  }))
+}
+
 function skuResult(
   state: AgentTaskState,
   productId: string,
   learningContext: ReturnType<LearningStore['getAgentSkuLearningContext']>,
 ): AgentSkuToolResult {
+  const group = state.groups.find((item) => item.productId === productId)
+  if (!group) throw new Error('SKU product does not belong to the task: ' + productId)
   return deepFreeze({
     taskId: state.taskId,
     revision: state.revision,
@@ -90,6 +137,8 @@ function skuResult(
     productId,
     plan: state.skuPlans[productId]!,
     learningContext,
+    recommendedPrimarySourceImageId: group.primaryImageId,
+    sourceEvidence: sourceEvidenceFor(state, productId),
   })
 }
 
@@ -117,7 +166,7 @@ export function createAgentSkuProposalTool(options: AgentSkuToolHostOptions): To
       if (state.skuPlans[parsed.productId]?.status === 'confirmed') {
         throw new Error('Confirmed SKU plan cannot be replaced by a proposal')
       }
-      const sourceImages = state.sourceImages.filter((image) => group.sourceImageIds.includes(image.id))
+      const sourceImages = orderedGroupSources(state, group)
       const learningContext = options.learningStore?.getAgentSkuLearningContext(undefined, [parsed.productId])
         ?? { suggestedSpecKeys: [], sourceEventIds: [], evidenceRefs: [], scope: 'none' as const }
       const plan = proposeSkuPlan({
@@ -125,6 +174,7 @@ export function createAgentSkuProposalTool(options: AgentSkuToolHostOptions): To
         categoryProfile: state.categoryProfile!,
         sourceImages,
         learningContext,
+        primaryImageId: group.primaryImageId,
       })
       const now = options.now?.() ?? new Date().toISOString()
       const next = transitionAgentTask(state, { type: 'skus-proposed', productId: parsed.productId, plan }, now, { storageKey: options.storageKey })
@@ -152,7 +202,7 @@ export function createAgentSkuConfirmationTool(options: AgentSkuToolHostOptions)
       const group = state.groups.find((item) => item.productId === parsed.productId)
       const current = state.skuPlans[parsed.productId]
       if (group && current?.status === 'confirmed' && current.confirmationRevision === parsed.confirmationRevision) {
-        const sourceImages = state.sourceImages.filter((image) => group.sourceImageIds.includes(image.id))
+        const sourceImages = orderedGroupSources(state, group)
         const replay = confirmSkuPlan({
           plan: current,
           categoryProfile: state.categoryProfile!,
@@ -169,7 +219,7 @@ export function createAgentSkuConfirmationTool(options: AgentSkuToolHostOptions)
       }
       assertSkuPhase(state)
       if (!group || !current) throw new Error('SKU proposal is missing for product: ' + parsed.productId)
-      const sourceImages = state.sourceImages.filter((image) => group.sourceImageIds.includes(image.id))
+      const sourceImages = orderedGroupSources(state, group)
       if (state.revision !== parsed.expectedRevision) {
         throw new Error('Agent task revision conflict: expected ' + parsed.expectedRevision + ', found ' + state.revision)
       }

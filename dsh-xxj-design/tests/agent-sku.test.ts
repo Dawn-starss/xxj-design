@@ -14,6 +14,11 @@ import {
   type ProductGroup,
 } from '../src/agent/interaction.ts'
 import { FileAgentTaskStateStore, MemoryAgentTaskStateAnchor } from '../src/agent/taskStateStore.ts'
+import {
+  defaultUserRequirements,
+  productFactsFromUnderstanding,
+  type ProductUnderstanding,
+} from '../src/agent/understanding.ts'
 import type { LearningStore } from '../src/learning/store.ts'
 import { createAgentSkuTools } from '../src/tools/agentSku.ts'
 
@@ -179,6 +184,106 @@ test('SKU tools explicitly propose and confirm a signed plan, persist it, and at
   assert.equal(persisted.skuPlans['product-1']?.status, 'confirmed')
   assert.deepEqual(persisted.skuPlans['product-1']?.records, confirmed.plan.records)
   assert.ok(persisted.stateSignature)
+})
+
+test('SKU tools order by understood primary, expose per-source observations, and keep both views after one-SKU confirmation', async () => {
+  for (const order of ['back-first', 'front-first'] as const) {
+    const sequence = ++fixtureSequence
+    const stateDirectory = join(fixtureDir, 'state-primary-' + sequence)
+    const anchor = new MemoryAgentTaskStateAnchor()
+    const store = new FileAgentTaskStateStore({ directory: stateDirectory, storageKey, anchor })
+    const back = image('sku-back-' + sequence)
+    const front = image('sku-front-' + sequence)
+    const uploads = order === 'back-first' ? [back, front] : [front, back]
+    const initial = await createAgentTaskState({ sourceImages: uploads, now, storageKey })
+    await store.save(initial)
+    const group: ProductGroup = {
+      id: 'group-product-1', productId: 'product-1',
+      sourceImageIds: uploads.map((source) => source.id), primaryImageId: uploads[0]!.id, status: 'grouped',
+    }
+    const grouped = transitionAgentTask(initial, { type: 'products-grouped', groups: [group] }, now, { storageKey })
+    await store.save(grouped)
+    const requirements = defaultUserRequirements()
+    requirements.authorization = { cloudProcessing: false, budgetCny: 0, privacyAcknowledged: true }
+    const withRequirements = transitionAgentTask(grouped, { type: 'requirements-updated', requirements }, now, { storageKey })
+    await store.save(withRequirements)
+    const understanding: ProductUnderstanding = {
+      requirements,
+      observations: [{
+        productId: 'product-1', productType: '发夹', quantity: 1,
+        colors: [], materialClues: [], structuralFeatures: [], accessories: [], packaging: [], skuRelations: [],
+        observations: [
+          { text: '正面展示主体与夹扣', evidenceRefs: ['source:' + front.id] },
+          { text: '背面展示金属夹扣', evidenceRefs: ['source:' + back.id] },
+          { text: '整体轮廓清晰', evidenceRefs: ['source:' + front.id, 'source:' + back.id] },
+        ],
+        uncertainties: ['背面内部结构不可见'],
+      }],
+      facts: [],
+      grouping: [{ productId: 'product-1', sourceImageIds: uploads.map((source) => source.id), primaryImageId: front.id }],
+      conflicts: [], questions: [], model: 'test-vision', source: 'ai',
+      analyzedSourceHashes: Object.fromEntries(uploads.map((source) => [source.id, source.hash])),
+      answersRevision: 0,
+    }
+    const productAnalyses = productFactsFromUnderstanding(understanding, {
+      groups: withRequirements.groups,
+      sourceImages: withRequirements.sourceImages,
+    })
+    const state = transitionAgentTask(withRequirements, {
+      type: 'analysis-completed', categoryProfile: profile, productAnalyses, understanding, requirements,
+    }, now, { storageKey })
+    await store.save(state)
+    assert.equal(state.groups[0]?.primaryImageId, front.id, order + ' must adopt the understood primary')
+    assert.deepEqual(state.groups[0]?.sourceImageIds, uploads.map((source) => source.id))
+
+    const tools = createAgentSkuTools({ stateDirectory, storageKey, anchor, now: () => now })
+    const proposal = await tools.proposeAgentSkus.execute(proposeInput(state))
+    assert.equal(proposal.plan.status, 'pending')
+    assert.equal(proposal.recommendedPrimarySourceImageId, front.id)
+    assert.deepEqual(proposal.plan.candidates.map((candidate) => candidate.proposedSourceImageIds[0]), [front.id, back.id])
+    assert.deepEqual(proposal.sourceEvidence, [
+      { sourceImageId: front.id, recommendedPrimary: true, observations: ['正面展示主体与夹扣', '整体轮廓清晰'] },
+      { sourceImageId: back.id, recommendedPrimary: false, observations: ['背面展示金属夹扣', '整体轮廓清晰'] },
+    ])
+
+    const categoryId = profile.publishSchema.skuClassification.categories[0]!.id
+    const frontCandidate = proposal.plan.candidates[0]!
+    const backCandidate = proposal.plan.candidates[1]!
+    assert.deepEqual(frontCandidate.proposedSourceImageIds, [front.id])
+    assert.deepEqual(backCandidate.proposedSourceImageIds, [back.id])
+    const confirmed = await tools.confirmAgentSkus.execute({
+      taskId: state.taskId,
+      expectedRevision: proposal.revision,
+      productId: 'product-1',
+      confirmationRevision: 1,
+      decisions: [
+        {
+          candidateKey: frontCandidate.candidateKey,
+          action: 'confirm',
+          sourceImageId: front.id,
+          specs: { color: '黑色', size: '均码' },
+          categoryId,
+          attributeValues: { color: '黑色', size: '均码' },
+        },
+        { candidateKey: backCandidate.candidateKey, action: 'reject', reason: '同款背面视角，不另设 SKU' },
+      ],
+    })
+    assert.equal(confirmed.plan.status, 'confirmed')
+    assert.equal(confirmed.plan.records.length, 1)
+    assert.equal(confirmed.plan.records[0]?.sourceImageId, front.id)
+    assert.deepEqual(confirmed.plan.candidates.map((candidate) => candidate.status), ['confirmed', 'rejected'])
+    assert.equal(confirmed.recommendedPrimarySourceImageId, front.id)
+    assert.deepEqual(confirmed.sourceEvidence.map((item) => item.sourceImageId), [front.id, back.id])
+    assert.deepEqual(confirmed.sourceEvidence[1]?.observations, ['背面展示金属夹扣', '整体轮廓清晰'])
+
+    const persisted = await store.load(state.taskId)
+    assert.equal(persisted.phase, 'direction-sampling')
+    assert.equal(persisted.groups[0]?.primaryImageId, front.id)
+    assert.deepEqual(persisted.groups[0]?.sourceImageIds, uploads.map((source) => source.id), 'rejecting a view candidate must not drop it from the group')
+    assert.deepEqual(persisted.sourceImages.map((source) => source.id), uploads.map((source) => source.id))
+    assert.deepEqual(persisted.productAnalyses[0]?.sourceImages.map((source) => source.id), uploads.map((source) => source.id))
+    assert.ok(persisted.groups[0]?.sourceImageIds.includes(back.id), 'the back view stays available as evidence and detail source')
+  }
 })
 
 test('SKU tools reject stale expected revisions for both proposal and confirmation', async () => {

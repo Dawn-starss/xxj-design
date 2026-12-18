@@ -357,7 +357,9 @@ test('provenance lock database rejects hard-linked sidecars and detects database
     await rename(databasePath, databasePath + '.moved')
     await writeFile(databasePath, Buffer.alloc(0))
   }
-  holder.exec('COMMIT')
+  // No changes were made by the holder. Rollback releases the reservation even
+  // when the waiting connection retains a shared lock after SQLITE_BUSY.
+  holder.exec('ROLLBACK')
   holder.close()
   await pending
   if (process.platform === 'win32') {

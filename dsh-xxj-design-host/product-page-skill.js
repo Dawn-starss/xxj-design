@@ -1,7 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { finalizeToolContent } from './errors.js'
 import { invokeDisposer, invokeRegistration, resolveDisposer } from './lifecycle.js'
 
 export const PRODUCT_PAGE_SKILL_NAME = 'product-page-designer'
@@ -49,81 +48,6 @@ export function createProductPageSkillProvider() {
   })
 }
 
-export function createProductPageSkillLoaderTool(ctx, services = {}) {
-  const skills = services.skills || ctx.skills
-  const workingDirectory = services.workingDirectory || ctx.workingDirectory
-  return Object.freeze({
-    name: 'load_product_page_designer',
-    description: 'Load the product-page-designer skill before product-page design, product image understanding, SKU planning, creative direction, production, review or delivery work. Use this when the current mode has no generic skill tool.',
-    isConcurrencySafe: () => false,
-    timeoutMs: 120_000,
-    parameters: { type: 'object', additionalProperties: false, properties: {}, required: [] },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          name: { type: 'string' },
-          provider: { type: 'string' },
-          resourceBase: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              kind: { type: 'string', enum: ['directory'] },
-              path: { type: 'string' },
-            },
-            required: ['kind', 'path'],
-          },
-          content: { type: 'string' },
-        },
-        required: ['name', 'provider', 'content'],
-      },
-      render: (_args, value) => [{
-        type: 'text',
-        text: [
-          `<skill_content name="${value.name}">`,
-          '<skill_resources>',
-          ...(value.resourceBase?.kind === 'directory' ? [
-            `Base directory for this skill: ${value.resourceBase.path}`,
-            'Resolve relative paths mentioned in this skill against the base directory before using them. Load referenced resources only as needed.',
-          ] : [
-            `Resources for this skill are managed by provider "${value.provider}".`,
-            'Load referenced resources only as needed.',
-          ]),
-          '</skill_resources>',
-          '',
-          '<skill_instructions>',
-          value.content,
-          '</skill_instructions>',
-          '</skill_content>',
-        ].join('\n'),
-      }],
-    },
-    finalizeContent: finalizeToolContent,
-    async execute(_args, exec = {}) {
-      if (exec.signal?.aborted) {
-        const error = new Error('load_product_page_designer was cancelled before execution')
-        error.name = 'AbortError'
-        throw error
-      }
-      const lookup = {
-        cwd: exec.agent === undefined ? undefined : await workingDirectory.ensure(exec.agent, exec.signal),
-        signal: exec.signal,
-        scope: exec.agent,
-      }
-      const skill = await skills.get(PRODUCT_PAGE_SKILL_NAME, lookup)
-      if (!skill) throw new Error(`skill "${PRODUCT_PAGE_SKILL_NAME}" is unknown or no longer available`)
-      if (!skill.invocation.modelInvocable) throw new Error(`skill "${PRODUCT_PAGE_SKILL_NAME}" is not available for model invocation`)
-      return {
-        name: skill.name,
-        provider: skill.provider,
-        ...(skill.resourceBase !== undefined ? { resourceBase: { ...skill.resourceBase } } : {}),
-        content: skill.content,
-      }
-    },
-  })
-}
-
 export async function registerProductPageSkill(ctx, services = {}) {
   const skills = services.skills || ctx.skills
   const systemPrompt = services.systemPrompt || ctx.systemPrompt
@@ -152,14 +76,14 @@ export async function registerProductPageSkill(ctx, services = {}) {
     return disposal
   }
   try {
+    const bundledSkill = await createProductPageSkillProvider().get({ name: PRODUCT_PAGE_SKILL_NAME })
     registrations.push(resolveDisposer(skills.registerProvider(() => createProductPageSkillProvider())))
     registrations.push(resolveDisposer(systemPrompt.section({
       name: 'xxj-design:product-page-routing',
       order: 9000,
-      text: 'For product-page design, e-commerce product imagery, SKU planning, product understanding, creative direction, production, review or delivery tasks, use the xxj-design tools. If a `skill` tool is available, load `product-page-designer` first; otherwise call `load_product_page_designer` before acting.',
+      text: 'For product-page tasks, use native skill product-page-designer when available. The following bundled instructions also support modes without a skill tool.\n\n'
+        + bundledSkill.content,
     })))
-    const tool = createProductPageSkillLoaderTool(ctx, services)
-    registrations.push(resolveDisposer(ctx.tools.register(tool)))
     return dispose
   } catch (error) {
     try { await dispose() } catch (cleanupError) {

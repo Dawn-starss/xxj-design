@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { agentUserInputSchema, type AgentUserInput } from './taskInputs.ts'
 import { canonicalJson, signCanonicalPayload, verifyCanonicalPayloadSignature } from './stateSigning.ts'
 import { readFileSync } from 'node:fs'
 import { open, readFile, realpath } from 'node:fs/promises'
@@ -508,7 +509,7 @@ export const agentProductionAttemptSchema = z.object({
   sourceRevision: nonNegativeInt,
   sourceStateHash: sha256Hex,
   archivedAt: nonEmptyString,
-  archivedBy: z.literal('production-restarted'),
+  archivedBy: z.enum(['production-restarted', 'inputs-updated']),
   evidenceHash: sha256Hex,
 }).strict()
 
@@ -553,6 +554,38 @@ function totalScore(scores: DirectionScores): number {
   return scores.productFidelity + scores.brandFit + scores.platformReadability + scores.composition + scores.differentiation + (scores.realism ?? 0)
 }
 
+export type DirectionGateDimension = 'productFidelity' | 'brandFit' | 'platformReadability' | 'composition' | 'differentiation'
+export interface DirectionSampleDimensionFailure {
+  readonly dimension: DirectionGateDimension
+  readonly score: number
+  readonly threshold: number
+}
+
+const DIRECTION_SAMPLE_GATES: readonly { readonly dimension: DirectionGateDimension; readonly threshold: number }[] = [
+  { dimension: 'productFidelity', threshold: AGENT_DIRECTION_MIN_FIDELITY },
+  { dimension: 'brandFit', threshold: AGENT_DIRECTION_MIN_SCORE },
+  { dimension: 'platformReadability', threshold: AGENT_DIRECTION_MIN_SCORE },
+  { dimension: 'composition', threshold: AGENT_DIRECTION_MIN_SCORE },
+  { dimension: 'differentiation', threshold: AGENT_DIRECTION_MIN_SCORE },
+]
+
+/** Lists every hard-gate dimension a sample missed, with its score and required threshold. */
+export function getDirectionSampleDimensionFailures(scores: DirectionScores): DirectionSampleDimensionFailure[] {
+  return DIRECTION_SAMPLE_GATES
+    .filter((gate) => scores[gate.dimension] < gate.threshold)
+    .map((gate) => ({ dimension: gate.dimension, score: scores[gate.dimension], threshold: gate.threshold }))
+}
+
+export function formatDirectionSampleDimensionFailures(scores: DirectionScores): string {
+  return getDirectionSampleDimensionFailures(scores)
+    .map((failure) => failure.dimension + ' ' + failure.score + ' < ' + failure.threshold)
+    .join(', ')
+}
+
+function directionThresholdSummary(): string {
+  return DIRECTION_SAMPLE_GATES.map((gate) => gate.dimension + ' >= ' + gate.threshold).join(', ')
+}
+
 /**
  * D4.5 realism is recorded, ranked and surfaced in issues, but it is not yet a hard
  * pass gate: its per-style baselines must be calibrated against real AI samples, and
@@ -560,11 +593,7 @@ function totalScore(scores: DirectionScores): number {
  * gate once the real-sample baseline is recorded.
  */
 function isPassingSample(scores: DirectionScores): boolean {
-  return scores.productFidelity >= AGENT_DIRECTION_MIN_FIDELITY
-    && scores.brandFit >= AGENT_DIRECTION_MIN_SCORE
-    && scores.platformReadability >= AGENT_DIRECTION_MIN_SCORE
-    && scores.composition >= AGENT_DIRECTION_MIN_SCORE
-    && scores.differentiation >= AGENT_DIRECTION_MIN_SCORE
+  return getDirectionSampleDimensionFailures(scores).length === 0
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
@@ -618,16 +647,17 @@ export function verifyAgentProductionAttempt(attempt: AgentProductionAttempt): A
   if (parsed.evidenceHash !== agentProductionAttemptEvidenceHash(parsed)) {
     throw new Error('Agent production attempt evidenceHash does not match its archived evidence')
   }
-  if (parsed.review.status !== 'failed' || parsed.failure.code !== 'review-failed') {
+  if (parsed.archivedBy === 'production-restarted' && (parsed.review.status !== 'failed' || parsed.failure.code !== 'review-failed')) {
     throw new Error('Only failed review attempts may be archived for production restart')
   }
+  if (parsed.archivedBy === 'inputs-updated' && parsed.failure.code !== 'inputs-updated') throw new Error('Superseded attempts must record the input change')
   if (parsed.productionRun.attempt !== parsed.productionAttempt) {
     throw new Error('Agent production attempt does not match its production run attempt')
   }
   if (JSON.stringify(parsed.productionRun.assets) !== JSON.stringify(parsed.assets)) {
     throw new Error('Agent production attempt assets do not match its production run')
   }
-  if (!sameStringSet(parsed.review.assetIds, parsed.assets.map((asset) => asset.assetId))) {
+  if (parsed.review.status !== 'not-started' && !sameStringSet(parsed.review.assetIds, parsed.assets.map((asset) => asset.assetId))) {
     throw new Error('Agent production attempt review must cover every archived asset')
   }
   assertAgentAssetsMatchDelivery(parsed.delivery, parsed.assets)
@@ -679,6 +709,8 @@ function allowedTransition(from: string, to: string, event: string, resumePhase?
   if (event === 'schema-migrated-v11-to-v12') return from === to
   if (event === 'schema-migrated-v12-to-v13') return from === to
   if (event === 'schema-migrated-v13-to-v14') return from === to
+  if (event === 'task-inputs-updated') return from !== 'completed' && from !== 'production' && ['intake', 'analysis', 'sku-confirmation', 'direction-sampling', 'direction-selection'].includes(to)
+  if (event === 'native-questions-resumed') return from === 'awaiting-user' && Boolean(resumePhase) && to === resumePhase
   if (event === 'failed') return to === 'failed' && from !== 'completed' && from !== 'failed'
   if (event === 'products-grouped') return from === 'intake' && to === 'analysis'
   if (event === 'analysis-completed') return from === 'analysis' && to === 'sku-confirmation'
@@ -715,6 +747,15 @@ export const agentTaskStateSchema = z.object({
   analyzedProductIds: z.array(nonEmptyString),
   productAnalyses: z.array(productFactsSchema),
   requirements: userRequirementsSchema.optional(),
+  userInput: agentUserInputSchema.optional(),
+  predecessorTaskId: nonEmptyString.optional(),
+  inputHistory: z.array(z.object({
+    revision: nonNegativeInt,
+    reason: nonEmptyString,
+    snapshot: nonEmptyString,
+    hash: sha256Hex,
+  }).strict()).optional(),
+  pendingNativeQuestions: z.array(blockingQuestionSchema).optional(),
   understanding: productUnderstandingSchema.optional(),
   understandingHistory: z.array(productUnderstandingSchema).default([]),
   understandingRevision: z.number().int().nonnegative().default(0),
@@ -733,6 +774,7 @@ export const agentTaskStateSchema = z.object({
   productionAttempt: positiveInt,
   attempts: z.array(agentProductionAttemptSchema),
   delivery: agentDeliveryContractSchema.optional(),
+  deliveryRequestHash: sha256Hex.optional(),
   productionRun: agentProductionRunEvidenceSchema.optional(),
   detailPages: z.array(agentDetailPageEvidenceSchema).optional(),
   polish: agentPolishRecordSchema.optional(),
@@ -747,6 +789,10 @@ export const agentTaskStateSchema = z.object({
   updatedAt: nonEmptyString,
   transitions: z.array(agentTransitionSchema),
 }).strict().superRefine((state, context) => {
+  for (const [index, entry] of (state.inputHistory ?? []).entries()) {
+    if (sha256(entry.snapshot) !== entry.hash || entry.revision >= state.revision) context.addIssue({ code: 'custom', path: ['inputHistory', index], message: 'Invalid superseded input snapshot' })
+  }
+  if (state.userInput?.facts.some((fact) => !state.groups.some((group) => group.productId === fact.productId))) context.addIssue({ code: 'custom', path: ['userInput', 'facts'], message: 'User facts must belong to a task product' })
   if (state.revision !== state.transitions.length) {
     context.addIssue({ code: 'custom', path: ['revision'], message: 'State revision must match the transition history length' })
   }
@@ -850,6 +896,7 @@ export const agentTaskStateSchema = z.object({
         if (state.understanding && state.understandingRevision > 0 && canonicalJson(productFactsFromUnderstanding(state.understanding, {
           groups: state.groups,
           sourceImages: state.sourceImages,
+          ...(state.userInput ? { userInput: state.userInput } : {}),
         }, [], state.answers)) !== canonicalJson(state.productAnalyses)) {
           context.addIssue({ code: 'custom', path: ['understanding'], message: 'Product analyses must match the committed understanding evidence' })
         }
@@ -1234,7 +1281,8 @@ export interface AgentDirectionSampleRoundHistory {
 
 /** Counts only rounds that can be attributed to a product without guessing. */
 export function getAgentDirectionSampleRoundHistory(state: AgentTaskState, productId: string): AgentDirectionSampleRoundHistory {
-  const sampleTransitions = state.transitions.filter((transition) => transition.event === 'direction-samples-reviewed')
+  const inputBoundary = state.transitions.reduce((last, transition, index) => transition.event === 'task-inputs-updated' && transition.to !== 'direction-selection' ? index : last, -1)
+  const sampleTransitions = state.transitions.slice(inputBoundary + 1).filter((transition) => transition.event === 'direction-samples-reviewed')
   const legacyAmbiguous = state.groups.length > 1 && sampleTransitions.some((transition) => transition.productId === undefined)
   const rounds = sampleTransitions.filter((transition) => transition.productId === productId
     || (transition.productId === undefined && state.groups.length === 1 && state.groups[0]?.productId === productId)).length
@@ -1645,11 +1693,19 @@ export function selectDirectionFromRealSamples(candidates: DirectionCandidate[],
   const winner = ranked.find((item) => item.passed)
   const ranking = ranked.map(({ candidateId, totalScore: score, passed }) => ({ candidateId, totalScore: score, passed }))
   if (!winner) {
+    const failureSummary = ranked.map((item) => {
+      const candidate = candidates.find((candidate) => candidate.id === item.candidateId)
+      const label = candidate && candidate.directionId !== item.candidateId
+        ? candidate.directionId + ' (' + item.candidateId + ')'
+        : item.candidateId
+      return label + ': ' + formatDirectionSampleDimensionFailures(item.scores)
+    }).join('; ')
     return {
       status: 'blocked',
       decision: {
         status: 'blocked',
-        reason: 'No direction sample passed the dimension thresholds; production is blocked',
+        reason: 'No direction sample passed the dimension thresholds; production is blocked. Failed dimensions: '
+          + failureSummary + '. Thresholds: ' + directionThresholdSummary(),
         ranking,
       },
     }
@@ -1669,6 +1725,8 @@ export function selectDirectionFromRealSamples(candidates: DirectionCandidate[],
 }
 
 export type AgentTaskEvent =
+  | { type: 'task-inputs-updated'; requirements?: UserRequirements; userInput?: AgentUserInput; groups?: ProductGroup[]; predecessorTaskId?: string; invalidate: 'analysis' | 'skus' | 'delivery' | 'assets'; reason: string }
+  | { type: 'native-questions-resumed' }
   | { type: 'products-grouped'; groups: ProductGroup[] }
   | { type: 'requirements-updated'; requirements: UserRequirements }
   | { type: 'understanding-recorded'; understanding: ProductUnderstanding }
@@ -1678,7 +1736,7 @@ export type AgentTaskEvent =
   | { type: 'skus-confirmed'; productId: string; plan: SkuPlan }
   | { type: 'direction-samples-reviewed'; productId: string; candidates: DirectionCandidate[]; reviews: VerifiedDirectionSampleReviews; evidence: VerifiedAgentDirectionSampleEvidence }
   | { type: 'direction-overridden'; productId: string; candidateId: string; reason: string }
-  | { type: 'delivery-planned'; delivery: AgentDeliveryContract }
+  | { type: 'delivery-planned'; delivery: AgentDeliveryContract; requestHash?: string }
   | { type: 'answers-requested'; questions: BlockingQuestion[]; resumePhase: AgentResumePhase }
   | { type: 'answers-submitted'; answers: Record<string, string> }
   | { type: 'production-started' }
@@ -1715,9 +1773,16 @@ export function assertPublishReadyForPackaging(state: AgentTaskState): void {
 }
 
 function assertTransitionAllowed(state: AgentTaskState, event: AgentTaskEvent): void {
-  const terminal = state.phase === 'completed' || (state.phase === 'failed' && event.type !== 'production-restarted')
+  const terminal = state.phase === 'completed' || (state.phase === 'failed' && !['production-restarted', 'task-inputs-updated'].includes(event.type))
   if (terminal) throw new Error('Cannot transition a terminal agent task')
   switch (event.type) {
+    case 'task-inputs-updated':
+      if (state.phase === 'production') throw new Error('Cannot change inputs while production is active')
+      if (event.requirements?.preferredStyleId && !getStyle(event.requirements.preferredStyleId)) throw new Error('Unknown preferred style id: ' + event.requirements.preferredStyleId)
+      break
+    case 'native-questions-resumed':
+      if (state.phase !== 'awaiting-user' || !state.resumePhase) throw new Error('No legacy question wait to resume')
+      break
     case 'products-grouped':
       if (state.phase !== 'intake') throw new Error('Products can only be grouped during intake')
       break
@@ -1885,6 +1950,30 @@ function canStartAgentProductionUnsafe(state: AgentTaskState): boolean {
     })
 }
 
+/**
+ * Adopts the model's primary image choice only when its grouping entry describes the
+ * exact same verified product-group member set. Group ids, member order, status and all
+ * source identities stay untouched; an unknown or foreign primary leaves the group as is.
+ */
+function withUnderstandingPrimaryImages(
+  groups: AgentTaskState['groups'],
+  understanding: ProductUnderstanding,
+): AgentTaskState['groups'] {
+  const groupingByProduct = new Map(understanding.grouping.map((entry) => [entry.productId, entry]))
+  let changed = false
+  const updated = groups.map((group) => {
+    const grouping = groupingByProduct.get(group.productId)
+    if (!grouping) return group
+    const members = new Set(group.sourceImageIds)
+    const proposedMembers = new Set(grouping.sourceImageIds)
+    if (proposedMembers.size !== members.size || [...proposedMembers].some((id) => !members.has(id))) return group
+    if (!members.has(grouping.primaryImageId) || grouping.primaryImageId === group.primaryImageId) return group
+    changed = true
+    return { ...group, primaryImageId: grouping.primaryImageId }
+  })
+  return changed ? updated : groups
+}
+
 export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent, now = new Date().toISOString(), options: TransitionAgentTaskOptions = {}): AgentTaskState {
   const current = parseTrustedTaskState(state)
   if (['schema-migrated-v6-to-v7', 'schema-migrated-v6-to-v8', 'schema-migrated-v7-to-v8'].includes((event as { type: string }).type)) {
@@ -1903,6 +1992,75 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
     transitions: [...current.transitions],
   } as AgentTaskState
   switch (event.type) {
+    case 'native-questions-resumed':
+      next.phase = current.resumePhase!
+      next.pendingNativeQuestions = [...(current.pendingNativeQuestions ?? []), ...current.blockingQuestions]
+      next.blockingQuestions = []
+      delete next.resumePhase
+      break
+    case 'task-inputs-updated': {
+      const { inputHistory: _history, ...snapshotState } = current
+      const snapshot = JSON.stringify(snapshotState)
+      next.inputHistory = [...(current.inputHistory ?? []), { revision: current.revision, reason: event.reason, snapshot, hash: sha256(snapshot) }]
+      if (current.productionRun) {
+        const archived = {
+          productionAttempt: current.productionAttempt,
+          productionRun: structuredClone(current.productionRun),
+          assets: structuredClone(current.assets),
+          review: structuredClone(current.review),
+          failure: { code: 'inputs-updated', message: event.reason },
+          ...(current.delivery ? { delivery: structuredClone(current.delivery) } : {}),
+          sourceRevision: current.revision,
+          sourceStateHash: agentTaskStateHash(current),
+          archivedAt: now,
+          archivedBy: 'inputs-updated' as const,
+        }
+        const attempt = verifyAgentProductionAttempt({ ...archived, evidenceHash: agentProductionAttemptEvidenceHash(archived) })
+        next.attempts = [...current.attempts, attempt]
+        next.productionAttempt = current.productionAttempt + 1
+      }
+      if (event.requirements) next.requirements = userRequirementsSchema.parse(event.requirements)
+      if (event.predecessorTaskId) next.predecessorTaskId = event.predecessorTaskId
+      if (event.userInput) next.userInput = agentUserInputSchema.parse(event.userInput)
+      if (event.groups) next.groups = event.groups.map((group) => productGroupSchema.parse(group))
+      next.assets = []
+      next.review = { status: 'not-started', assetIds: [] }
+      next.blockingQuestions = []
+      delete next.resumePhase
+      delete next.productionRun
+      delete next.detailPages
+      delete next.polish
+      delete next.publishReadiness
+      delete next.packagePath
+      delete next.packageManifest
+      delete next.failure
+      if (event.invalidate === 'assets' && next.delivery) next.delivery = bindAgentDeliveryAssets(next.delivery, [], 'not-started')
+      else {
+        delete next.delivery
+        delete next.deliveryRequestHash
+      }
+      if (event.invalidate === 'analysis' || event.invalidate === 'skus') {
+        next.directionCandidates = {}
+        next.directionReviews = {}
+        next.directionSampleEvidence = {}
+        next.selectedDirections = {}
+      }
+      if (event.invalidate === 'analysis') {
+        next.analyzedProductIds = []
+        next.productAnalyses = []
+        next.skuPlans = {}
+        delete next.skuLegacyUnverified
+        delete next.categoryProfile
+        delete next.understanding
+        next.understandingHistory = []
+        next.understandingRevision = 0
+        delete next.reanalysisRequestedForRevision
+        next.phase = next.groups.length > 0 ? 'analysis' : 'intake'
+      } else {
+        next.phase = event.invalidate === 'skus' ? 'sku-confirmation' : 'direction-selection'
+      }
+      break
+    }
     case 'products-grouped': {
       if (event.groups.length === 0) throw new Error('At least one product group is required')
       next.phase = 'analysis'
@@ -1941,6 +2099,7 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       next.understanding = understanding
       next.understandingHistory = [...next.understandingHistory, understanding]
       next.understandingRevision = next.understandingHistory.length
+      next.groups = withUnderstandingPrimaryImages(next.groups, understanding)
       if (next.understandingHistory.length > 1 && understanding.answersRevision <= next.understandingHistory.at(-2)!.answersRevision) {
         throw new Error('Each understanding history entry must follow new explicit answers')
       }
@@ -1964,6 +2123,7 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
         next.understanding = understanding
         next.understandingHistory = [...next.understandingHistory, understanding]
         next.understandingRevision = next.understandingHistory.length
+        next.groups = withUnderstandingPrimaryImages(next.groups, understanding)
         if (next.understandingHistory.length > 1 && understanding.answersRevision <= next.understandingHistory.at(-2)!.answersRevision) {
           throw new Error('Each understanding history entry must follow new explicit answers')
         }
@@ -2020,6 +2180,14 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       // Committed evidence is immutable except when the previous draw was blocked: that
       // attempt produced nothing usable, so a new round replaces it.
       const retryingBlockedDraw = next.selectedDirections[event.productId]?.status === 'blocked'
+      const roundHistory = getAgentDirectionSampleRoundHistory(current, event.productId)
+      if (retryingBlockedDraw && roundHistory.legacyAmbiguous) {
+        throw new Error('Legacy multi-product direction sample history is ambiguous; this product cannot be resampled safely')
+      }
+      const completedRounds = roundHistory.rounds + 1
+      if (retryingBlockedDraw && completedRounds > AGENT_DIRECTION_SAMPLE_ROUND_LIMIT) {
+        throw new Error('Direction sampling already used its ' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT + ' rounds for product: ' + event.productId)
+      }
       if (next.directionSampleEvidence[event.productId] && !retryingBlockedDraw
         && canonicalJson(next.directionSampleEvidence[event.productId]) !== canonicalJson(event.evidence)) {
         throw new Error('Direction samples cannot replace committed evidence for product: ' + event.productId)
@@ -2058,19 +2226,29 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       next.directionReviews = { ...next.directionReviews, [event.productId]: reviews }
       assertVerifiedAgentDirectionSampleEvidence(event.evidence)
       next.directionSampleEvidence = { ...next.directionSampleEvidence, [event.productId]: event.evidence }
-      next.selectedDirections = { ...next.selectedDirections, [event.productId]: selection.decision }
       // A draw where every sample misses the thresholds can be repeated with new samples,
       // but only a bounded number of times: after that the task fails with a reason instead
-      // of sitting in a state nobody can advance.
-      if (retryingBlockedDraw && getAgentDirectionSampleRoundHistory(current, event.productId).legacyAmbiguous) {
-        throw new Error('Legacy multi-product direction sample history is ambiguous; this product cannot be resampled safely')
-      }
-      const completedRounds = getAgentDirectionSampleRoundHistory(current, event.productId).rounds + 1
-      if (selection.status === 'blocked' && completedRounds >= AGENT_DIRECTION_SAMPLE_ROUND_LIMIT) {
+      // of sitting in a state nobody can advance. The blocked decision quotes the failed
+      // dimensions and remaining rounds so the model can see the recovery state directly.
+      const remainingRounds = Math.max(0, AGENT_DIRECTION_SAMPLE_ROUND_LIMIT - completedRounds)
+      const decision = selection.status === 'blocked'
+        ? {
+            ...selection.decision,
+            reason: selection.decision.reason + ' Sampling round ' + completedRounds + '/' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT
+              + ' for product ' + event.productId + '; '
+              + (remainingRounds > 0
+                ? remainingRounds + ' resampling round(s) remain. nextAction=resample-direction-samples: revise the direction plan for the failed dimensions before calling sample_agent_directions again.'
+                : 'no resampling rounds remain. Production stays blocked and the task fails with direction-blocked; start a new task with a revised direction plan or improved source image.'),
+          }
+        : selection.decision
+      next.selectedDirections = { ...next.selectedDirections, [event.productId]: decision }
+      if (selection.status === 'blocked' && remainingRounds === 0) {
         next.phase = 'failed'
         next.failure = {
           code: 'direction-blocked',
-          message: 'No direction sample passed the dimension thresholds after ' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT + ' sampling rounds',
+          message: 'No direction sample passed the dimension thresholds after ' + AGENT_DIRECTION_SAMPLE_ROUND_LIMIT
+            + ' sampling rounds for product ' + event.productId + '. ' + selection.decision.reason
+            + ' Start a new task with a revised direction plan or improved source image.',
         }
       } else {
         next.phase = next.groups.every((group) => next.selectedDirections[group.productId]) ? 'direction-selection' : 'direction-sampling'
@@ -2122,6 +2300,7 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
         }
       }
       next.delivery = delivery
+      if (event.requestHash) next.deliveryRequestHash = event.requestHash
       break
     }
     case 'answers-requested': {
@@ -2177,8 +2356,6 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
       }
       if (!canStartAgentProductionUnsafe(next)) throw new Error('Every product group requires confirmed SKUs, a selected direction, and a non-empty delivery plan when delivery is planned before production')
       next.phase = 'production'
-      next.productionAttempt = 1
-      next.attempts = []
       next.assets = []
       delete next.productionRun
       next.review = { status: 'not-started', assetIds: [] }
@@ -2395,7 +2572,7 @@ export function transitionAgentTask(state: AgentTaskState, event: AgentTaskEvent
     to: next.phase,
     event: event.type,
     at: now,
-    ...(event.type === 'answers-submitted' ? { resumePhase: current.resumePhase } : {}),
+    ...(event.type === 'answers-submitted' || event.type === 'native-questions-resumed' ? { resumePhase: current.resumePhase } : {}),
     ...(event.type === 'direction-samples-reviewed' ? { productId: event.productId } : {}),
   })
   const parsed = deepFreeze(agentTaskStateSchema.parse(next)) as AgentTaskState
@@ -2445,7 +2622,10 @@ export function getNextAgentTaskAction(state: AgentTaskState, requireDelivery = 
       if (!current.publishReadiness || current.publishReadiness.status === 'legacy-unverified') return 'evaluate-publish-readiness'
       return current.publishReadiness.status === 'publish-ready' ? 'create-package-directory' : 'resolve-publish-blockers'
     case 'completed': return 'none'
-    case 'failed': return current.failure?.code === 'review-failed' && current.productionRun && current.assets.length > 0 ? 'restart-production' : 'inspect-failure'
+    case 'failed':
+      if (current.failure?.code === 'review-failed' && current.productionRun && current.assets.length > 0) return 'restart-production'
+      if (current.failure?.code === 'direction-blocked') return 'direction-samples-exhausted'
+      return 'inspect-failure'
   }
 }
 
